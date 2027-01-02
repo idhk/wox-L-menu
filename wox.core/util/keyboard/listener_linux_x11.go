@@ -4,6 +4,7 @@ package keyboard
 
 /*
 #cgo LDFLAGS: -lX11 -lpthread
+#include <X11/keysym.h>
 #include <stdlib.h>
 
 int woxLinuxEnsureKeyboardReady(char **errorOut);
@@ -218,6 +219,9 @@ func keyboardHookEventCGO(eventKind C.int, keyCode C.uint, modifiers C.uint) C.i
 }
 
 func keyToLinuxKeyCode(key Key) (uint32, error) {
+	if key >= KeyNumpad0 && key <= KeyNumpad9 {
+		return C.XK_KP_0 + uint32(key-KeyNumpad0), nil
+	}
 	switch key {
 	case KeyA:
 		return 0x0061, nil
@@ -301,6 +305,8 @@ func keyToLinuxKeyCode(key Key) (uint32, error) {
 		return 0xFF09, nil
 	case KeyDelete:
 		return 0xFFFF, nil
+	case KeyInsert:
+		return 0xFF63, nil
 	case KeyLeft:
 		return 0xFF51, nil
 	case KeyRight:
@@ -337,12 +343,35 @@ func keyToLinuxKeyCode(key Key) (uint32, error) {
 		return 0xFFE5, nil
 	case KeyBackquote:
 		return 0x0060, nil
+	case KeyMinus:
+		return 0x002D, nil
+	case KeyEqual:
+		return 0x003D, nil
+	case KeyLeftBracket:
+		return 0x005B, nil
+	case KeyRightBracket:
+		return 0x005D, nil
+	case KeyBackslash:
+		return 0x005C, nil
+	case KeySemicolon:
+		return 0x003B, nil
+	case KeyApostrophe:
+		return 0x0027, nil
+	case KeyComma:
+		return 0x002C, nil
+	case KeyPeriod:
+		return 0x002E, nil
+	case KeySlash:
+		return 0x002F, nil
 	default:
 		return 0, fmt.Errorf("unsupported Linux hotkey key: %d", key)
 	}
 }
 
 func linuxKeyCodeToKey(code uint32) Key {
+	if code >= C.XK_KP_0 && code <= C.XK_KP_9 {
+		return KeyNumpad0 + Key(code-C.XK_KP_0)
+	}
 	switch code {
 	case 0x0061:
 		return KeyA
@@ -426,6 +455,8 @@ func linuxKeyCodeToKey(code uint32) Key {
 		return KeyTab
 	case 0xFFFF:
 		return KeyDelete
+	case 0xFF63:
+		return KeyInsert
 	case 0xFF51:
 		return KeyLeft
 	case 0xFF53:
@@ -478,6 +509,26 @@ func linuxKeyCodeToKey(code uint32) Key {
 		return KeyRightSuper
 	case 0x0060:
 		return KeyBackquote
+	case 0x002D:
+		return KeyMinus
+	case 0x003D:
+		return KeyEqual
+	case 0x005B:
+		return KeyLeftBracket
+	case 0x005D:
+		return KeyRightBracket
+	case 0x005C:
+		return KeyBackslash
+	case 0x003B:
+		return KeySemicolon
+	case 0x0027:
+		return KeyApostrophe
+	case 0x002C:
+		return KeyComma
+	case 0x002E:
+		return KeyPeriod
+	case 0x002F:
+		return KeySlash
 	default:
 		return KeyUnknown
 	}

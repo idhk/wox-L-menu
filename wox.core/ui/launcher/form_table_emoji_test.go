@@ -10,9 +10,9 @@ import (
 
 func TestOpenFormTableEmojiPickerTargetsIconField(t *testing.T) {
 	app := trayQueryEditorTestApp(t)
-	state := app.settingsTableEditor
+	state := app.formTables.settingsEditor
 
-	app.openFormTableEmojiPicker(0)
+	app.formTables.openFormTableEmojiPicker(0)
 	if state.emojiPicker == nil {
 		t.Fatal("emoji picker did not open for the icon field")
 	}
@@ -22,16 +22,16 @@ func TestOpenFormTableEmojiPickerTargetsIconField(t *testing.T) {
 	if state.emojiPicker.initialEmoji != "📋" {
 		t.Fatalf("emoji picker initial emoji = %q, want 📋", state.emojiPicker.initialEmoji)
 	}
-	if len(app.formTableEmojiSearchEntries) < 5000 {
-		t.Fatalf("emoji picker search catalog count = %d, want at least 5000", len(app.formTableEmojiSearchEntries))
+	if len(app.formTables.emoji.formTableEmojiSearchEntries) < 5000 {
+		t.Fatalf("emoji picker search catalog count = %d, want at least 5000", len(app.formTables.emoji.formTableEmojiSearchEntries))
 	}
 
-	app.closeFormTableEmojiPicker()
+	app.formTables.closeFormTableEmojiPicker()
 	if state.emojiPicker != nil {
 		t.Fatal("emoji picker should close")
 	}
 
-	app.openFormTableEmojiPicker(1)
+	app.formTables.openFormTableEmojiPicker(1)
 	if state.emojiPicker != nil {
 		t.Fatal("emoji picker must not open for a non-woxImage field")
 	}
@@ -39,10 +39,10 @@ func TestOpenFormTableEmojiPickerTargetsIconField(t *testing.T) {
 
 func TestChooseFormTableEmojiCommitsAndCloses(t *testing.T) {
 	app := trayQueryEditorTestApp(t)
-	state := app.settingsTableEditor
-	app.openFormTableEmojiPicker(0)
+	state := app.formTables.settingsEditor
+	app.formTables.openFormTableEmojiPicker(0)
 
-	app.chooseFormTableEmoji("🤖")
+	app.formTables.chooseFormTableEmoji("🤖")
 	if state.emojiPicker != nil {
 		t.Fatal("emoji picker should close after choosing")
 	}
@@ -50,8 +50,8 @@ func TestChooseFormTableEmojiCommitsAndCloses(t *testing.T) {
 		t.Fatalf("icon after choosing = %q, want 🤖", value)
 	}
 
-	app.openFormTableEmojiPicker(0)
-	app.chooseFormTableEmoji("")
+	app.formTables.openFormTableEmojiPicker(0)
+	app.formTables.chooseFormTableEmoji("")
 	if state.emojiPicker == nil {
 		t.Fatal("empty emoji should not commit")
 	}
@@ -65,7 +65,7 @@ func TestWoxImageRowFieldIsNotTextEditable(t *testing.T) {
 
 func TestTrayQueryRowEditorFocusesQueryNotIcon(t *testing.T) {
 	app := trayQueryEditorTestApp(t)
-	state := app.settingsTableEditor
+	state := app.formTables.settingsEditor
 	if state.rowForm == nil {
 		t.Fatal("tray query row editor did not open")
 	}
@@ -99,19 +99,19 @@ func TestFormTableEmojiCatalogIncludesExpandedGroups(t *testing.T) {
 }
 
 func TestRememberFormTableEmojiMaintainsUniqueMRU(t *testing.T) {
-	app := &App{}
+	app := bindTestApp(&App{})
 	for index := 0; index < 30; index++ {
-		app.rememberFormTableEmoji(string(rune('A' + index)))
+		app.formTables.emoji.rememberFormTableEmoji(string(rune('A' + index)))
 	}
-	if len(app.recentFormTableEmojis) != 24 {
-		t.Fatalf("recent emoji count = %d, want 24", len(app.recentFormTableEmojis))
+	if len(app.formTables.emoji.recentFormTableEmojis) != 24 {
+		t.Fatalf("recent emoji count = %d, want 24", len(app.formTables.emoji.recentFormTableEmojis))
 	}
-	app.rememberFormTableEmoji("Z")
-	if app.recentFormTableEmojis[0] != "Z" || len(app.recentFormTableEmojis) != 24 {
-		t.Fatalf("recent emojis after reuse = %v", app.recentFormTableEmojis)
+	app.formTables.emoji.rememberFormTableEmoji("Z")
+	if app.formTables.emoji.recentFormTableEmojis[0] != "Z" || len(app.formTables.emoji.recentFormTableEmojis) != 24 {
+		t.Fatalf("recent emojis after reuse = %v", app.formTables.emoji.recentFormTableEmojis)
 	}
-	seen := make(map[string]struct{}, len(app.recentFormTableEmojis))
-	for _, emoji := range app.recentFormTableEmojis {
+	seen := make(map[string]struct{}, len(app.formTables.emoji.recentFormTableEmojis))
+	for _, emoji := range app.formTables.emoji.recentFormTableEmojis {
 		if _, exists := seen[emoji]; exists {
 			t.Fatalf("recent emojis contain duplicate %q", emoji)
 		}
@@ -121,12 +121,12 @@ func TestRememberFormTableEmojiMaintainsUniqueMRU(t *testing.T) {
 
 func TestFormTableEmojiPickerSearchAcceptsCommittedText(t *testing.T) {
 	app := trayQueryEditorTestApp(t)
-	app.openFormTableEmojiPicker(0)
+	app.formTables.openFormTableEmojiPicker(0)
 	host := woxwidget.NewHost(func(woxui.FrameInfo) woxwidget.Widget {
-		return app.buildFormTableOverlay(snapshotFormTableEditorLocked(app.settingsTableEditor), uiPalette{}, 900, 700, 1)
+		return app.formTables.buildFormTableOverlay(snapshotFormTableEditorLocked(app.formTables.settingsEditor), settingsPalette(), 900, 700, 1)
 	})
 	host.AttachServices(formTableHostServices{})
-	app.settingsHost = host
+	app.settingsWindow.host = host
 	frame := woxui.FrameInfo{Size: woxui.Size{Width: 900, Height: 700}, PixelSize: woxui.PixelSize{Width: 900, Height: 700}, Scale: 1}
 	displayList := woxui.DisplayList{}
 	host.Frame(&displayList, frame)
@@ -160,30 +160,33 @@ func TestFormTableEmojiPickerSearchAcceptsCommittedText(t *testing.T) {
 func trayQueryEditorTestApp(t *testing.T) *App {
 	t.Helper()
 	deps := CommonDeps{}
-	form := newHotkeySettingsForm(settingsData{
-		MainHotkey:            "Alt+Space",
-		SelectionHotkey:       "Alt+Shift+Space",
+	form := newGeneralQuerySettingsForm(settingsData{
 		TrayQueries:           json.RawMessage(`[{"Icon":{"ImageType":"emoji","ImageData":"📋"},"Query":"clipboard"}]`),
 		IsLinuxWaylandSession: false,
 	})
-	hotkeys := newHotkeySettingsController(deps)
-	hotkeys.SetForm(&form)
-	app := &App{
-		settingsOpen:   true,
-		settingTab:     "general",
-		hotkeySettings: hotkeys,
-		aiSettings:     newAISettingsController(deps),
-		pluginSettings: newPluginSettingsController(deps),
-		settingsSearch: newSettingsSearchController(deps),
-		themeSettings:  newThemeSettingsController(deps),
-		sharedEdit:     newSharedEditState(),
-		images:         map[string]*woxui.Image{},
-		imageRequested: map[string]string{},
-		imageLastUsed:  map[string]uint64{},
-		imageErrors:    map[string]string{},
-	}
-	app.openTrayQueryEditor(0)
-	if app.settingsTableEditor == nil || app.settingsTableEditor.rowForm == nil {
+	general := newGeneralSettingsController(deps, newSharedEditState())
+	general.SetForm(&form)
+	app := bindTestApp(&App{
+		settingsWindow: settingsWindowController{
+			open: true,
+			tab:  "general",
+		},
+		generalSettings: general,
+		hotkeySettings:  newHotkeySettingsController(deps),
+		aiSettings:      newAISettingsController(deps),
+		pluginSettings:  newPluginSettingsController(deps),
+		settingsSearch:  newSettingsSearchController(deps),
+		themeSettings:   newThemeSettingsController(deps),
+		sharedEdit:      newSharedEditState(),
+		imageStore: imageStore{
+			images:         map[string]*woxui.Image{},
+			imageRequested: map[string]string{},
+			imageLastUsed:  map[string]uint64{},
+			imageErrors:    map[string]string{},
+		},
+	})
+	app.hotkeySettings.openTrayQueryEditor(0)
+	if app.formTables.settingsEditor == nil || app.formTables.settingsEditor.rowForm == nil {
 		t.Fatal("tray query row editor did not open")
 	}
 	return app

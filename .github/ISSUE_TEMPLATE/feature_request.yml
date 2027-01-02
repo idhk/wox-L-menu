@@ -34,25 +34,12 @@ body:
     validations:
       required: false
 
-  - type: dropdown
-    id: platform
-    attributes:
-      label: Platform
-      description: Which platform is this feature for?
-      options:
-        - All platforms
-        - macOS
-        - Windows
-        - Linux
-    validations:
-      required: true
-
   - type: input
     id: wox_version
     attributes:
       label: Wox Version
-      description: You can find it in Wox Settings -> About
-      placeholder: v2.0.0
+      description: In Wox, type `copy version` to copy the current version. You can also find it in Settings -> About.
+      placeholder: 2.4.4
     validations:
       required: false
 

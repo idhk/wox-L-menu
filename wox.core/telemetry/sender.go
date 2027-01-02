@@ -10,9 +10,11 @@ import (
 	"runtime"
 	"time"
 
+	"wox/network"
 	"wox/setting"
 	"wox/updater"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 const (
@@ -51,6 +53,9 @@ type PresenceData struct {
 }
 
 func SendPresenceIfNeeded(ctx context.Context) {
+	if network.IsOffline() {
+		return
+	}
 	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
 
 	// Check if anonymous usage stats is enabled
@@ -80,7 +85,7 @@ func SendPresenceIfNeeded(ctx context.Context) {
 		sendCtx := util.NewTraceContext()
 		err := sendPresence(sendCtx, state, currentVersion, osFamily)
 		if err != nil {
-			util.GetLogger().Error(sendCtx, fmt.Sprintf("failed to send telemetry presence: %s", err.Error()))
+			util.GetLogger().Error(sendCtx, "failed to send telemetry presence: "+diagnostic.ErrorKind(err))
 		}
 	})
 }

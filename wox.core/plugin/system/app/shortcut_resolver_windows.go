@@ -7,13 +7,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"wox/util"
+	"wox/util/diagnostic"
 
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
-
-	"wox/util"
 )
 
 const (
@@ -34,12 +33,11 @@ type shortcutTargetCacheEntry struct {
 }
 
 type shortcutTargetResolver struct {
-	mutex   sync.RWMutex
-	entries map[string]shortcutTargetCacheEntry
+	entries *util.HashMap[string, shortcutTargetCacheEntry]
 }
 
 func newShortcutTargetResolver() *shortcutTargetResolver {
-	return &shortcutTargetResolver{entries: make(map[string]shortcutTargetCacheEntry)}
+	return &shortcutTargetResolver{entries: util.NewHashMap[string, shortcutTargetCacheEntry]()}
 }
 
 // resolveShortcutTarget reuses the target until the shortcut file changes.
@@ -55,9 +53,7 @@ func (r *shortcutTargetResolver) resolve(ctx context.Context, shortcutPath strin
 	}
 
 	cacheKey := strings.ToLower(filepath.Clean(shortcutPath))
-	r.mutex.RLock()
-	entry, cached := r.entries[cacheKey]
-	r.mutex.RUnlock()
+	entry, cached := r.entries.Load(cacheKey)
 	if cached && entry.modifiedUnixNano == fileInfo.ModTime().UnixNano() && entry.size == fileInfo.Size() {
 		return entry.targetPath, nil
 	}
@@ -66,18 +62,31 @@ func (r *shortcutTargetResolver) resolve(ctx context.Context, shortcutPath strin
 	if err != nil {
 		return "", err
 	}
-	r.mutex.Lock()
-	r.entries[cacheKey] = shortcutTargetCacheEntry{
+	r.entries.Store(cacheKey, shortcutTargetCacheEntry{
 		targetPath:       targetPath,
 		modifiedUnixNano: fileInfo.ModTime().UnixNano(),
 		size:             fileInfo.Size(),
-	}
-	r.mutex.Unlock()
+	})
 	return targetPath, nil
 }
 
 // resolveShortcutTargetUncached resolves a Windows shortcut using in-process COM APIs.
 func resolveShortcutTargetUncached(ctx context.Context, shortcutPath string) (string, error) {
+	target, err := readShortcutPropertyUncached(ctx, shortcutPath, "TargetPath")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(target) == "" {
+		// Shell namespace links can legitimately have no filesystem target.
+		// Revisit them when the shortcut changes instead of retrying each scan.
+		return "", fmt.Errorf("%w: shortcut target is empty", errSkipAppIndexing)
+	}
+	recordShortcutResolution(ctx, "native", shortcutPath)
+	return filepath.Clean(target), nil
+}
+
+// readShortcutPropertyUncached reads metadata without launching or saving the shortcut.
+func readShortcutPropertyUncached(ctx context.Context, shortcutPath, property string) (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -130,22 +139,13 @@ func resolveShortcutTargetUncached(ctx context.Context, shortcutPath string) (st
 		// Some shortcuts may not implement Resolve; treat as non-fatal.
 	}
 
-	targetVariant, err := oleutil.GetProperty(shortcutDispatch, "TargetPath")
+	targetVariant, err := oleutil.GetProperty(shortcutDispatch, property)
 	if err != nil {
-		return "", fmt.Errorf("read TargetPath property failed: %w", err)
+		return "", fmt.Errorf("read %s property failed: %w", property, err)
 	}
 	defer targetVariant.Clear()
 
-	targetPath := strings.TrimSpace(targetVariant.ToString())
-	if targetPath == "" {
-		return "", fmt.Errorf("shortcut target is empty")
-	}
-
-	cleanPath := filepath.Clean(targetPath)
-	recordShortcutResolution(ctx, "native", shortcutPath)
-
-	// Normalize path separators for downstream consumers.
-	return cleanPath, nil
+	return strings.TrimSpace(targetVariant.ToString()), nil
 }
 
 func recordShortcutResolution(ctx context.Context, mode string, shortcutPath string) {
@@ -166,9 +166,6 @@ func recordShortcutResolution(ctx context.Context, mode string, shortcutPath str
 
 	// Always log fallbacks. For native successes, sample the log to avoid noise.
 	if mode == "fallback" || total <= 10 || native%100 == 0 {
-		util.GetLogger().Debug(ctx, fmt.Sprintf(
-			"shortcut resolution stats: total=%d native=%d fallback=%d mode=%s path=%s",
-			total, native, fallback, mode, shortcutPath,
-		))
+		util.GetLogger().Debug(ctx, fmt.Sprintf("shortcut resolution stats: total=%d native=%d fallback=%d mode=%s pathKind=%s", total, native, fallback, mode, diagnostic.PathKind(shortcutPath)))
 	}
 }

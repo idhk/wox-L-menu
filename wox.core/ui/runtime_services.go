@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"wox/i18n"
+	"wox/network"
 	"wox/plugin"
 	"wox/ui/contract"
 	"wox/util"
@@ -19,6 +20,9 @@ func getRuntimeStatuses(ctx context.Context) []contract.RuntimeStatus {
 
 	statuses := make([]contract.RuntimeStatus, 0, len(plugin.AllHosts))
 	for _, runtimeHost := range plugin.AllHosts {
+		if !plugin.RuntimeSettingsVisible(runtimeHost) {
+			continue
+		}
 		runtime := string(runtimeHost.GetRuntime(ctx))
 
 		var pluginNames []string
@@ -59,6 +63,8 @@ func localizeRuntimeStatusMessage(ctx context.Context, runtime string, status pl
 		runtimeName = "Node.js"
 	case string(plugin.PLUGIN_RUNTIME_PYTHON):
 		runtimeName = "Python"
+	case string(plugin.PLUGIN_RUNTIME_WASM):
+		runtimeName = "WebAssembly"
 	}
 
 	// Keep raw resolver details out of localized settings text. LastStartError
@@ -126,5 +132,20 @@ func restartRuntimeHost(ctx context.Context, runtimeName string) error {
 	if runtime != plugin.PLUGIN_RUNTIME_NODEJS && runtime != plugin.PLUGIN_RUNTIME_PYTHON {
 		return fmt.Errorf("runtime %s does not support restart from settings", runtime)
 	}
+	if network.IsOffline() && plugin.IsRuntimeSuspendedOffline(runtime) {
+		return network.ErrOffline
+	}
 	return plugin.GetPluginManager().RestartHostForRuntime(ctx, runtime, nil, nil)
+}
+
+// refreshRuntimeHost re-detects a Node.js or Python interpreter and starts the host.
+func refreshRuntimeHost(ctx context.Context, runtimeName string) error {
+	runtime := plugin.ConvertToRuntime(runtimeName)
+	if runtime != plugin.PLUGIN_RUNTIME_NODEJS && runtime != plugin.PLUGIN_RUNTIME_PYTHON {
+		return fmt.Errorf("runtime %s does not support refresh from settings", runtime)
+	}
+	if network.IsOffline() && plugin.IsRuntimeSuspendedOffline(runtime) {
+		return network.ErrOffline
+	}
+	return plugin.GetPluginManager().RefreshHostForRuntime(ctx, runtime)
 }

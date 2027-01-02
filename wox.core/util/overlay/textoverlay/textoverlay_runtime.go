@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"wox/setting"
 	woxcomponent "wox/ui/launcher/component"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -50,6 +51,7 @@ type runtimeTextLayout struct {
 	textWidth      float32
 	textLayout     woxwidget.TextBlockLayout
 	scrollable     bool
+	toast          *toastLayout
 }
 
 type runtimeTextOverlay struct {
@@ -98,6 +100,10 @@ func showRuntimeTextOverlay(opts Options) bool {
 		runtimeTextOverlays[instance.id] = instance
 	}
 	runtimeTextOverlaysM.Unlock()
+	if opts.Toast != nil && !created {
+		// A replacement notification must not inherit the previous scroll position.
+		instance.scroll.JumpTo(0)
+	}
 	instance.options = opts
 	instance.icon = icon
 	instance.tipIcon = tipIcon
@@ -179,6 +185,9 @@ func (instance *runtimeTextOverlay) tryAutoClose() {
 }
 
 func (instance *runtimeTextOverlay) measure(window *woxui.Window, workArea woxui.Rect) runtimeTextLayout {
+	if instance.options.Toast != nil {
+		return instance.measureToast(window, workArea)
+	}
 	style := woxui.TextStyle{Size: textOverlayFontSize(instance.options)}
 	leadingWidth := float32(0)
 	if instance.options.Loading || instance.icon != nil {
@@ -210,14 +219,20 @@ func (instance *runtimeTextOverlay) measure(window *woxui.Window, workArea woxui
 	if tipWidth > 0 {
 		tipReserve += runtimeTextLeadingGap
 	}
+	hotkeyReserve := float32(0)
+	if len(instance.options.HotkeyLabels) > 0 {
+		_, hotkeyReserve = textOverlayHotkeyChip(window, instance.options.HotkeyLabels, overlay.CurrentThemeChrome())
+		hotkeyReserve += runtimeTextLeadingGap
+	}
 
 	natural, _ := window.MeasureText(instance.options.Message, style)
 	padding := textOverlayPadding(instance.options)
-	windowWidth := natural.Size.Width + leadingReserve + tipReserve + closeReserve + padding.Left + padding.Right
+	reservedWidth := leadingReserve + tipReserve + hotkeyReserve + closeReserve + padding.Left + padding.Right
+	windowWidth := reservedWidth + natural.Size.Width
 	if titleBarHeight > 0 && (instance.options.Title != "" || instance.titleIcon != nil) {
 		titleWidth := float32(0)
 		if instance.options.Title != "" {
-			title, _ := window.MeasureText(instance.options.Title, woxui.TextStyle{Size: 13, Weight: woxui.FontWeightSemibold})
+			title, _ := window.MeasureText(instance.options.Title, woxui.TextStyle{Size: textOverlayScaled(13), Weight: woxui.FontWeightSemibold})
 			titleWidth = title.Size.Width
 		}
 		titleLeading := float32(12)
@@ -249,10 +264,13 @@ func (instance *runtimeTextOverlay) measure(window *woxui.Window, workArea woxui
 	}
 
 	contentWidth := max(float32(1), windowWidth-padding.Left-padding.Right)
-	textWidth := max(float32(1), contentWidth-leadingReserve-tipReserve-closeReserve)
+	textWidth := max(float32(1), windowWidth-reservedWidth)
 	textLayout := woxwidget.LayoutTextBlock(window, instance.options.Message, style, textWidth, 0, 0)
 	textHeight := textLayout.Size.Height + runtimeTextBottomPadding
 	rowHeight := max(textHeight, leadingWidth)
+	if hotkeyReserve > 0 {
+		rowHeight = max(rowHeight, textOverlayScaled(woxcomponent.DefaultKeycapHeight))
+	}
 	if instance.options.Closable {
 		rowHeight = max(rowHeight, runtimeTextCloseSize)
 	}
@@ -276,7 +294,9 @@ func (instance *runtimeTextOverlay) measure(window *woxui.Window, workArea woxui
 		viewportHeight: viewportHeight,
 		textWidth:      textWidth,
 		textLayout:     textLayout,
-		scrollable:     textHeight > viewportHeight,
+		// Compare against naturalHeight before padding round-trips can lose a float32 ULP
+		// and falsely mark an unclamped overlay as scrollable.
+		scrollable: windowHeight < naturalHeight && textHeight > viewportHeight,
 	}
 }
 
@@ -294,16 +314,13 @@ func runtimeTextWindowHeight(natural, requested, maximum float32) float32 {
 	return max(runtimeTextPaddingY*2+1, min(natural, maximum))
 }
 
-func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widget {
+// buildTextContent lays out ordinary text overlays and dialog bodies.
+func (instance *runtimeTextOverlay) buildTextContent(chrome overlay.ThemeChrome) woxwidget.Widget {
 	layout := instance.layout
-	chrome := overlay.CurrentThemeChrome()
 	textColor := chrome.Foreground
 	mutedColor := textOverlayMutedColor(chrome)
 	style := woxui.TextStyle{Size: textOverlayFontSize(instance.options)}
-	text := woxwidget.TextBlock{
-		Value: instance.options.Message, Style: style, Color: textColor, Width: layout.textWidth,
-		LineHeight: layout.textLayout.LineHeight, Centered: instance.options.CenterContent, Layout: &layout.textLayout,
-	}
+	text := instance.overlayMessage(layout, style, textColor, chrome)
 	var textContent woxwidget.Widget = text
 	if layout.scrollable {
 		var keepVisible *woxwidget.ScrollRange
@@ -320,22 +337,29 @@ func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widge
 			},
 		})
 	}
-
 	row := []woxwidget.Widget{}
+	var leading woxwidget.Widget
 	if instance.options.Loading {
 		size := float32(instance.options.IconSize)
 		if size <= 0 {
 			size = 24
 		}
-		row = append(row, woxcomponent.WoxLoadingIndicator(size, textColor))
+		leading = woxcomponent.WoxLoadingIndicator(size, textColor)
 	} else if instance.icon != nil {
 		size := float32(instance.options.IconSize)
 		if size <= 0 {
 			size = 24
 		}
-		row = append(row, woxwidget.Image{Source: instance.icon, Width: size, Height: size, Fit: woxwidget.ImageFitContain})
+		leading = woxwidget.Image{Source: instance.icon, Width: size, Height: size, Fit: woxwidget.ImageFitContain}
+	}
+	if leading != nil {
+		textContent = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: runtimeTextLeadingGap, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{leading, textContent}}
 	}
 	row = append(row, textContent)
+	if len(instance.options.HotkeyLabels) > 0 {
+		chip, _ := textOverlayHotkeyChip(instance.window, instance.options.HotkeyLabels, chrome)
+		row = append(row, chip)
+	}
 	if instance.tipIcon != nil {
 		size := float32(instance.options.TooltipIconSize)
 		if size <= 0 {
@@ -350,16 +374,7 @@ func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widge
 			HoverBackground: textOverlayHoverFill(chrome), OnTap: func() { overlay.RequestClose(instance.id) },
 		}))
 	}
-	crossAxis := woxwidget.CrossAxisCenter
-	rowHeight := max(layout.textLayout.Size.Height+runtimeTextBottomPadding, runtimeTextCloseSize)
-	if instance.options.Loading || instance.icon != nil {
-		iconSize := float32(instance.options.IconSize)
-		if iconSize <= 0 {
-			iconSize = 24
-		}
-		rowHeight = max(rowHeight, iconSize)
-	}
-	rowWidget := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: runtimeTextLeadingGap, CrossAxisAlignment: crossAxis, Children: row}
+	rowWidget := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: runtimeTextLeadingGap, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: row}
 	children := []woxwidget.StackChild{}
 	if layout.scrollable {
 		children = append(children, woxwidget.StackChild{Top: 0, Child: rowWidget})
@@ -383,9 +398,22 @@ func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widge
 			Background: background, HoverBackground: woxui.Color{R: 255, G: 255, B: 255, A: 55}, OnTap: instance.copy,
 		})})
 	}
+	return woxwidget.Stack{Width: layout.contentSize.Width, Height: layout.contentSize.Height, Children: children}
+}
 
-	content := woxwidget.Stack{Width: layout.contentSize.Width, Height: layout.contentSize.Height, Children: children}
-	radius, borderWidth, borderColor := runtimeTextWindowChrome(runtime.GOOS)
+// build shares the native window material while keeping each content layout independent.
+func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widget {
+	layout := instance.layout
+	chrome := overlay.CurrentThemeChrome()
+	padding := textOverlayPadding(instance.options)
+	var content woxwidget.Widget
+	if layout.toast != nil {
+		content = instance.buildToast(chrome)
+		padding = layout.toast.padding
+	} else {
+		content = instance.buildTextContent(chrome)
+	}
+	radius, borderWidth, borderColor := runtimeTextWindowChrome()
 	rootChildren := []woxwidget.StackChild{{Child: woxwidget.Container{
 		Width: frame.Size.Width, Height: frame.Size.Height,
 		Color:  chrome.Background,
@@ -394,13 +422,76 @@ func (instance *runtimeTextOverlay) build(frame woxui.FrameInfo) woxwidget.Widge
 	if layout.titleBarHeight > 0 {
 		rootChildren = append(rootChildren, woxwidget.StackChild{Child: instance.buildTitleBar(frame.Size.Width, frame.WindowFocused, chrome)})
 	}
-	padding := textOverlayPadding(instance.options)
 	rootChildren = append(rootChildren, woxwidget.StackChild{Left: padding.Left, Top: layout.titleBarHeight + padding.Top, Child: content})
 	root := woxwidget.Stack{Width: frame.Size.Width, Height: frame.Size.Height, Children: rootChildren}
 	if instance.options.OnClick != nil {
 		return woxwidget.Gesture{ID: "text-overlay-click", OnTap: func() { instance.options.OnClick() }, Child: root}
 	}
 	return root
+}
+
+// A clickable hint lets the panel handle taps on its label. Copyable results
+// keep the text field so users can drag to select part of the message.
+func (instance *runtimeTextOverlay) overlayMessage(layout runtimeTextLayout, style woxui.TextStyle, color woxui.Color, chrome overlay.ThemeChrome) woxwidget.Widget {
+	if instance.options.CenterContent || (instance.options.OnClick != nil && !instance.options.ShowCopyButton) {
+		return woxwidget.TextBlock{
+			Value: instance.options.Message, Style: style, Color: color, Width: layout.textWidth,
+			LineHeight: layout.textLayout.LineHeight, Centered: instance.options.CenterContent, Layout: &layout.textLayout,
+		}
+	}
+	lineHeight := layout.textLayout.LineHeight
+	if lineHeight <= 0 {
+		lineHeight = style.Size + 6
+	}
+	lines := woxcomponent.TextFieldVisualLineCount(instance.options.Message, instance.window, style, layout.textWidth, nil)
+	height := max(lineHeight, layout.textLayout.Size.Height, float32(max(1, lines))*lineHeight+1)
+	return woxcomponent.WoxTextField(instance.messageField(style, color, chrome, layout.textWidth, height, lineHeight, lines))
+}
+
+// messageField keeps the original message available for selection and copying.
+func (instance *runtimeTextOverlay) messageField(style woxui.TextStyle, color woxui.Color, chrome overlay.ThemeChrome, width, height, lineHeight float32, lines int) woxcomponent.TextFieldProps {
+	id := "text-overlay-message"
+	if instance.id != "" {
+		id += "-" + instance.id
+	}
+	return woxcomponent.TextFieldProps{
+		ID: id, Label: instance.options.Message, Width: width, Height: height,
+		Padding: woxwidget.Insets{Bottom: 1}, Transparent: true, DisableHover: true,
+		Style: style, LineHeight: lineHeight, TextColor: color, Value: instance.options.Message,
+		ReadOnly: true, MaxLines: max(8, lines+4), Window: instance.window, Theme: textOverlayFieldTheme(chrome),
+	}
+}
+
+// textOverlayFieldTheme maps overlay chrome onto the selection colors a read-only field needs.
+func textOverlayFieldTheme(chrome overlay.ThemeChrome) woxcomponent.ControlTheme {
+	selection := woxui.Color{R: 255, G: 255, B: 255, A: 61}
+	selectionText := chrome.Foreground
+	if chrome.Light {
+		selection = woxui.Color{R: 82, G: 157, B: 247, A: 204}
+		selectionText = woxui.Color{R: 255, G: 255, B: 255, A: 255}
+	}
+	return woxcomponent.ControlTheme{
+		Background:              chrome.Background,
+		Focus:                   chrome.Foreground,
+		TextSelectionBackground: selection,
+		TextSelectionText:       selectionText,
+		InputText:               chrome.Foreground,
+		BodyText:                chrome.Foreground,
+	}
+}
+
+// Measure and draw the same keycaps so wrapped tooltip text leaves room for the whole shortcut.
+func textOverlayHotkeyChip(window *woxui.Window, labels []string, chrome overlay.ThemeChrome) (woxwidget.Widget, float32) {
+	background := woxui.Color{R: 255, G: 255, B: 255, A: 28}
+	border := woxui.Color{R: 255, G: 255, B: 255, A: 70}
+	if chrome.Light {
+		background = woxui.Color{R: 0, G: 0, B: 0, A: 20}
+		border = woxui.Color{R: 0, G: 0, B: 0, A: 50}
+	}
+	return woxcomponent.WoxHotkey(woxcomponent.HotkeyProps{
+		Labels: labels, Foreground: chrome.Foreground, Background: background, Border: border,
+		DensityScale: setting.CurrentUiDensityScale(), Compact: true, Window: window,
+	})
 }
 
 // applyTextOverlayTheme matches native vibrancy and painted chrome to the Wox theme.
@@ -442,13 +533,19 @@ func textOverlayHoverFill(chrome overlay.ThemeChrome) woxui.Color {
 	return woxui.Color{R: 255, G: 255, B: 255, A: 20}
 }
 
+// textOverlayScaled applies the current interface size to an authored overlay size.
+func textOverlayScaled(size float32) float32 {
+	return setting.ScaleUiDensity(size, setting.PeekUiDensity())
+}
+
 // textOverlayFontSize resolves the message font size, defaulting to the shared
-// overlay size when the caller did not request a custom one.
+// overlay size when the caller did not request a custom one. Both paths follow UiDensity.
 func textOverlayFontSize(options Options) float32 {
-	if options.FontSize > 0 {
-		return options.FontSize
+	size := options.FontSize
+	if size <= 0 {
+		size = DefaultFontSize
 	}
-	return DefaultFontSize
+	return textOverlayScaled(size)
 }
 
 // textOverlayPadding resolves the panel padding, defaulting to the shared
@@ -460,25 +557,22 @@ func textOverlayPadding(options Options) woxwidget.Insets {
 	return woxwidget.Insets{Left: runtimeTextPaddingX, Top: runtimeTextPaddingY, Right: runtimeTextPaddingX, Bottom: runtimeTextPaddingY}
 }
 
-// runtimeTextWindowChrome returns the widget-drawn window outline. Windows DWM
-// and macOS NSVisualEffectView already clip the overlay, so a second 14px stroke
-// reads as double corners. Linux without compositor blur paints a rounded
-// outline on a square GTK window. Linux compositor blur is a rectangle, so
-// the overlay stays square instead of leaking the desktop at the corners.
-func runtimeTextWindowChrome(goos string) (radius, borderWidth float32, borderColor woxui.Color) {
-	if goos == "linux" {
-		radius = woxui.NativeWindowCornerRadius(runtimeTextSystemCornerRadius)
-		if radius <= 0 {
-			return 0, 0, woxui.Color{}
-		}
-		return radius, 1, woxui.Color{R: 255, G: 255, B: 255, A: 30}
+func runtimeTextWindowChrome() (radius, borderWidth float32, borderColor woxui.Color) {
+	return textOverlayWindowChrome(runtime.GOOS, woxui.NativeWindowCornerRadius(runtimeTextSystemCornerRadius))
+}
+
+// Windows and macOS clip the overlay themselves. Only Linux without rectangular
+// compositor blur needs a painted outline around the rounded GTK content.
+func textOverlayWindowChrome(goos string, nativeRadius float32) (radius, borderWidth float32, borderColor woxui.Color) {
+	if goos != "linux" || nativeRadius <= 0 {
+		return 0, 0, woxui.Color{}
 	}
-	return 0, 0, woxui.Color{}
+	return nativeRadius, 1, woxui.Color{R: 255, G: 255, B: 255, A: 30}
 }
 
 // runtimeTextCopyTooltip builds the compact copy-feedback overlay.
 func runtimeTextCopyTooltip(width float32, label string, style woxui.TextStyle, foreground woxui.Color) woxwidget.Container {
-	radius, borderWidth, borderColor := runtimeTextWindowChrome(runtime.GOOS)
+	radius, borderWidth, borderColor := runtimeTextWindowChrome()
 	return woxwidget.Container{
 		Width: width, Height: runtimeTextTooltipHeight,
 		Color:  textOverlaySurfaceFill(),
@@ -536,7 +630,7 @@ func (instance *runtimeTextOverlay) buildTitleBar(width float32, active bool, ch
 		}
 		titleRow = append(titleRow, woxwidget.TextBlock{
 			Value: instance.options.Title, Width: textWidth, MaxLines: 1, ShrinkWrap: true,
-			Style: woxui.TextStyle{Size: 13, Weight: woxui.FontWeightSemibold}, Color: foreground,
+			Style: woxui.TextStyle{Size: textOverlayScaled(13), Weight: woxui.FontWeightSemibold}, Color: foreground,
 		})
 	}
 	if len(titleRow) > 0 {
@@ -554,7 +648,7 @@ func (instance *runtimeTextOverlay) buildTitleBar(width float32, active bool, ch
 			background = woxui.Color{R: 255, G: 255, B: 255, A: 255}
 		}
 		children = append(children, woxwidget.StackChild{Child: woxcomponent.WindowCloseChrome(woxcomponent.WindowCloseChromeProps{
-			ID: "text-overlay-close", Width: width, Platform: runtime.GOOS, Theme: woxcomponent.Theme{Background: background, ToolbarText: foreground}, Active: active,
+			ID: "text-overlay-close", Width: width, Platform: runtime.GOOS, Theme: woxcomponent.ControlTheme{Background: background, ChromeText: foreground}, Active: active,
 			OnClose: func() { overlay.RequestClose(instance.id) },
 		})})
 		if runtime.GOOS != "darwin" {
@@ -618,7 +712,7 @@ func (instance *runtimeTextOverlay) showCopyTooltip() {
 		return
 	}
 	label := instance.copyTooltipLabel()
-	style := woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}
+	style := woxui.TextStyle{Size: textOverlayScaled(11), Weight: woxui.FontWeightSemibold}
 	metrics, _ := instance.window.MeasureText(label, style)
 	width := max(float32(48), metrics.Size.Width+16)
 	x, y := runtimeTextCopyTooltipAnchor(windowBounds, instance.copyAnchor)

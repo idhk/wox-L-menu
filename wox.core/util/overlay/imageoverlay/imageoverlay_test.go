@@ -1,6 +1,11 @@
 package imageoverlay
 
 import (
+	"context"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -101,7 +106,7 @@ func TestImageOverlayMacOSTitleOmitsIcon(t *testing.T) {
 		Width: 400, Height: 280, Title: "shot.png", Platform: "darwin",
 		Logo:   &woxui.Image{},
 		Colors: ThemeColors{Foreground: woxui.Color{A: 255}},
-	}, "", "", nil, nil).(woxwidget.Stack)
+	}, "", nil).(woxwidget.Stack)
 	title, ok := chrome.Children[3].Child.(woxwidget.Align)
 	if !ok {
 		t.Fatalf("macOS title = %T, want Align", chrome.Children[3].Child)
@@ -117,7 +122,7 @@ func TestImageOverlayChromePaintsThemeBackground(t *testing.T) {
 	chrome := buildImageOverlayChrome(imageOverlayTitleBarProps{
 		Width: 400, Height: 280, Title: "shot.png", Platform: "darwin",
 		Colors: ThemeColors{Background: background, Foreground: woxui.Color{A: 255}, Toolbar: woxui.Color{A: 255}},
-	}, "", "", nil, nil).(woxwidget.Stack)
+	}, "", nil).(woxwidget.Stack)
 	panel, ok := chrome.Children[0].Child.(woxwidget.Container)
 	if !ok {
 		t.Fatalf("chrome panel = %T, want Container", chrome.Children[0].Child)
@@ -132,7 +137,7 @@ func TestImageOverlayChromePaintsWindowsTitleBar(t *testing.T) {
 	chrome := buildImageOverlayChrome(imageOverlayTitleBarProps{
 		Width: 400, Height: 280, Title: "shot.png", Platform: "windows",
 		Colors: ThemeColors{Background: background, Foreground: woxui.Color{A: 255}, Toolbar: woxui.Color{A: 255}},
-	}, "", "", nil, nil).(woxwidget.Stack)
+	}, "", nil).(woxwidget.Stack)
 	panel, ok := chrome.Children[0].Child.(woxwidget.Container)
 	if !ok {
 		t.Fatalf("Windows chrome panel = %T, want Container", chrome.Children[0].Child)
@@ -147,7 +152,7 @@ func TestImageOverlayChromeOmitsWidgetWindowOutline(t *testing.T) {
 		chrome := buildImageOverlayChrome(imageOverlayTitleBarProps{
 			Width: 400, Height: 280, Title: "clipboard", Platform: platform,
 			Colors: ThemeColors{Background: woxui.Color{A: 255}, Border: woxui.Color{A: 30}},
-		}, "", "", nil, nil).(woxwidget.Stack)
+		}, "", nil).(woxwidget.Stack)
 		panel, ok := chrome.Children[0].Child.(woxwidget.Container)
 		if !ok {
 			t.Fatalf("%s panel = %T, want Container", platform, chrome.Children[0].Child)
@@ -172,6 +177,25 @@ func TestImageOverlayDefaultPositionUsesMouseScreenCenter(t *testing.T) {
 	}
 }
 
+func TestNewRuntimeOverlayImageRetainsPackedRGBA(t *testing.T) {
+	source := image.NewRGBA(image.Rect(10, 20, 12, 21))
+	source.SetRGBA(10, 20, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	got, err := newRuntimeOverlayImage(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Width != 2 || got.Height != 1 {
+		t.Fatalf("runtime image size = %dx%d, want 2x1", got.Width, got.Height)
+	}
+	if pixel := got.RGBAAt(1, 0); pixel.A != 0 {
+		t.Fatalf("pinned image filled transparent corner: %+v", pixel)
+	}
+	source.SetRGBA(11, 20, color.RGBA{R: 9, G: 8, B: 7, A: 255})
+	if pixel := got.RGBAAt(1, 0); pixel.R != 9 || pixel.G != 8 || pixel.B != 7 {
+		t.Fatalf("retained pixel = %+v, want the composited buffer", pixel)
+	}
+}
+
 func TestNormalizeImageOverlayOptionsKeepsExplicitPinPosition(t *testing.T) {
 	opts := normalizeImageOverlayOptions(Options{
 		AbsolutePosition: true,
@@ -192,5 +216,59 @@ func TestFitImageOverlaySizeToScreenCapsToPointerDisplay(t *testing.T) {
 	width, height = fitImageOverlaySizeToScreen(400, 300, screen.Size{Width: 1000, Height: 800})
 	if width != 400 || height != 300 {
 		t.Fatalf("small image size = %vx%v, want original 400x300", width, height)
+	}
+}
+
+// Enlarging a remote screenshot should decode the full cached file in the overlay owner.
+func TestOverlayUsesRemoteCacheOwner(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "*.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(file, image.NewRGBA(image.Rect(0, 0, 300, 100))); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source := common.NewWoxImageUrl("https://example.invalid/full.png")
+	opts := Options{Image: source, ResolveURL: func(_ context.Context, img common.WoxImage) (common.WoxImage, error) {
+		if img.ImageData != source.ImageData {
+			t.Fatal("wrong preview URL")
+		}
+		return common.NewWoxImageAbsolutePath(file.Name()), nil
+	}}
+	prepared, width, height, err := prepareImageOverlay(t.Context(), opts)
+	if err != nil || prepared.filePath != file.Name() || width != 300 || height != 100 {
+		t.Fatalf("prepared overlay: %+v %vx%v %v", prepared, width, height, err)
+	}
+	pixels, err := decodeOverlayImage(prepared)
+	if err != nil || pixels.Bounds() != image.Rect(0, 0, 300, 100) {
+		t.Fatalf("full size decode failed: %v", err)
+	}
+}
+
+// An overlay can move displays, resize or switch appearance without reloading the document.
+func TestPrepareSVGOverlayIsScalable(t *testing.T) {
+	source := common.NewWoxImageSvg(`<svg viewBox="0 0 20 10"><rect width="20" height="10" fill="var(--wox-theme-icon-color)"/></svg>`)
+	prepared, width, height, err := prepareImageOverlay(t.Context(), Options{Image: source})
+	if err != nil || width != 20 || height != 10 || prepared.vector == nil || prepared.image != nil {
+		t.Fatalf("bad vector overlay: %+v %v", prepared, err)
+	}
+	for _, dark := range []bool{true, false, true} {
+		vector := prepared.vector.ForTheme(dark)
+		if !vector.IsScalable() {
+			t.Fatal("preview lost its source")
+		}
+		for _, width := range []int{72, 108, 144} {
+			img := vector.RasterAt(width, width/2)
+			if img == nil || img.Width != width || img.Height != width/2 {
+				t.Fatalf("bad raster size at %d", width)
+			}
+			c := img.RGBAAt(width/2, width/4)
+			if c.A != 255 || dark && c.R != 255 || !dark && c.R != 0 {
+				t.Fatalf("dark=%v color=%+v", dark, c)
+			}
+		}
 	}
 }

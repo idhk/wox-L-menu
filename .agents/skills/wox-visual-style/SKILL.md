@@ -1,92 +1,71 @@
 ---
 name: wox-visual-style
-description: Design, implement, refactor, or review the visual style of Wox's portable Go UI under wox.core/ui. Use for Settings, dialogs, forms, tables, catalogs, management pages, shared Wox controls, typography, semantic colors, spacing, alignment, icons, control sizing, and default, hover, pressed, selected, focused, disabled, loading, empty, and error states. Also use to audit visual consistency or decide whether appearance belongs in launcher/component or launcher/view. Treat the Launcher query surface and Action Panel as explicit special contracts instead of forcing the ordinary Settings control-size system onto them.
+description: Design, implement, refactor, or review Wox's portable Go UI under wox.core/ui. Use for visual hierarchy, typography, color, icons, spacing, alignment, sizing, responsive layouts, interaction states, accessibility, and consistency across Settings, dialogs, forms, tables, catalogs, Launcher, homepage widgets, Action Panel, and previews. Use when deciding whether styling belongs in a shared control or a view.
 ---
 
 # Wox Visual Style
 
-Apply one coherent visual language to Wox Go UI without changing business behavior accidentally.
+Read the [shared visual rules](references/visual-style-guide.md) and the modules relevant to the task. Use production code and tests to identify deviations. Keep shared principles in the guide and maintain each specific rule in its owning module. Keep feature-specific decisions in the owning code, tests, or documentation.
 
-## Load the visual contract
+## Choose the relevant modules
 
-Read [references/visual-style-guide.md](references/visual-style-guide.md) completely before designing, reviewing, or editing UI. Treat it as the sole visual policy for Wox Go UI. Treat production components and tests as implementation evidence; when they disagree with the guide, report or fix the implementation drift instead of silently redefining the guide from current code.
+| When working on | Read |
+| --- | --- |
+| Settings pages, page headers, groups, fields, spacing, dashboards | [Settings](references/settings.md) |
+| Plugin and theme lists, search, dividers, detail panes | [Catalogs](references/catalogs.md) |
+| Ordinary controls, form fields, dialogs, onboarding management | [Controls and dialogs](references/controls-and-dialogs.md) |
+| Settings grids, headings, descriptions, actions, empty states | [Tables](references/tables.md) |
+| Keycaps, shortcuts, recording feedback, platform symbols | [Hotkeys](references/hotkeys.md) |
+| Launcher query, results, grid, toolbar, previews | [Launcher](references/launcher.md) |
+| Action Panel rows, selection, icons, search | [Action Panel](references/action-panel.md) |
+| Homepage widget cards, metadata, charts, update age | [Homepage widgets](references/homepage-widgets.md) |
 
-Also read the repository `AGENTS.md`, `README.md`, `Wox.code-workspace`, and `wox.core/ui/README.md` before refactors.
+Follow cross-links only for affected surfaces. Combine modules for changes spanning surfaces. For AI table spacing, read Settings and Tables. For a shortcut recorder in a table, include Hotkeys. For widget management use Settings, and add Homepage widgets when changing the cards themselves.
 
-## Classify the surface
+Before refactors, also read `AGENTS.md`, `README.md`, `Wox.code-workspace`, and `wox.core/ui/README.md`.
 
-Classify the requested surface before applying size rules:
+## Establish the context
 
-- Apply the ordinary control system to Settings, dialogs, forms, tables, catalogs, onboarding management controls, and other application-management pages.
-- Keep the Launcher query, its accessories, results, toolbar, refinements, and Glance under launcher density and theme geometry.
-- Keep the complete Action Panel, including its filter and rows, under its own geometry contract.
-- Keep native window controls and platform-owned dialogs under the platform contract.
+1. Identify the user's task, the first thing they need to see, and the action they need to reach.
+2. Classify the surface as ordinary controls, Launcher, Action Panel, or platform-owned UI. Check the applicable size, density, and theme rules.
+3. Inspect the shared control, its tests, and the relevant theme and typography definitions. Trace other uses, including previews and demos. When auditing, distinguish current behavior from intended behavior.
 
-Do not use a special-surface exception to justify page-local styling elsewhere.
+## Review the design
 
-## Inspect the current contract
+Use these questions before choosing a layout and again when reviewing the result.
 
-1. Inspect the nearest shared `Wox*` component and its focused tests.
-2. Inspect `launcher/component/wox_theme.go`, `launcher/component/typography.go`, and `launcher/theme.go` when colors or type are involved.
-3. Inspect relevant views for repeated literals, primitive interactive controls, and inconsistent state handling.
-4. Check whether the same semantic control exists on other production pages.
-5. Record current values separately from target values when auditing known drift.
+- **Hierarchy** — What draws the eye first? Which competing details can be quieted or removed?
+- **Space** — What gives way first when width or height runs out? Can users still distinguish items, reach the main action, and recover the full content?
+- **Alignment** — Do related elements read as a group? Do text and symbols look aligned while controls remain easy to target?
+- **Stability** — Can users move through states by keyboard or pointer without losing their place or shifting nearby targets?
+- **Consistency** — Do equivalent controls, previews, and demos convey the same hierarchy and states?
 
-Useful focused searches include:
+For review-only requests, report concrete issues, their impact, the owning layer, and the recommended fix. Leave files unchanged.
 
-```bash
-rg -n 'Wox(Button|TextField|Dropdown|Checkbox|Switch|IconButton)' wox.core/ui/launcher
-rg -n 'woxwidget\.Gesture\{' wox.core/ui/launcher/view
-rg -n 'TextStyle\{Size:|Height:|Radius:|Color: woxui\.Color' wox.core/ui/launcher/view
-rg -n 'BorderWidth: [0-9]+\.|Radius: [0-9]+\.|LineHeight: [0-9]+\.|TextStyle\{Size: [0-9]+\.[0-9]' wox.core/ui/launcher
-```
+## Implement at the owning layer
 
-Interpret results in context. Primitive gestures are valid for page-specific pointer regions and tooltips; they are a defect when they recreate a reusable control contract.
-
-## Design or review the change
-
-1. Identify each element's semantic role, size tier, visual state, and alignment group.
-2. Use semantic theme roles and shared typography instead of raw colors or page-local type scales.
-3. Use the ordinary 32-unit control height only inside its defined scope. Preserve special Launcher and Action Panel geometry. Author only whole logical units for size, padding, gap, radius, border, font size, and line height.
-4. Align controls by interaction frame and centerline. Preserve the internal geometry of checkboxes and switches.
-5. Cover every applicable state from the state matrix, including non-color cues and accessibility semantics.
-6. Prefer an existing categorized SVG from `wox.core/common/icons.go`; add a reusable icon there before introducing a local asset.
-7. Check light and dark themes, long or translated text, narrow widths, scrolling, logical units, DPI boundaries, and disabled/error content.
-
-Express alignment through layout primitives first: use `Align`, Flex main/cross-axis alignment, `Expanded`, or `Constrained` to center and place controls. Do not hand-calculate offsets such as `(rowHeight-controlHeight)/2`, or use padding as a substitute for alignment; improve the owning layout/component boundary when the existing primitives cannot express the relationship.
-
-When reviewing only, report concrete violations with the owning layer and recommended shared fix. Do not mutate files unless the user requested implementation.
-
-## Implement at the correct layer
-
-- Put reusable geometry, appearance, pointer states, focus treatment, and accessibility in `launcher/component`.
-- Keep page hierarchy, responsive composition, and genuinely page-specific spacing in `launcher/view`.
+- Reuse shared controls and semantic styles. Keep page-specific layout decisions in the view.
+- Share metrics where elements must stay in sync. Keep Launcher and Action Panel geometry independent of ordinary control defaults.
 - Keep mutable interaction state below `launcher.App` and preserve `widget.Boundary.Build` purity.
-- Centralize stable metrics used by multiple production surfaces. Do not add a token for a single local constraint.
-- Keep ordinary control size explicit through shared defaults or a semantic size API; do not copy the same height into call sites.
-- Keep Launcher and Action Panel metrics independent so ordinary component changes cannot alter their geometry accidentally.
-- Prefer layout components over manual alignment math. Center controls with `Align` or Flex alignment and reserve padding for actual content insets, not positional compensation.
-- Add English intent comments only for non-obvious visual constraints or exceptions.
+- Preserve values, callbacks, focus order, IME ownership, keyboard activation, scrolling, and window lifecycle unless the request changes them.
 
-Preserve existing behavior unless the request includes interaction changes. A visual refactor must not alter values, callbacks, focus order, IME ownership, keyboard activation, scrolling, or window lifecycle.
+## Verify visible changes offscreen
+
+For every user-visible Wox UI change, generate and inspect previews before delivery, even when the user did not request screenshots. This applies to visible changes from shared controls, themes, icons, text, and state logic as well as view code.
+
+1. Exercise the changed production widget tree or paint function in its surrounding layout. Use synthetic data and deterministic state. Reuse an existing preview harness when possible. For a one-off preview, inject a temporary same-package Go test with `go test -overlay`. Keep temporary tests and PNGs outside the checkout. Keep reusable regression tests with the owning feature.
+2. Use [RenderOffscreen](../../../wox.core/ui/runtime/drawing.go) with physical bitmap dimensions of `ceil(logicalSize × scale)` on each axis. Pass the scale separately and keep layout bounds in logical units. Render at 1× and 2×, adding fractional scales when rounding or DPI matters. Use the callback's window for font measurement and its display list for painting. [RenderThemePreview](../../../wox.core/ui/launcher/theme_preview.go) illustrates the pattern.
+3. Cover the default state and each changed state, including affected secondary menus. Exercise relevant themes, backgrounds, long translations, and constrained sizes. For transitions, capture a timed sequence. For preview/export parity, also check output from the actual export path.
+4. Encode the pixels as PNG and open the images at native resolution. Check alignment, legibility, clipping, contrast, and movement between states against the request or approved design. Fix defects and repeat with the final code. A passing test or a separately drawn mockup cannot establish visual correctness.
+5. Embed a representative final preview in the reply and link the full-resolution renders. A labeled comparison sheet works well for multiple states. Identify the platform, scales, and states inspected. If offscreen rendering is unavailable or misses a native surface, explain the concrete gap, verify what is possible, and label any substitute evidence.
 
 ## Validate proportionally
 
-1. Format changed Go files with `gofmt`.
-2. Run the narrowest affected component and view tests from `wox.core`.
-3. Run `GOCACHE=/tmp/wox-go-cache make test-go-ui-unit` from the repository root when shared components, widget behavior, or broad launcher UI changed.
-4. Add focused source tests for size tiers, alignment, states, semantics, and special-surface isolation.
-5. Review the diff for duplicated literals and accidental Launcher or Action Panel changes.
+1. Check affected states and transitions with long or translated text, constrained space, relevant densities, and supported appearances. Compare affected previews with the live design.
+2. Add focused tests for changed layout, states, semantics, and isolation between surfaces. Format changed Go files with `gofmt` and run the affected component and view tests from `wox.core`.
+3. For shared controls, widget changes, or broad Launcher changes, run `GOCACHE=/tmp/wox-go-cache make test-go-ui-unit` from the repository root.
+4. Run the applicable module checks. Review the diff for duplicated styling and unintended changes to other surfaces.
 
-Source inspection is the default. Request permission before launching Wox for runtime comparison unless the user already requested it. Escalate to serial screenshots when font measurement, DPI, animation, clipping, compositing, native focus, or platform rendering leaves a meaningful visual ambiguity.
+Offscreen previews supplement focused tests. Real window placement, focus, pointer routing, OS compositing, and mixed-display transitions require live verification to claim coverage. Use targeted runtime checks for those behaviors when authorized. Ask before launching Wox unless already authorized. Routine offscreen checks do not require launching Wox.
 
-## Report completion
-
-Report:
-
-- surface classification and size tier;
-- shared component or view ownership;
-- visual states covered;
-- known implementation drift found or fixed;
-- formatting and tests actually run;
-- whether validation was source-only or included an approved runtime comparison.
+Report the affected surface and size tier, ownership, states covered, deviations found or fixed, checks run, and whether validation included a runtime comparison.

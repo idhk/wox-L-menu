@@ -11,19 +11,27 @@ import (
 	"testing"
 	"time"
 
+	"wox/common"
 	"wox/test/automationdriver"
 	"wox/test/smoke"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
-	woxclipboard "wox/util/clipboard"
 )
 
-const clipboardPluginID = "5f815d98-27f5-488d-a756-c317ea39935b"
+// Field 0 is the shared trigger-keywords table prepended to every plugin form.
+const (
+	clipboardPluginID                   = common.ClipboardPluginID
+	clipboardIgnoredApplicationsFieldID = "plugin-settings-field-14"
+)
 
 // Test003LauncherPluginClipboardIgnoredApp verifies ignored applications bypass Clipboard history.
 // Flow: add the platform editor to Clipboard privacy settings -> copy unique text in that editor -> query Clipboard.
-// Evidence: a fresh ignore log identifies the source application and the completed Clipboard query omits the marker.
+// Evidence: a fresh exclusion event omits the app identity and the completed Clipboard query omits the marker.
 func Test003LauncherPluginClipboardIgnoredApp(t *testing.T) {
+	// Asynchronous native copy events can outlive editor focus on shared CI desktops.
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		t.Skip("ignored-application clipboard smoke requires a local desktop")
+	}
 	smoke.Case(t, func(ctx context.Context, client *automationdriver.Client) {
 		requireClipboardIgnoredAppRuntime(t)
 		smoke.PreserveClipboard(t)
@@ -41,14 +49,16 @@ func Test003LauncherPluginClipboardIgnoredApp(t *testing.T) {
 		marker := fmt.Sprintf("wox-smoke-private-clipboard-%d", time.Now().UnixNano())
 		logOffset := currentLogSize(t, logPath)
 		copyTextFromIgnoredApplication(t, ctx, marker)
-		waitForSystemClipboardText(t, ctx, marker)
-		smoke.WaitForFile(t, ctx, logPath, func(data []byte) bool {
-			if logOffset > int64(len(data)) {
-				return false
-			}
-			freshLogs := string(data[logOffset:])
-			return strings.Contains(freshLogs, "clipboard: ignored change from app identity="+appIdentity)
+		smoke.WaitForClipboardText(t, ctx, marker)
+		const excluded = "clipboard change excluded by application rule"
+		logs := smoke.WaitForFile(t, ctx, logPath, func(data []byte) bool {
+			return logOffset <= int64(len(data)) && strings.Contains(string(data[logOffset:]), excluded)
 		})
+		for line := range strings.SplitSeq(string(logs[logOffset:]), "\n") {
+			if strings.Contains(line, excluded) && (strings.Contains(line, appIdentity) || strings.Contains(line, marker)) {
+				t.Fatal("clipboard exclusion event disclosed the source application or clipboard text")
+			}
+		}
 
 		smoke.ShowLauncher(t, ctx, client)
 		snapshot := queryClipboardWithoutMarker(t, ctx, client, marker)
@@ -85,21 +95,14 @@ func queryClipboardWithoutMarker(t *testing.T, ctx context.Context, client *auto
 func openClipboardIgnoredApplications(t *testing.T, ctx context.Context, client *automationdriver.Client) string {
 	t.Helper()
 	smoke.OpenInstalledPluginSettings(t, ctx, client, clipboardPluginID)
-	fieldID := ""
 	if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-		fieldID = ""
-		count := 0
-		for _, node := range snapshot.Tree.Nodes {
-			if strings.HasPrefix(node.AutomationID, "plugin-settings-field-") && strings.HasSuffix(node.AutomationID, "-add") {
-				fieldID = strings.TrimSuffix(node.AutomationID, "-add")
-				count++
-			}
-		}
-		return count == 1
+		_, found := automationdriver.Find(snapshot, clipboardIgnoredApplicationsFieldID+"-add")
+		return found
 	}); err != nil {
 		t.Fatalf("wait for Clipboard ignored applications table: %v", err)
 	}
-	return fieldID
+	smoke.RevealSettingsTableEnd(t, ctx, client, clipboardIgnoredApplicationsFieldID)
+	return clipboardIgnoredApplicationsFieldID
 }
 
 // removeIgnoredClipboardApp removes the row created by this case through the real Settings UI.
@@ -125,22 +128,4 @@ func currentLogSize(t *testing.T, path string) int64 {
 		t.Fatalf("read Wox log size: %v", err)
 	}
 	return info.Size()
-}
-
-// waitForSystemClipboardText proves the native editor completed the requested copy operation.
-func waitForSystemClipboardText(t *testing.T, ctx context.Context, expected string) {
-	t.Helper()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		actual, err := woxclipboard.ReadText()
-		if err == nil && actual == expected {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("wait for system clipboard text %q: %v", expected, ctx.Err())
-		case <-ticker.C:
-		}
-	}
 }

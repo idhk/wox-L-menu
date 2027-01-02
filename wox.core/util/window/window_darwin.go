@@ -4,6 +4,7 @@ package window
 #cgo CFLAGS: -x objective-c
 #cgo LDFLAGS: -framework Foundation -framework Cocoa -framework ApplicationServices -framework ScriptingBridge
 #include <stdlib.h>
+#include <ApplicationServices/ApplicationServices.h>
 
 typedef struct {
 	int x;
@@ -33,6 +34,7 @@ int getWindowIconByPid(int pid, unsigned char **iconData);
 char* getActiveWindowName();
 char* getWindowNameByPid(int pid);
 char* getProcessBundleIdentifier(int pid);
+char* getProcessBundlePath(int pid);
 int isProcessIdentityRunning(const char* identity);
 int getActiveWindowPid();
 char* getActiveWindowIdForManagement();
@@ -46,11 +48,14 @@ int moveResizeWindowForManagement(const char* windowId, int pid, int x, int y, i
 int maximizeWindowForManagement(const char* windowId, int pid);
 int minimizeWindowForManagement(const char* windowId, int pid);
 int activateWindowByPid(int pid);
+int isProcessFrontmost(int pid);
+int activateWindowForManagement(const char *windowId, int pid);
 int isOpenSaveDialog();
 int isOpenSaveDialogByPid(int pid);
 int isOpenSaveDialogSelectFolder();
 int isOpenSaveDialogSelectFolderByPid(int pid);
 int navigateActiveFileDialog(const char* path);
+int navigateFileDialogByPid(int pid, const char* path);
 int selectInActiveFileDialog(const char* path);
 char* getActiveFileDialogPath();
 char* getFileDialogPathByPid(int pid);
@@ -68,6 +73,7 @@ import (
 	"image"
 	"image/png"
 	"strings"
+	"time"
 	"unsafe"
 )
 
@@ -360,9 +366,25 @@ func ActivateWindowByPid(pid int) bool {
 	return int(result) == 1
 }
 
-// ActivateWindow raises the captured window through the owning macOS application.
+// ActivateWindow raises the exact captured Accessibility window when available.
 func ActivateWindow(managedWindow ManagedWindow) bool {
-	return ActivateWindowByPid(managedWindow.Pid)
+	if managedWindow.Id == "" {
+		return ActivateWindowByPid(managedWindow.Pid)
+	}
+	id := C.CString(managedWindow.Id)
+	defer C.free(unsafe.Pointer(id))
+	return C.activateWindowForManagement(id, C.int(managedWindow.Pid)) == 1
+}
+
+// requestCapturedWindowActivation reports Accessibility denial before checking the target.
+func requestCapturedWindowActivation(id string, pid int) error {
+	if C.AXIsProcessTrusted() == 0 {
+		return ErrWindowManagementPermissionDenied
+	}
+	if !ActivateWindow(ManagedWindow{Id: id, Pid: pid}) {
+		return ErrWindowManagementWindowNotFound
+	}
+	return nil
 }
 
 func IsOpenSaveDialog() (bool, error) {
@@ -391,6 +413,11 @@ func IsOpenSaveDialogSelectFolderByPid(pid int) (bool, error) {
 	return int(C.isOpenSaveDialogSelectFolderByPid(C.int(pid))) == 1, nil
 }
 
+// IsBrowseForFolderDialog is Windows-only; macOS folder pickers use the regular open panel.
+func IsBrowseForFolderDialog(windowId string, pid int) bool {
+	return false
+}
+
 func NavigateActiveFileDialog(targetPath string) bool {
 	if targetPath == "" {
 		return false
@@ -401,10 +428,48 @@ func NavigateActiveFileDialog(targetPath string) bool {
 	return int(C.navigateActiveFileDialog(cPath)) == 1
 }
 
-// NavigateFileDialog uses the active Accessibility dialog because macOS does not expose a stable dialog window ID here.
-func NavigateFileDialog(windowId string, pid int, targetPath string) bool {
-	if pid > 0 && !ActivateWindowByPid(pid) {
+// focusFileDialogOwner ensures the target app is frontmost before posting Go-to-Folder events.
+func focusFileDialogOwner(windowId string, pid int) bool {
+	if pid <= 0 {
 		return false
+	}
+	if int(C.isProcessFrontmost(C.int(pid))) == 1 {
+		return true
+	}
+	activated := false
+	if strings.TrimSpace(windowId) != "" {
+		activated = ActivateWindow(ManagedWindow{Id: windowId, Pid: pid})
+	}
+	if !activated {
+		activated = ActivateWindowByPid(pid)
+	}
+	if !activated {
+		return false
+	}
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for {
+		if int(C.isProcessFrontmost(C.int(pid))) == 1 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// NavigateFileDialog focuses the dialog owner and runs verified Go-to-Folder navigation.
+func NavigateFileDialog(windowId string, pid int, targetPath string) bool {
+	if targetPath == "" {
+		return false
+	}
+	if pid > 0 {
+		if !focusFileDialogOwner(windowId, pid) {
+			return false
+		}
+		cPath := C.CString(targetPath)
+		defer C.free(unsafe.Pointer(cPath))
+		return int(C.navigateFileDialogByPid(C.int(pid), cPath)) == 1
 	}
 	return NavigateActiveFileDialog(targetPath)
 }
@@ -429,13 +494,15 @@ func SelectInFileDialog(windowId string, pid int, targetPath string) bool {
 	return SelectInActiveFileDialog(targetPath)
 }
 
+// HighlightInActiveFileDialog is a no-op on macOS because SelectInActiveFileDialog
+// already selects the item synchronously and macOS has no separate highlight animation.
 func HighlightInActiveFileDialog(targetPath string) bool {
-	return SelectInActiveFileDialog(targetPath)
+	return false
 }
 
-// HighlightInFileDialog uses the active Accessibility dialog on macOS.
+// HighlightInFileDialog is a no-op on macOS; SelectInFileDialog already selects the item.
 func HighlightInFileDialog(windowId string, pid int, targetPath string) bool {
-	return HighlightInActiveFileDialog(targetPath)
+	return false
 }
 
 // GetActiveFileDialogPath returns the currently opened directory path in the
@@ -540,4 +607,20 @@ func SelectInFileExplorer(pid int, fullPath string, windowTitle string, windowId
 	cPath := C.CString(fullPath)
 	defer C.free(unsafe.Pointer(cPath))
 	return int(C.selectInFinder(cPath)) == 1
+}
+
+// macOS native fullscreen includes ordinary workspaces and cannot distinguish games
+// or fullscreen video. Suppressing hotkeys would also block everyday launcher use.
+func SupportsActiveWindowFullscreen() bool { return false }
+
+func IsActiveWindowFullscreen() bool { return false }
+
+// GetProcessPath prefers the bundle URL so the result can be passed to Launch Services.
+func GetProcessPath(pid int) string {
+	path := C.getProcessBundlePath(C.int(pid))
+	if path == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(path))
+	return C.GoString(path)
 }

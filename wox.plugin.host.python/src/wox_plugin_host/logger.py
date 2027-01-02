@@ -1,31 +1,30 @@
 import json
-from typing import Optional
 from loguru import logger
-from websockets.asyncio.server import ServerConnection
+
+from . import plugin_manager
 
 PLUGIN_JSONRPC_TYPE_SYSTEM_LOG = "WOX_JSONRPC_SYSTEM_LOG"
-websocket: Optional[ServerConnection] = None
 
 
 def update_log_directory(log_directory: str) -> None:
     """Update the log directory for the logger"""
     logger.remove()
-    logger.add(f"{log_directory}/python.log", format="{time:YYYY-MM-DD HH:mm:ss.SSS} {message}")
-
-
-def update_websocket(ws: Optional[ServerConnection]) -> None:
-    """Update the websocket connection for logging"""
-    global websocket
-    websocket = ws
+    logger.add(
+        f"{log_directory}/python.log",
+        level="INFO",
+        rotation="5 MB",
+        retention=2,
+        format="{time:YYYY-MM-DD HH:mm:ss.SSS} {message}",
+    )
 
 
 async def log(trace_id: str, level: str, msg: str) -> None:
-    """Log a message to both file and websocket if available"""
+    """Log a message to both file and IPC if available"""
     logger.log(level.upper(), f"{trace_id} [{level}] {msg}")
 
-    if websocket:
+    if plugin_manager.current_connection is not None:
         try:
-            await websocket.send(
+            await plugin_manager.current_connection.send(
                 json.dumps(
                     {
                         "Type": PLUGIN_JSONRPC_TYPE_SYSTEM_LOG,
@@ -36,7 +35,7 @@ async def log(trace_id: str, level: str, msg: str) -> None:
                 )
             )
         except Exception as e:
-            logger.error(f"Failed to send log message through websocket: {e}")
+            logger.error(f"Failed to send log message through IPC: {type(e).__name__}")
 
 
 async def debug(trace_id: str, msg: str) -> None:
@@ -49,3 +48,7 @@ async def info(trace_id: str, msg: str) -> None:
 
 async def error(trace_id: str, msg: str) -> None:
     await log(trace_id, "error", msg)
+
+
+async def warning(trace_id: str, msg: str) -> None:
+    await log(trace_id, "warning", msg)

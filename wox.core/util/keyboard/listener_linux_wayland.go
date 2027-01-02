@@ -10,11 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 	"wox/util"
+	"wox/util/diagnostic"
 
 	"github.com/godbus/dbus/v5"
 )
 
 const (
+	portalShortcutIDPrefix        = "wox_shortcut_"
 	portalBusName                 = "org.freedesktop.portal.Desktop"
 	portalObjectPath              = dbus.ObjectPath("/org/freedesktop/portal/desktop")
 	portalGlobalShortcutsIFace    = "org.freedesktop.portal.GlobalShortcuts"
@@ -93,6 +95,10 @@ func registerGlobalHotkeysLinuxWayland(specs []GlobalHotkeySpec) (HotkeyRegistra
 			callback:   spec.Callback,
 		}
 		preferredTriggers[shortcutID] = preferredTrigger
+		description := strings.TrimSpace(spec.Description)
+		if description == "" {
+			description = preferredTrigger
+		}
 		// preferred_trigger is the standard XDG portal option for suggesting a
 		// trigger string. Some backends (notably xdg-desktop-portal-hyprland)
 		// do not implement it and log "unknown shortcut data type preferred_trigger".
@@ -102,7 +108,7 @@ func registerGlobalHotkeysLinuxWayland(specs []GlobalHotkeySpec) (HotkeyRegistra
 		shortcutSpecs = append(shortcutSpecs, portalShortcutSpec{
 			ID: shortcutID,
 			Options: map[string]dbus.Variant{
-				"description":       dbus.MakeVariant("Wox global hotkey"),
+				"description":       dbus.MakeVariant(description),
 				"preferred_trigger": dbus.MakeVariant(preferredTrigger),
 			},
 		})
@@ -170,14 +176,16 @@ func registerGlobalHotkeysLinuxWayland(specs []GlobalHotkeySpec) (HotkeyRegistra
 	waylandPortalRegistrations[sessionPath] = registrations
 	waylandPortalMu.Unlock()
 
+	if util.IsKDEWayland() {
+		refreshKDEShortcutDescriptions(conn, shortcutSpecs)
+	}
+
 	shortcutIDs := make([]string, 0, len(registrations))
 	for shortcutID := range registrations {
 		shortcutIDs = append(shortcutIDs, shortcutID)
 		triggerDescription, _ := portalResponseShortcutTriggerDescription(bindResults, shortcutID)
 		preferredTrigger := preferredTriggers[shortcutID]
-		util.GetLogger().Info(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal registered: session=%s shortcut=%s trigger=%s trigger_description=%s",
-			sessionPath, shortcutID, preferredTrigger, triggerDescription))
+		util.GetLogger().Info(util.NewTraceContext(), fmt.Sprintf("[hotkey] wayland portal registered: session=%s shortcut=%s trigger=%s trigger_description=%s", diagnostic.PathKind(string(sessionPath)), shortcutID, preferredTrigger, triggerDescription))
 	}
 
 	return &waylandHotkeySessionRegistration{
@@ -200,6 +208,14 @@ func (r *waylandHotkeySessionRegistration) Unregister() error {
 		unregisterErr = closeWaylandPortalSession(r.conn, r.sessionPath)
 	})
 	return unregisterErr
+}
+
+// HasWaylandPortalHotkeyBindings reports whether the portal accepted a shortcut
+// session that Wox still holds on its D-Bus connection.
+func HasWaylandPortalHotkeyBindings() bool {
+	waylandPortalMu.Lock()
+	defer waylandPortalMu.Unlock()
+	return waylandPortalConn != nil && waylandPortalConn.Connected() && len(waylandPortalRegistrations) > 0
 }
 
 func closeWaylandPortalSession(conn *dbus.Conn, sessionPath dbus.ObjectPath) error {
@@ -240,7 +256,7 @@ func ensureWaylandPortalReady() (*dbus.Conn, error) {
 	// If we already probed and the portal was not available, skip the expensive
 	// D-Bus round-trip and return the cached error immediately.
 	if waylandPortalUnavailable {
-		return nil, fmt.Errorf("wayland global shortcuts portal is not available on this system")
+		return nil, ErrGlobalHotkeysUnavailable
 	}
 
 	conn, err := dbus.ConnectSessionBus()
@@ -278,7 +294,7 @@ func ensureWaylandPortalReady() (*dbus.Conn, error) {
 		_ = conn.Close()
 		// Mark the portal as permanently unavailable so we do not re-probe.
 		waylandPortalUnavailable = true
-		return nil, fmt.Errorf("wayland global shortcuts portal is not available: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrGlobalHotkeysUnavailable, err)
 	}
 
 	version, ok := versionVariant.Value().(uint32)
@@ -328,14 +344,11 @@ func processWaylandPortalSignals(signals <-chan *dbus.Signal) {
 		registration := sessionRegistrations[shortcutID]
 		waylandPortalMu.Unlock()
 		if registration == nil || registration.callback == nil {
-			util.GetLogger().Debug(util.NewTraceContext(), fmt.Sprintf(
-				"[hotkey] wayland portal activation ignored: session=%s shortcut=%s registered=%t",
-				sessionPath, shortcutID, registration != nil))
+			util.GetLogger().Debug(util.NewTraceContext(), fmt.Sprintf("[hotkey] wayland portal activation ignored: session=%s shortcut=%s registered=%t", diagnostic.PathKind(string(sessionPath)), shortcutID, registration != nil))
 			continue
 		}
 
-		util.GetLogger().Info(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal activated: session=%s shortcut=%s", sessionPath, shortcutID))
+		util.GetLogger().Info(util.NewTraceContext(), fmt.Sprintf("[hotkey] wayland portal activated: session=%s shortcut=%s", diagnostic.PathKind(string(sessionPath)), shortcutID))
 		util.Go(util.NewTraceContext(), "wayland global hotkey callback", func() {
 			registration.callback()
 		})
@@ -346,7 +359,7 @@ func processWaylandPortalSignals(signals <-chan *dbus.Signal) {
 // portal permission stores can associate the same configured shortcut with Wox.
 func portalShortcutIDForTrigger(preferredTrigger string) string {
 	var builder strings.Builder
-	builder.WriteString("wox_shortcut_")
+	builder.WriteString(portalShortcutIDPrefix)
 	for _, r := range preferredTrigger {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 			builder.WriteRune(r)
@@ -401,29 +414,23 @@ func bindWaylandShortcuts(conn *dbus.Conn, sessionPath dbus.ObjectPath, shortcut
 	return requestHandle, nil
 }
 
-// portalResponseShortcutTriggerDescription validates the portal's accepted
-// shortcut list so a confirmed dialog with no actual trigger does not look like success.
+// portalResponseShortcutTriggerDescription checks that the portal returned the requested ID.
+// Some backends omit the trigger description even for accepted shortcuts.
 func portalResponseShortcutTriggerDescription(results map[string]dbus.Variant, shortcutID string) (string, bool) {
 	shortcutsVariant, ok := results["shortcuts"]
 	if !ok {
 		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal bind response did not include shortcuts: shortcut=%s response=%#v",
-			shortcutID, results))
+			"[hotkey] wayland portal bind response did not include shortcuts: shortcut=%s", shortcutID))
 		return "", false
 	}
 
 	shortcutsValue := shortcutsVariant.Value()
 	triggerDescription, ok := shortcutResultTriggerDescription(reflect.ValueOf(shortcutsValue), shortcutID)
 	if !ok {
+		// Shortcut descriptions can contain user-defined names and result titles.
 		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal bind response did not include shortcut: shortcut=%s response=%#v",
-			shortcutID, shortcutsValue))
+			"[hotkey] wayland portal bind response did not include shortcut: shortcut=%s", shortcutID))
 		return "", false
-	}
-	if strings.TrimSpace(triggerDescription) == "" {
-		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal bind response included shortcut without trigger description: shortcut=%s response=%#v",
-			shortcutID, shortcutsValue))
 	}
 	return triggerDescription, true
 }
@@ -614,7 +621,7 @@ func formatWaylandPreferredTrigger(modifiers Modifier, key Key) (string, error) 
 		return "", err
 	}
 
-	parts := make([]string, 0, 5)
+	parts := make([]string, 0, 6)
 	if modifiers&ModifierCtrl != 0 {
 		parts = append(parts, "CTRL")
 	}
@@ -627,11 +634,18 @@ func formatWaylandPreferredTrigger(modifiers Modifier, key Key) (string, error) 
 	if modifiers&ModifierSuper != 0 {
 		parts = append(parts, "LOGO")
 	}
+	if key >= KeyNumpad0 && key <= KeyNumpad9 {
+		// The KDE portal converts KP_ digits to Qt digit keys. NUM preserves the keypad modifier.
+		parts = append(parts, "NUM")
+	}
 	parts = append(parts, keyName)
 	return strings.Join(parts, "+"), nil
 }
 
 func keyToWaylandTriggerName(key Key) (string, error) {
+	if key >= KeyNumpad0 && key <= KeyNumpad9 {
+		return fmt.Sprintf("KP_%d", key-KeyNumpad0), nil
+	}
 	switch key {
 	case KeyA:
 		return "a", nil
@@ -715,6 +729,8 @@ func keyToWaylandTriggerName(key Key) (string, error) {
 		return "Tab", nil
 	case KeyDelete:
 		return "Delete", nil
+	case KeyInsert:
+		return "Insert", nil
 	case KeyLeft:
 		return "Left", nil
 	case KeyRight:
@@ -751,6 +767,26 @@ func keyToWaylandTriggerName(key Key) (string, error) {
 		return "Caps_Lock", nil
 	case KeyBackquote:
 		return "grave", nil
+	case KeyMinus:
+		return "minus", nil
+	case KeyEqual:
+		return "equal", nil
+	case KeyLeftBracket:
+		return "bracketleft", nil
+	case KeyRightBracket:
+		return "bracketright", nil
+	case KeyBackslash:
+		return "backslash", nil
+	case KeySemicolon:
+		return "semicolon", nil
+	case KeyApostrophe:
+		return "apostrophe", nil
+	case KeyComma:
+		return "comma", nil
+	case KeyPeriod:
+		return "period", nil
+	case KeySlash:
+		return "slash", nil
 	default:
 		return "", fmt.Errorf("unsupported Wayland hotkey key: %d", key)
 	}

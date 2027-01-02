@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path"
 	"sort"
@@ -15,10 +14,14 @@ import (
 	"sync"
 	"time"
 	"wox/cloudsync"
+	"wox/common"
+	"wox/common/widget"
 	"wox/database"
 	"wox/i18n"
+	"wox/network"
 	"wox/setting"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/trash"
 
 	"github.com/Masterminds/semver/v3"
@@ -26,10 +29,24 @@ import (
 )
 
 const pluginDownloadTimeout = 2 * time.Minute
+const storeCatalogCacheTTL = 5 * time.Minute
+
+// OfficialPluginStoreID is the built-in plugin catalog. Settings lists it above other stores.
+const OfficialPluginStoreID = "wox"
 
 type storeManifest struct {
 	Name string
 	Url  string
+}
+
+// StorePluginWidget is a lightweight widget summary published in store-plugin.json
+// so catalogs can filter widget-capable plugins and preview widgets before install.
+type StorePluginWidget struct {
+	Id          string
+	Name        string          // supported i18n
+	Description string          `json:",omitempty"` // supported i18n
+	Template    widget.Template `json:",omitempty"`
+	SupportedOS []string        `json:",omitempty"`
 }
 
 type StorePluginManifest struct {
@@ -48,6 +65,17 @@ type StorePluginManifest struct {
 	SupportedOS    []string
 	DateCreated    string
 	DateUpdated    string
+	StarCount      *int
+	DownloadCount  *int
+	// Show the default keywords before installation. Installed plugins use their configured keywords.
+	TriggerKeywords []string `json:",omitempty"`
+	// Permissions mirrors plugin.json so users can review them before installing.
+	Permissions *MetadataPermissions `json:",omitempty"`
+	// Widgets mirrors plugin.json widget summaries so catalogs can filter and preview them before installing.
+	Widgets []StorePluginWidget `json:",omitempty"`
+	// Store is the catalog that published this manifest. It is assigned while
+	// catalogs are merged and is not part of the downloaded JSON.
+	Store string `json:"-"`
 
 	// I18n holds inline translations for the store manifest.
 	// Map structure: langCode -> key -> translatedValue
@@ -115,6 +143,27 @@ func (m StorePluginManifest) GetDescriptionEnUs() string {
 	return m.translateWithLang(m.Description, i18n.LangCodeEnUs)
 }
 
+// WidgetDeclarations returns this platform's published widgets with localized names and descriptions.
+func (m StorePluginManifest) WidgetDeclarations(ctx context.Context) []widget.Declaration {
+	if len(m.Widgets) == 0 {
+		return nil
+	}
+	widgets := make([]widget.Declaration, 0, len(m.Widgets))
+	for _, w := range m.Widgets {
+		if len(w.SupportedOS) > 0 && !IsAnySupportedInCurrentOS(w.SupportedOS) {
+			continue
+		}
+		widgets = append(widgets, widget.Declaration{
+			Id:          w.Id,
+			Name:        common.I18nString(m.translate(ctx, w.Name)),
+			Description: common.I18nString(m.translate(ctx, w.Description)),
+			Template:    w.Template,
+			SupportedOS: w.SupportedOS,
+		})
+	}
+	return widgets
+}
+
 func IsVersionUpgradable(installedVersion string, availableVersion string) bool {
 	installed, installedErr := semver.NewVersion(installedVersion)
 	available, availableErr := semver.NewVersion(availableVersion)
@@ -125,12 +174,38 @@ func IsVersionUpgradable(installedVersion string, availableVersion string) bool 
 	return available.GreaterThan(installed)
 }
 
+// ensureStorePluginRuntimeReady checks the interpreter before download/load.
+// Script plugins do not start a persistent host, so they reuse the Python/Node
+// version floor instead of the always-ready script host status.
+func ensureStorePluginRuntimeReady(ctx context.Context, manifest StorePluginManifest) error {
+	if manifest.Runtime == PLUGIN_RUNTIME_SCRIPT {
+		return EnsureScriptInterpreterReady(ctx, manifest.DownloadUrl)
+	}
+	return GetPluginManager().EnsureHostStarted(ctx, manifest.Runtime)
+}
+
 var storeInstance *Store
 var storeOnce sync.Once
 
+var (
+	// ErrAutoUpgradeUnsupportedRuntime indicates the plugin or update is not a sandboxed WASM plugin.
+	ErrAutoUpgradeUnsupportedRuntime = errors.New("auto upgrade only supports sandboxed WASM plugins")
+	// ErrAutoUpgradeRequiresPermissionReview indicates the update requests new permissions and needs manual confirmation.
+	ErrAutoUpgradeRequiresPermissionReview = errors.New("auto upgrade skipped: plugin requires permission review")
+	// ErrAutoUpgradeSkipped indicates the plugin is not eligible for auto-upgrade (missing, disabled, dev, system, or up to date).
+	ErrAutoUpgradeSkipped = errors.New("auto upgrade skipped")
+)
+
 type Store struct {
+	manifestMu            sync.RWMutex
 	pluginManifests       []StorePluginManifest
 	lastManifestSignature string // to avoid notifying UI reload if no changes
+	manifestListenersMu   sync.Mutex
+	manifestListeners     []func(ctx context.Context)
+
+	catalogCacheMu      sync.Mutex
+	allCatalogManifests []StorePluginManifest
+	allCatalogFetchedAt time.Time
 
 	// installMu serializes install and uninstall operations so that concurrent
 	// invocations (e.g. the user quickly installs two plugins in a row) cannot
@@ -147,6 +222,9 @@ func GetStoreManager() *Store {
 }
 
 func (s *Store) getStoreManifests(ctx context.Context) []storeManifest {
+	if url := automationStoreManifestURL(); url != "" {
+		return []storeManifest{{Name: "Wox Smoke Plugin Store", Url: url}}
+	}
 	return []storeManifest{
 		{
 			Name: "Wox Official Plugin Store",
@@ -177,48 +255,91 @@ func (s *Store) Start(ctx context.Context) {
 	})
 }
 
-func (s *Store) setPluginManifests(ctx context.Context, manifests []StorePluginManifest) {
-	s.pluginManifests = manifests
+// OnManifestsUpdated registers a callback invoked whenever store manifests change.
+func (s *Store) OnManifestsUpdated(callback func(ctx context.Context)) {
+	if callback == nil {
+		return
+	}
+	s.manifestListenersMu.Lock()
+	s.manifestListeners = append(s.manifestListeners, callback)
+	s.manifestListenersMu.Unlock()
+}
 
+func (s *Store) setPluginManifests(ctx context.Context, manifests []StorePluginManifest) {
 	signature := s.buildManifestSignature(manifests)
+	s.manifestMu.Lock()
+	s.pluginManifests = manifests
 	if signature == s.lastManifestSignature {
+		s.manifestMu.Unlock()
 		return
 	}
 	s.lastManifestSignature = signature
+	s.manifestMu.Unlock()
 
 	reloadSettingPlugins(ctx)
+	if len(manifests) == 0 {
+		return
+	}
+	s.manifestListenersMu.Lock()
+	listeners := append([]func(ctx context.Context){}, s.manifestListeners...)
+	s.manifestListenersMu.Unlock()
+	for _, listener := range listeners {
+		listener(ctx)
+	}
 }
 
 func (s *Store) buildManifestSignature(manifests []StorePluginManifest) string {
 	items := make([]string, 0, len(manifests))
 	for _, m := range manifests {
-		items = append(items, fmt.Sprintf("%s@%s", m.Id, m.Version))
+		items = append(items, fmt.Sprintf("%s@%s:%s:%s:%s:%s:%s:%s:%q", m.Id, m.Version, storeStatSignature(m.StarCount), storeStatSignature(m.DownloadCount), m.DateUpdated, storeWidgetsSignature(m.Widgets), m.IconUrl, m.IconEmoji, m.TriggerKeywords))
 	}
 	sort.Strings(items)
 	return strings.Join(items, ";")
 }
 
+// storeWidgetsSignature ensures Settings reloads when a store entry adds, removes, or updates widgets.
+func storeWidgetsSignature(widgets []StorePluginWidget) string {
+	if len(widgets) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(widgets))
+	for _, w := range widgets {
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s|%s", w.Id, w.Name, w.Description, w.Template, strings.Join(w.SupportedOS, ",")))
+	}
+	return strings.Join(parts, ",")
+}
+
+// storeStatSignature distinguishes missing statistics from a known zero.
+func storeStatSignature(value *int) string {
+	if value == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*value)
+}
+
 func (s *Store) GetStorePluginManifests(ctx context.Context) []StorePluginManifest {
+	if network.IsOffline() {
+		return nil
+	}
 	var storePluginManifests []StorePluginManifest
 
 	for _, store := range s.getStoreManifests(ctx) {
 		pluginManifest, manifestErr := s.GetStorePluginManifest(ctx, store)
 		if manifestErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to get plugin manifest from %s store: %s", store.Name, manifestErr.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to fetch plugin manifest: %s", diagnostic.ErrorKind(manifestErr)))
 			continue
 		}
 
 		for _, manifest := range pluginManifest {
-			existingManifest, found := lo.Find(s.pluginManifests, func(m StorePluginManifest) bool {
+			existingManifest, found := lo.Find(s.cachedManifests(), func(m StorePluginManifest) bool {
 				return manifest.Id == m.Id
 			})
 			if found {
 				existingVersion, existingErr := semver.NewVersion(existingManifest.Version)
 				currentVersion, currentErr := semver.NewVersion(manifest.Version)
-				if existingErr != nil && currentErr != nil {
+				if existingErr == nil && currentErr == nil {
 					if existingVersion.GreaterThan(currentVersion) {
-						logger.Info(ctx, fmt.Sprintf("skip %s(%s) from %s store, because it's already exist(%s)", manifest.GetName(ctx), manifest.Version, store.Name, existingManifest.Version))
-						continue
+						manifest = existingManifest
 					}
 				}
 			}
@@ -226,17 +347,34 @@ func (s *Store) GetStorePluginManifests(ctx context.Context) []StorePluginManife
 			if !IsAnySupportedInCurrentOS(manifest.SupportedOS) {
 				continue
 			}
+			if manifest.Store == "" {
+				manifest.Store = OfficialPluginStoreID
+			}
 
 			storePluginManifests = append(storePluginManifests, manifest)
 		}
 	}
 
+	// A catalog row for another operating system must not reach the settings list.
+	storePluginManifests = selectCurrentOSManifests(storePluginManifests)
+
 	logger.Info(ctx, fmt.Sprintf("found %d plugins from stores", len(storePluginManifests)))
 	return storePluginManifests
 }
 
+// selectCurrentOSManifests keeps plugins this machine can run.
+func selectCurrentOSManifests(manifests []StorePluginManifest) []StorePluginManifest {
+	filtered := make([]StorePluginManifest, 0, len(manifests))
+	for _, manifest := range manifests {
+		if IsAnySupportedInCurrentOS(manifest.SupportedOS) {
+			filtered = append(filtered, manifest)
+		}
+	}
+	return filtered
+}
+
 func (s *Store) GetStorePluginManifest(ctx context.Context, store storeManifest) ([]StorePluginManifest, error) {
-	logger.Info(ctx, fmt.Sprintf("start to get plugin manifest from %s(%s)", store.Name, store.Url))
+	logger.Info(ctx, "fetching plugin manifest")
 
 	response, getErr := util.HttpGet(ctx, store.Url)
 	if getErr != nil {
@@ -258,8 +396,15 @@ func (s *Store) GetStorePluginManifest(ctx context.Context, store storeManifest)
 	return storePluginManifests, nil
 }
 
+// cachedManifests returns a published immutable slice so callers never hold a lock during I/O.
+func (s *Store) cachedManifests() []StorePluginManifest {
+	s.manifestMu.RLock()
+	defer s.manifestMu.RUnlock()
+	return s.pluginManifests
+}
+
 func (s *Store) GetStorePluginManifestById(ctx context.Context, id string) (StorePluginManifest, error) {
-	manifest, found := lo.Find(s.pluginManifests, func(manifest StorePluginManifest) bool {
+	manifest, found := lo.Find(s.cachedManifests(), func(manifest StorePluginManifest) bool {
 		return manifest.Id == id
 	})
 	if found {
@@ -272,16 +417,59 @@ func (s *Store) GetStorePluginManifestById(ctx context.Context, id string) (Stor
 // QueueInstalledPluginsForSync seeds current store-installed plugins into the oplog.
 func (s *Store) QueueInstalledPluginsForSync(ctx context.Context) {
 	for _, instance := range GetPluginManager().GetPluginInstances() {
-		if instance.IsSystemPlugin || instance.IsDevPlugin || s.isCloudSyncDisabled(ctx, instance.Metadata.Id) {
+		if instance.IsSystemPlugin || s.isCloudSyncDisabled(ctx, instance.Metadata.Id) {
 			continue
 		}
 		manifest, ok := s.findSyncableStoreManifest(ctx, instance.Metadata.Id)
 		if !ok {
-			logger.Warn(ctx, fmt.Sprintf("skip plugin install sync for %s: store manifest not found", instance.Metadata.Id))
+			logger.Warn(ctx, "skipped unavailable installed plugin manifest")
 			continue
 		}
 		s.logInstalledPluginUpsert(ctx, manifest)
 	}
+}
+
+// ResolveStorePluginManifest resolves a plugin manifest strictly from the configured official store catalogs.
+func (s *Store) ResolveStorePluginManifest(ctx context.Context, pluginID string) (StorePluginManifest, bool, error) {
+	if manifest, err := s.GetStorePluginManifestById(ctx, pluginID); err == nil {
+		return manifest, true, nil
+	}
+	if network.IsOffline() {
+		return StorePluginManifest{}, false, fmt.Errorf("plugin catalog offline")
+	}
+	s.catalogCacheMu.Lock()
+	if s.allCatalogManifests != nil && time.Since(s.allCatalogFetchedAt) < storeCatalogCacheTTL {
+		cached := s.allCatalogManifests
+		s.catalogCacheMu.Unlock()
+		if manifest, ok := lo.Find(cached, func(item StorePluginManifest) bool { return item.Id == pluginID }); ok {
+			return manifest, true, nil
+		}
+		return StorePluginManifest{}, false, nil
+	}
+	s.catalogCacheMu.Unlock()
+
+	var all []StorePluginManifest
+	for _, store := range s.getStoreManifests(ctx) {
+		manifests, err := s.GetStorePluginManifest(ctx, store)
+		if err != nil {
+			return StorePluginManifest{}, false, err
+		}
+		for _, manifest := range manifests {
+			if manifest.Store == "" {
+				manifest.Store = OfficialPluginStoreID
+			}
+			all = append(all, manifest)
+		}
+	}
+	s.catalogCacheMu.Lock()
+	s.allCatalogManifests = all
+	s.allCatalogFetchedAt = time.Now()
+	s.catalogCacheMu.Unlock()
+
+	if manifest, ok := lo.Find(all, func(item StorePluginManifest) bool { return item.Id == pluginID }); ok {
+		return manifest, true, nil
+	}
+	return StorePluginManifest{}, false, nil
 }
 
 // findSyncableStoreManifest resolves the downloadable store manifest required
@@ -309,7 +497,7 @@ func (s *Store) logInstalledPluginUpsert(ctx context.Context, manifest StorePlug
 	}
 	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to encode installed plugin sync value for %s: %s", manifest.Id, err.Error()))
+		logger.Warn(ctx, fmt.Sprintf("failed to encode installed plugin sync record: %s", diagnostic.ErrorKind(err)))
 		return
 	}
 	value := cloudsync.InstalledPluginValue{
@@ -319,7 +507,7 @@ func (s *Store) logInstalledPluginUpsert(ctx context.Context, manifest StorePlug
 		Manifest: manifestJSON,
 	}
 	if err := cloudsync.LogInstalledPluginUpsert(ctx, value); err != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to log installed plugin sync value for %s: %s", manifest.Id, err.Error()))
+		logger.Warn(ctx, fmt.Sprintf("failed to log installed plugin sync record: %s", diagnostic.ErrorKind(err)))
 	}
 }
 
@@ -330,7 +518,7 @@ func (s *Store) logInstalledPluginDelete(ctx context.Context, pluginID string) {
 		return
 	}
 	if err := cloudsync.LogInstalledPluginDelete(ctx, pluginID); err != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to log installed plugin delete for %s: %s", pluginID, err.Error()))
+		logger.Warn(ctx, fmt.Sprintf("failed to log plugin removal: %s", diagnostic.ErrorKind(err)))
 	}
 }
 
@@ -358,7 +546,7 @@ func reloadSettingPlugins(ctx context.Context) {
 }
 
 func (s *Store) Search(ctx context.Context, keyword string) []StorePluginManifest {
-	return lo.Filter(s.pluginManifests, func(manifest StorePluginManifest, _ int) bool {
+	return lo.Filter(s.cachedManifests(), func(manifest StorePluginManifest, _ int) bool {
 		if !IsAnySupportedInCurrentOS(manifest.SupportedOS) {
 			return false
 		}
@@ -396,368 +584,177 @@ func (s *Store) InstallWithProgress(ctx context.Context, manifest StorePluginMan
 	return s.installWithProgress(ctx, manifest, progressCallback, true)
 }
 
+func checkNewerVersionInstalled(ctx context.Context, manifest StorePluginManifest) (*Instance, error) {
+	installedPlugin, exist := lo.Find(GetPluginManager().GetPluginInstances(), func(item *Instance) bool {
+		return item.Metadata.Id == manifest.Id
+	})
+	if exist {
+		logger.Info(ctx, "found installed plugin")
+		installedVersion, installedErr := semver.NewVersion(installedPlugin.Metadata.Version)
+		currentVersion, currentErr := semver.NewVersion(manifest.Version)
+		if installedErr == nil && currentErr == nil {
+			if installedVersion.GreaterThan(currentVersion) {
+				logger.Info(ctx, "skipped already installed version")
+				return nil, fmt.Errorf("skip %s(%s) from %s store, because it's already installed(%s)", manifest.GetName(ctx), manifest.Version, manifest.GetName(ctx), installedPlugin.Metadata.Version)
+			}
+		}
+	}
+	return installedPlugin, nil
+}
+
 // installWithProgress keeps local restore and user-triggered installs on the
 // same file/runtime path while controlling whether the result is synced.
 func (s *Store) installWithProgress(ctx context.Context, manifest StorePluginManifest, progressCallback InstallProgressCallback, syncInstall bool) error {
+	if err := ensureThirdPartyPluginsEnabled(ctx); err != nil {
+		return err
+	}
 	// Serialize all install/uninstall operations. Without this lock, a user
 	// installing two plugins in quick succession causes the operations to race:
 	// both may try to unload/reload the same runtime host, write to overlapping
 	// directories, or toggle loading state concurrently — producing the
 	// "loading number alternate abnormally" symptom reported in issue #4401.
-	s.installMu.Lock()
-	defer s.installMu.Unlock()
 
-	logger.Info(ctx, fmt.Sprintf("start to install plugin %s(%s)", manifest.GetName(ctx), manifest.Version))
+	if !IsSupportedRuntime(string(manifest.Runtime)) {
+		return fmt.Errorf("plugin runtime %s is not available", manifest.Runtime)
+	}
+
+	logger.Info(ctx, "installing plugin")
 
 	// Store installs should reject incompatible manifests before runtime startup
 	// or download work. The previous flow kept MinWoxVersion as display metadata
 	// only, which allowed users to install plugins that this Wox build cannot run.
 	if err := ensureWoxVersionSupported(manifest.GetName(ctx), manifest.MinWoxVersion); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to install plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, err.Error()))
+		logger.Error(ctx, fmt.Sprintf("plugin install failed: %s", diagnostic.ErrorKind(err)))
+		return err
+	}
+	if err := ValidateStorePluginManifest(manifest); err != nil {
+		logger.Error(ctx, fmt.Sprintf("plugin install failed: %s", diagnostic.ErrorKind(err)))
+		return err
+	}
+	kind, classifyErr := ClassifyPluginArtifact(manifest.Runtime, manifest.DownloadUrl)
+	if classifyErr != nil {
+		logger.Error(ctx, fmt.Sprintf("plugin install classification failed: %s", diagnostic.ErrorKind(classifyErr)))
+		return classifyErr
+	}
+
+	if !syncInstall {
+		if err := s.lockReviewedInstall(ctx, manifest, common.WoxImage{}, false); err != nil {
+			return err
+		}
+		defer s.installMu.Unlock()
+		if err := ensureStorePluginRuntimeReady(ctx, manifest); err != nil {
+			logger.Error(ctx, fmt.Sprintf("plugin runtime preparation failed: %s", diagnostic.ErrorKind(err)))
+			return fmt.Errorf("failed to prepare %s runtime for plugin %s(%s): %w", manifest.Runtime, manifest.GetName(ctx), manifest.Version, err)
+		}
+		installedPlugin, err := checkNewerVersionInstalled(ctx, manifest)
+		if err != nil {
+			return err
+		}
+		if err := s.installStagedArtifact(ctx, installedPlugin, manifest, kind, "", progressCallback, false); err != nil {
+			return err
+		}
+		reloadSettingPlugins(ctx)
+		return nil
+	}
+
+	if _, err := checkNewerVersionInstalled(ctx, manifest); err != nil {
+		return err
+	}
+	prepared, err := s.stagePluginArtifact(ctx, manifest, kind, "", progressCallback)
+	if err != nil {
+		return err
+	}
+	defer prepared.cleanup()
+
+	var stagedIcon common.WoxImage
+	if strings.TrimSpace(manifest.IconUrl) == "" && kind == PluginArtifactPackage {
+		if candidate := prepared.metadata.GetIconOrDefault(prepared.stagedPath, common.WoxImage{}); candidate.ImageData != "" {
+			stagedIcon = candidate
+		}
+	}
+	if err := func() error {
+		processChoices, processReviewed, err := s.lockReviewedInstallWithMetadata(ctx, manifest, &prepared.metadata, stagedIcon, true)
+		if err != nil {
+			return err
+		}
+		defer s.installMu.Unlock()
+		if err := ensureStorePluginRuntimeReady(ctx, manifest); err != nil {
+			logger.Error(ctx, fmt.Sprintf("plugin runtime preparation failed: %s", diagnostic.ErrorKind(err)))
+			return fmt.Errorf("failed to prepare %s runtime for plugin %s(%s): %w", manifest.Runtime, manifest.GetName(ctx), manifest.Version, err)
+		}
+		installedPlugin, err := checkNewerVersionInstalled(ctx, manifest)
+		if err != nil {
+			return err
+		}
+		if err := s.promotePreparedArtifact(ctx, installedPlugin, manifest, kind, prepared, progressCallback, true); err != nil {
+			return err
+		}
+		if processReviewed {
+			applyInstallProcessChoices(ctx, manifest.Id, processChoices)
+		}
+		reloadSettingPlugins(ctx)
+		s.logInstalledPluginUpsert(ctx, manifest)
+		if !processReviewed {
+			util.Go(ctx, "review installed plugin permissions", func() { GetPluginManager().reviewInstalledProcess(context.WithoutCancel(ctx), manifest.Id) })
+		}
+		return nil
+	}(); err != nil {
+		return err
+	}
+	// Run outside installMu so SyncInstalledPlugin can acquire pullMu without lock-order inversion.
+	syncInstalledPluginAfterInstall(ctx, manifest.Id)
+	return nil
+}
+
+// AutoUpgrade silently upgrades an enabled sandboxed WASM plugin when the update
+// requests no new permissions. It never prompts interactively, skips process
+// permission review popups, and avoids writing duplicate cloud-sync oplogs.
+func (s *Store) AutoUpgrade(ctx context.Context, manifest StorePluginManifest) error {
+	if err := ensureThirdPartyPluginsEnabled(ctx); err != nil {
+		return err
+	}
+	if network.IsOffline() {
+		return network.ErrOffline
+	}
+	if ConvertToRuntime(string(manifest.Runtime)) != PLUGIN_RUNTIME_WASM {
+		return ErrAutoUpgradeUnsupportedRuntime
+	}
+	if err := ensureWoxVersionSupported(manifest.GetName(ctx), manifest.MinWoxVersion); err != nil {
+		return err
+	}
+	if err := ValidateStorePluginManifest(manifest); err != nil {
+		return err
+	}
+	kind, classifyErr := ClassifyPluginArtifact(manifest.Runtime, manifest.DownloadUrl)
+	if classifyErr != nil {
+		return classifyErr
+	}
+
+	s.installMu.Lock()
+	defer s.installMu.Unlock()
+
+	installedPlugin := GetPluginManager().GetPluginInstanceById(manifest.Id)
+	if installedPlugin == nil || installedPlugin.IsSystemPlugin || pluginInstanceDisabled(installedPlugin) {
+		return ErrAutoUpgradeSkipped
+	}
+	if !installedPlugin.IsSandboxed() {
+		return ErrAutoUpgradeUnsupportedRuntime
+	}
+	if !IsVersionUpgradable(installedPlugin.Metadata.Version, manifest.Version) {
+		return ErrAutoUpgradeSkipped
+	}
+	if requiresAutoUpgradePermissionReview(installedPlugin, manifest) {
+		return ErrAutoUpgradeRequiresPermissionReview
+	}
+
+	if err := ensureStorePluginRuntimeReady(ctx, manifest); err != nil {
+		return fmt.Errorf("failed to prepare %s runtime for plugin %s(%s): %w", manifest.Runtime, manifest.GetName(ctx), manifest.Version, err)
+	}
+	if err := s.installStagedArtifact(ctx, installedPlugin, manifest, kind, "", nil, true); err != nil {
 		return err
 	}
 
-	if err := GetPluginManager().EnsureHostStarted(ctx, manifest.Runtime); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to prepare %s runtime for plugin %s(%s): %s", manifest.Runtime, manifest.GetName(ctx), manifest.Version, err.Error()))
-		return fmt.Errorf("failed to prepare %s runtime for plugin %s(%s): %w", manifest.Runtime, manifest.GetName(ctx), manifest.Version, err)
-	}
-
-	// check if installed newer version
-	installedPlugin, exist := lo.Find(GetPluginManager().GetPluginInstances(), func(item *Instance) bool {
-		return item.Metadata.Id == manifest.Id
-	})
-	if exist {
-		logger.Info(ctx, fmt.Sprintf("found this plugin has installed %s(%s)", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version))
-		installedVersion, installedErr := semver.NewVersion(installedPlugin.Metadata.Version)
-		currentVersion, currentErr := semver.NewVersion(manifest.Version)
-		if installedErr == nil && currentErr == nil {
-			if installedVersion.GreaterThan(currentVersion) {
-				logger.Info(ctx, fmt.Sprintf("skip %s(%s) from %s store, because it's already installed(%s)", manifest.GetName(ctx), manifest.Version, manifest.GetName(ctx), installedPlugin.Metadata.Version))
-				return fmt.Errorf("skip %s(%s) from %s store, because it's already installed(%s)", manifest.GetName(ctx), manifest.Version, manifest.GetName(ctx), installedPlugin.Metadata.Version)
-			}
-		}
-
-		// only uninstall for non-script plugins; script plugins will be hot-swapped with rollback
-		if manifest.Runtime != PLUGIN_RUNTIME_SCRIPT {
-			// Use uninstallLocked because InstallWithProgress already holds installMu.
-			// Calling Uninstall here would deadlock.
-			uninstallErr := s.uninstallLocked(ctx, installedPlugin, true, nil)
-			if uninstallErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to uninstall plugin %s(%s): %s", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version, uninstallErr.Error()))
-				return fmt.Errorf("failed to uninstall plugin %s(%s): %s", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version, uninstallErr.Error())
-			}
-		}
-	}
-
-	// handle script plugins differently
-	if manifest.Runtime == PLUGIN_RUNTIME_SCRIPT {
-		if err := s.installScriptPluginWithProgress(ctx, manifest, progressCallback); err != nil {
-			return err
-		}
-	} else {
-		if err := s.installNormalPluginWithProgress(ctx, manifest, progressCallback); err != nil {
-			return err
-		}
-	}
-
 	reloadSettingPlugins(ctx)
-	if syncInstall {
-		s.logInstalledPluginUpsert(ctx, manifest)
-	}
-	return nil
-}
-
-func (s *Store) installNormalPluginWithProgress(ctx context.Context, manifest StorePluginManifest, progressCallback InstallProgressCallback) error {
-	// download plugin
-	logger.Info(ctx, fmt.Sprintf("start to download plugin: %s", manifest.DownloadUrl))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_starting_download"))
-	}
-
-	pluginDirectory := path.Join(util.GetLocation().GetPluginDirectory(), fmt.Sprintf("%s@%s", manifest.Id, manifest.Version))
-	directoryErr := util.GetLocation().EnsureDirectoryExist(pluginDirectory)
-	if directoryErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to create plugin directory %s: %s", pluginDirectory, directoryErr.Error()))
-		return fmt.Errorf("failed to create plugin directory %s: %s", pluginDirectory, directoryErr.Error())
-	}
-	pluginZipPath := path.Join(pluginDirectory, "plugin.zip")
-
-	// Download with progress tracking
-	downloadErr := downloadPluginFile(ctx, manifest.DownloadUrl, pluginZipPath, pluginDownloadTimeout, func(downloaded int64, total int64) {
-		if progressCallback != nil {
-			if total > 0 {
-				percentage := float64(downloaded) / float64(total) * 100
-				progressCallback(fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_downloading"), percentage))
-			} else {
-				// Total size unknown, just show downloaded bytes
-				progressCallback(fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_downloaded_bytes"), downloaded))
-			}
-		}
-	})
-	if downloadErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to download plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, downloadErr.Error()))
-		return fmt.Errorf("failed to download plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, downloadErr.Error())
-	}
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_download_complete"))
-	}
-
-	//unzip plugin
-	logger.Info(ctx, fmt.Sprintf("start to unzip plugin %s(%s)", manifest.GetName(ctx), manifest.Version))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_extracting"))
-	}
-
-	unzipErr := util.Unzip(pluginZipPath, pluginDirectory)
-	if unzipErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to unzip plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, unzipErr.Error()))
-		removeErr := os.Remove(pluginZipPath)
-		if removeErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to remove plugin zip %s: %s", pluginZipPath, removeErr.Error()))
-		}
-		return fmt.Errorf("failed to unzip plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, unzipErr.Error())
-	}
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_extraction_complete"))
-	}
-
-	//load plugin
-	logger.Info(ctx, fmt.Sprintf("start to load plugin %s(%s)", manifest.GetName(ctx), manifest.Version))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_loading"))
-	}
-
-	loadErr := GetPluginManager().LoadPlugin(ctx, pluginDirectory)
-	if loadErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to load plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, loadErr.Error()))
-
-		// remove plugin zip and directory
-		removeErr := os.RemoveAll(pluginDirectory)
-		if removeErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to remove plugin directory %s: %s", pluginDirectory, removeErr.Error()))
-		}
-		removeErr = os.Remove(pluginZipPath)
-		if removeErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to remove plugin zip %s: %s", pluginZipPath, removeErr.Error()))
-		}
-
-		return fmt.Errorf("failed to load plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, loadErr.Error())
-	}
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_loaded"))
-	}
-
-	//remove plugin zip
-	removeErr := os.Remove(pluginZipPath)
-	if removeErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to remove plugin zip %s: %s", pluginZipPath, removeErr.Error()))
-		return fmt.Errorf("failed to remove plugin zip %s: %s", pluginZipPath, removeErr.Error())
-	}
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_complete"))
-	}
-
-	return nil
-}
-
-func (s *Store) installScriptPlugin(ctx context.Context, manifest StorePluginManifest) error {
-	return s.installScriptPluginWithProgress(ctx, manifest, nil)
-}
-
-func (s *Store) installScriptPluginWithProgress(ctx context.Context, manifest StorePluginManifest, progressCallback InstallProgressCallback) error {
-	logger.Info(ctx, fmt.Sprintf("detected script plugin, use script install flow: %s", manifest.GetName(ctx)))
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_preparing"))
-	}
-
-	userScriptDir := util.GetLocation().GetUserScriptPluginsDirectory()
-	if err := util.GetLocation().EnsureDirectoryExist(userScriptDir); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to ensure user script plugin directory %s: %s", userScriptDir, err.Error()))
-		return fmt.Errorf("failed to ensure user script plugin directory %s: %s", userScriptDir, err.Error())
-	}
-
-	// 1) find existing script by plugin id
-	existingScriptPath := ""
-	entries, readErr := os.ReadDir(userScriptDir)
-	if readErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to read user script plugin directory: %s", readErr.Error()))
-		return fmt.Errorf("failed to read user script plugin directory: %s", readErr.Error())
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if name == ".DS_Store" || name == "README.md" {
-			continue
-		}
-		scriptPath := path.Join(userScriptDir, name)
-		metadata, metaErr := GetPluginManager().ParseScriptMetadata(ctx, scriptPath)
-		if metaErr != nil {
-			continue
-		}
-		if strings.EqualFold(metadata.Id, manifest.Id) {
-			existingScriptPath = scriptPath
-			break
-		}
-	}
-
-	// 2) move existing script to a temp directory for rollback
-	backupDir := ""
-	backupPath := ""
-	hasBackup := false
-	if existingScriptPath != "" {
-		var mkErr error
-		backupDir, mkErr = os.MkdirTemp("", "wox_script_backup_*")
-		if mkErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to create temp directory for backup: %s", mkErr.Error()))
-			return fmt.Errorf("failed to create temp directory for backup: %s", mkErr.Error())
-		}
-		backupPath = path.Join(backupDir, path.Base(existingScriptPath))
-
-		// try rename; if cross-device, fallback to copy+remove
-		if err := os.Rename(existingScriptPath, backupPath); err != nil {
-			// fallback to copy
-			srcF, cErr := os.Open(existingScriptPath)
-			if cErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to open existing script for backup: %s", cErr.Error()))
-				_ = os.RemoveAll(backupDir)
-				return fmt.Errorf("failed to open existing script for backup: %s", cErr.Error())
-			}
-			defer srcF.Close()
-
-			dstF, cErr := os.Create(backupPath)
-			if cErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to create backup file: %s", cErr.Error()))
-				_ = os.RemoveAll(backupDir)
-				return fmt.Errorf("failed to create backup file: %s", cErr.Error())
-			}
-			_, cErr = io.Copy(dstF, srcF)
-			closeErr := dstF.Close()
-			if cErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to copy to backup file: %s", cErr.Error()))
-				_ = os.Remove(backupPath)
-				_ = os.RemoveAll(backupDir)
-				return fmt.Errorf("failed to copy to backup file: %s", cErr.Error())
-			}
-			if closeErr != nil {
-				logger.Warn(ctx, fmt.Sprintf("failed to close backup file: %s", closeErr.Error()))
-			}
-			if info, statErr := os.Stat(existingScriptPath); statErr == nil {
-				_ = os.Chmod(backupPath, info.Mode())
-			}
-			// remove original after copying to complete the move
-			if cErr = os.Remove(existingScriptPath); cErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to remove original script after backup: %s", cErr.Error()))
-				_ = os.Remove(backupPath)
-				_ = os.RemoveAll(backupDir)
-				return fmt.Errorf("failed to remove original script after backup: %s", cErr.Error())
-			}
-		}
-		hasBackup = true
-	}
-
-	// 3) derive new file name from url, fallback
-	fileName := ""
-	if u, err := url.Parse(manifest.DownloadUrl); err == nil {
-		base := path.Base(u.Path)
-		if base != "" && base != "." && base != "/" {
-			fileName = base
-		}
-	}
-	if fileName == "" {
-		if existingScriptPath != "" {
-			fileName = path.Base(existingScriptPath)
-		} else {
-			fileName = strings.ReplaceAll(strings.ToLower(fmt.Sprintf("%s_%s", manifest.Id, manifest.GetName(ctx))), " ", "-") + ".sh"
-		}
-	}
-	newScriptPath := path.Join(userScriptDir, fileName)
-
-	// 4) download new script
-	logger.Info(ctx, fmt.Sprintf("start to download script plugin: %s", manifest.DownloadUrl))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_starting_download"))
-	}
-
-	downloadErr := downloadPluginFile(ctx, manifest.DownloadUrl, newScriptPath, pluginDownloadTimeout, func(downloaded int64, total int64) {
-		if progressCallback != nil {
-			if total > 0 {
-				percentage := float64(downloaded) / float64(total) * 100
-				progressCallback(fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_downloading"), percentage))
-			} else {
-				progressCallback(fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_downloaded_bytes"), downloaded))
-			}
-		}
-	})
-	if downloadErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to download script plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, downloadErr.Error()))
-		// rollback
-		if hasBackup {
-			_ = os.Remove(newScriptPath)
-			_ = os.Rename(backupPath, existingScriptPath)
-			_ = os.RemoveAll(backupDir)
-		}
-		return fmt.Errorf("failed to download script plugin %s(%s): %s", manifest.GetName(ctx), manifest.Version, downloadErr.Error())
-	}
-	_ = os.Chmod(newScriptPath, 0755)
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_download_complete"))
-	}
-
-	// 5) parse metadata from the new script
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_parsing"))
-	}
-
-	metadata, metaErr := GetPluginManager().ParseScriptMetadata(ctx, newScriptPath)
-	if metaErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to parse script plugin metadata: %s", metaErr.Error()))
-		// rollback
-		if hasBackup {
-			_ = os.Remove(newScriptPath)
-			_ = os.Rename(backupPath, existingScriptPath)
-			_ = os.RemoveAll(backupDir)
-		}
-		return fmt.Errorf("failed to parse script plugin metadata: %s", metaErr.Error())
-	}
-	if manifest.Id != "" && metadata.Id != "" && !strings.EqualFold(manifest.Id, metadata.Id) {
-		logger.Warn(ctx, fmt.Sprintf("script metadata id(%s) not equal to store manifest id(%s), proceed with metadata id", metadata.Id, manifest.Id))
-	}
-
-	// 6) load (reload) the script plugin
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_loading"))
-	}
-
-	loadErr := GetPluginManager().ReloadPlugin(ctx, metadata)
-	if loadErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to load script plugin %s(%s): %s", metadata.GetName(ctx), metadata.Version, loadErr.Error()))
-		// rollback
-		if hasBackup {
-			_ = os.Remove(newScriptPath)
-			_ = os.Rename(backupPath, existingScriptPath)
-			_ = os.RemoveAll(backupDir)
-		}
-		return fmt.Errorf("failed to load script plugin %s(%s): %s", metadata.GetName(ctx), metadata.Version, loadErr.Error())
-	}
-
-	// 7) success - cleanup backup
-	if hasBackup {
-		_ = os.RemoveAll(backupDir)
-	}
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_complete"))
-	}
-
-	logger.Info(ctx, fmt.Sprintf("script plugin %s(%s) installed", metadata.GetName(ctx), metadata.Version))
 	return nil
 }
 
@@ -769,7 +766,7 @@ func downloadPluginFile(ctx context.Context, downloadURL string, dest string, ti
 	err := util.HttpDownloadWithProgress(downloadCtx, downloadURL, dest, progressCallback)
 	if err != nil {
 		if removeErr := os.Remove(dest); removeErr != nil && !os.IsNotExist(removeErr) {
-			logger.Warn(ctx, fmt.Sprintf("failed to remove incomplete plugin download %s: %s", dest, removeErr.Error()))
+			logger.Warn(ctx, fmt.Sprintf("failed to remove incomplete plugin download %s: %s", diagnostic.PathKind(dest), diagnostic.ErrorKind(removeErr)))
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -827,94 +824,86 @@ func (s *Store) InstallFromLocal(ctx context.Context, filePath string) error {
 }
 
 func (s *Store) InstallFromLocalWithProgress(ctx context.Context, filePath string, progressCallback InstallProgressCallback) error {
+	if err := ensureThirdPartyPluginsNotDisabled(ctx); err != nil {
+		return err
+	}
 	// Serialize local installs with remote installs and uninstalls for the same
 	// reasons as InstallWithProgress (issue #4401).
-	s.installMu.Lock()
-	defer s.installMu.Unlock()
-
 	pluginMetadata, err := s.ParsePluginManifestFromLocal(ctx, filePath)
 	if err != nil {
 		return err
 	}
-
-	// Local package installs must be checked before unpacking so an incompatible
-	// archive cannot replace an existing plugin or leave a partial install behind.
-	if err := ensureWoxVersionSupported(pluginMetadata.GetName(ctx), pluginMetadata.MinWoxVersion); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to install local plugin %s(%s): %s", pluginMetadata.GetName(ctx), pluginMetadata.Version, err.Error()))
+	if err := ensureThirdPartyPluginRuntimeAllowed(ctx, ConvertToRuntime(pluginMetadata.Runtime)); err != nil {
 		return err
 	}
 
-	if err := GetPluginManager().EnsureHostStarted(ctx, ConvertToRuntime(pluginMetadata.Runtime)); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to prepare %s runtime for local plugin %s(%s): %s", pluginMetadata.Runtime, pluginMetadata.GetName(ctx), pluginMetadata.Version, err.Error()))
-		return fmt.Errorf("failed to prepare %s runtime for local plugin %s(%s): %w", pluginMetadata.Runtime, pluginMetadata.GetName(ctx), pluginMetadata.Version, err)
+	// Check before unpacking so invalid or incompatible release packages cannot
+	// replace an existing plugin or leave a partial install behind.
+	if err := ensureWoxVersionSupported(pluginMetadata.GetName(ctx), pluginMetadata.MinWoxVersion); err != nil {
+		logger.Error(ctx, fmt.Sprintf("local plugin installation failed: %s", diagnostic.ErrorKind(err)))
+		return err
 	}
 
-	// check if installed newer version
-	installedPlugin, exist := lo.Find(GetPluginManager().GetPluginInstances(), func(item *Instance) bool {
-		return item.Metadata.Id == pluginMetadata.Id
-	})
-	if exist {
-		logger.Info(ctx, fmt.Sprintf("found this plugin has installed %s(%s)", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version))
-		installedVersion, installedErr := semver.NewVersion(installedPlugin.Metadata.Version)
-		currentVersion, currentErr := semver.NewVersion(pluginMetadata.Version)
-		if installedErr == nil && currentErr == nil {
-			if installedVersion.GreaterThan(currentVersion) {
-				// if installed version is greater than local version, log it but allow installation to proceed (which will effectively downgrade the plugin)
-				logger.Info(ctx, fmt.Sprintf("installing older version %s(%s), because it's already installed with newer version(%s)", pluginMetadata.GetName(ctx), pluginMetadata.Version, installedPlugin.Metadata.Version))
-			}
+	effective := pluginMetadata.effectivePermissions()
+	manifest := StorePluginManifest{Id: pluginMetadata.Id, Name: pluginMetadata.GetName(ctx), Version: pluginMetadata.Version, Runtime: ConvertToRuntime(pluginMetadata.Runtime), Permissions: &effective}
+	icon := ResolvePackageIcon(filePath, pluginMetadata.Icon, common.WoxImage{})
+	prepared, err := s.stagePluginArtifact(ctx, manifest, PluginArtifactPackage, filePath, progressCallback)
+	if err != nil {
+		return err
+	}
+	defer prepared.cleanup()
+	if resolvedName := prepared.metadata.GetName(ctx); resolvedName != "" {
+		manifest.Name = resolvedName
+	}
+
+	if err := func() error {
+		processChoices, processReviewed, err := s.lockReviewedInstallWithMetadata(ctx, manifest, &prepared.metadata, icon, true)
+		if err != nil {
+			return err
+		}
+		defer s.installMu.Unlock()
+		if err := GetPluginManager().EnsureHostStarted(ctx, ConvertToRuntime(pluginMetadata.Runtime)); err != nil {
+			logger.Error(ctx, fmt.Sprintf("local plugin runtime preparation failed: %s", diagnostic.ErrorKind(err)))
+			return fmt.Errorf("failed to prepare %s runtime for local plugin %s(%s): %w", pluginMetadata.Runtime, pluginMetadata.GetName(ctx), pluginMetadata.Version, err)
 		}
 
-		uninstallErr := s.uninstallLocked(ctx, installedPlugin, true, nil)
-		if uninstallErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to uninstall plugin %s(%s): %s", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version, uninstallErr.Error()))
-			return fmt.Errorf("failed to uninstall plugin %s(%s): %s", installedPlugin.Metadata.GetName(ctx), installedPlugin.Metadata.Version, uninstallErr.Error())
+		old := GetPluginManager().GetPluginInstanceById(pluginMetadata.Id)
+		if err := s.promotePreparedArtifact(ctx, old, manifest, PluginArtifactPackage, prepared, progressCallback, true); err != nil {
+			return err
 		}
+		if processReviewed {
+			applyInstallProcessChoices(ctx, manifest.Id, processChoices)
+		}
+		reloadSettingPlugins(ctx)
+		if !processReviewed {
+			util.Go(ctx, "review local plugin permissions", func() { GetPluginManager().reviewInstalledProcess(context.WithoutCancel(ctx), manifest.Id) })
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-
-	pluginDirectory := path.Join(util.GetLocation().GetPluginDirectory(), fmt.Sprintf("%s@%s", pluginMetadata.Id, pluginMetadata.Version))
-	directoryErr := util.GetLocation().EnsureDirectoryExist(pluginDirectory)
-	if directoryErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to create plugin directory %s: %s", pluginDirectory, directoryErr.Error()))
-		return fmt.Errorf("failed to create plugin directory %s: %s", pluginDirectory, directoryErr.Error())
-	}
-
-	//unzip plugin
-	logger.Info(ctx, fmt.Sprintf("start to unzip plugin %s(%s)", pluginMetadata.GetName(ctx), pluginMetadata.Version))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_extracting"))
-	}
-	unzipErr := util.Unzip(filePath, pluginDirectory)
-	if unzipErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to unzip plugin %s(%s): %s", pluginMetadata.GetName(ctx), pluginMetadata.Version, unzipErr.Error()))
-		return fmt.Errorf("failed to unzip plugin %s(%s): %s", pluginMetadata.GetName(ctx), pluginMetadata.Version, unzipErr.Error())
-	}
-
-	//load plugin
-	logger.Info(ctx, fmt.Sprintf("start to load plugin %s(%s)", pluginMetadata.GetName(ctx), pluginMetadata.Version))
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_loading"))
-	}
-	loadErr := GetPluginManager().LoadPlugin(ctx, pluginDirectory)
-	if loadErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to load plugin %s(%s): %s", pluginMetadata.GetName(ctx), pluginMetadata.Version, loadErr.Error()))
-
-		// remove plugin directory
-		// removeErr := os.RemoveAll(pluginDirectory)
-		// if removeErr != nil {
-		// 	logger.Error(ctx, fmt.Sprintf("failed to remove plugin directory %s: %s", pluginDirectory, removeErr.Error()))
-		// }
-
-		return fmt.Errorf("failed to load plugin %s(%s): %s", pluginMetadata.GetName(ctx), pluginMetadata.Version, loadErr.Error())
-	}
-
-	// notify UI to reload
-	reloadSettingPlugins(ctx)
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_install_progress_complete"))
-	}
-
+	// Run outside installMu so parked/cloud settings apply immediately without lock-order inversion.
+	syncInstalledPluginAfterInstall(ctx, pluginMetadata.Id)
 	return nil
+}
+
+// syncInstalledPluginAfterInstall replays parked local retries and falls back to the cloud plugin snapshot
+// so manually installed plugins have their synced settings immediately available.
+func syncInstalledPluginAfterInstall(ctx context.Context, pluginID string) {
+	svc := cloudsync.GetService()
+	if svc == nil || svc.Manager == nil || strings.TrimSpace(pluginID) == "" {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	applied, err := svc.Manager.SyncInstalledPlugin(syncCtx, pluginID)
+	if err != nil {
+		logger.Warn(ctx, fmt.Sprintf("post-install plugin sync failed for %s: %s", pluginID, diagnostic.ErrorKind(err)))
+		return
+	}
+	if applied > 0 {
+		reloadSettingPlugins(ctx)
+	}
 }
 
 func (s *Store) Uninstall(ctx context.Context, plugin *Instance, skipCleanSetting bool) error {
@@ -937,10 +926,15 @@ func (s *Store) uninstallWithProgress(ctx context.Context, plugin *Instance, ski
 	// triggered directly from the UI cannot race with an in-progress install.
 	s.installMu.Lock()
 	defer s.installMu.Unlock()
-	if err := s.uninstallLocked(ctx, plugin, skipCleanSetting, progressCallback); err != nil {
+	if err := s.uninstallLocked(ctx, plugin, skipCleanSetting, false, progressCallback); err != nil {
 		return err
 	}
-	if syncInstall && !plugin.IsSystemPlugin && !plugin.IsDevPlugin {
+	if syncInstall && plugin.process != nil && plugin.process.policyDB != nil {
+		if err := plugin.process.clearProcessPermissions(true); err != nil {
+			return err
+		}
+	}
+	if syncInstall && !plugin.IsSystemPlugin {
 		s.logInstalledPluginDelete(ctx, plugin.Metadata.Id)
 	}
 	return nil
@@ -950,8 +944,28 @@ func (s *Store) uninstallWithProgress(ctx context.Context, plugin *Instance, ski
 // while the caller already holds installMu, so it never tries to acquire the
 // lock itself. This lets InstallWithProgress call it internally without
 // deadlocking (InstallWithProgress already holds installMu).
-func (s *Store) uninstallLocked(ctx context.Context, plugin *Instance, skipCleanSetting bool, progressCallback UninstallProgressCallback) error {
-	logger.Info(ctx, fmt.Sprintf("start to uninstall plugin %s(%s)", plugin.Metadata.GetName(ctx), plugin.Metadata.Version))
+func (s *Store) uninstallLocked(ctx context.Context, plugin *Instance, skipCleanSetting bool, preserveCache bool, progressCallback UninstallProgressCallback) error {
+	// Compatibility plugins must not use the generic uninstall. Its failure path
+	// reloads the directory with ParseMetadata.
+	if plugin != nil {
+		for _, remover := range pluginRemovers {
+			handled, err := remover.Uninstall(ctx, plugin, skipCleanSetting, preserveCache, progressCallback)
+			if !handled {
+				continue
+			}
+			if err != nil {
+				logger.Error(ctx, fmt.Sprintf("plugin uninstall failed: %s", diagnostic.ErrorKind(err)))
+				return err
+			}
+			reloadSettingPlugins(ctx)
+			return nil
+		}
+		if !IsSupportedRuntime(plugin.Metadata.Runtime) {
+			return fmt.Errorf("plugin runtime %s is not available", plugin.Metadata.Runtime)
+		}
+	}
+
+	logger.Info(ctx, "uninstalling plugin")
 	pluginAlreadyUnloaded := false
 	reportProgress := func(key string, args ...any) {
 		if progressCallback == nil {
@@ -966,63 +980,55 @@ func (s *Store) uninstallLocked(ctx context.Context, plugin *Instance, skipClean
 
 	reportProgress("plugin_uninstall_progress_preparing")
 
-	if plugin.IsDevPlugin {
+	if strings.EqualFold(plugin.Metadata.Runtime, string(PLUGIN_RUNTIME_SCRIPT)) {
 		reportProgress("plugin_uninstall_progress_removing")
-		var wpmPlugin *Instance
-		for _, instance := range GetPluginManager().GetPluginInstances() {
-			if instance.Metadata.Id == "e2c5f005-6c73-43c8-bc53-ab04def265b2" {
-				wpmPlugin = instance
-				break
-			}
-		}
-		if wpmPlugin != nil {
-			query, _ := newQueryInputWithPlugins("wpm dev.remove "+plugin.DevPluginDirectory, GetPluginManager().GetPluginInstances())
-			wpmPlugin.Plugin.Query(ctx, query)
-		}
-	} else {
-		// uninstall for non-dev plugins
-		if strings.EqualFold(plugin.Metadata.Runtime, string(PLUGIN_RUNTIME_SCRIPT)) {
-			reportProgress("plugin_uninstall_progress_removing")
-			// script plugin: delete the actual script file under user scripts directory
-			scriptPath := path.Join(util.GetLocation().GetUserScriptPluginsDirectory(), plugin.Metadata.Entry)
-			if util.IsFileExists(scriptPath) {
-				if removeErr := trash.MoveToTrash(scriptPath); removeErr != nil {
-					logger.Error(ctx, fmt.Sprintf("failed to remove script file %s: %s", scriptPath, removeErr.Error()))
-					return removeErr
-				}
-			}
-		} else {
-			reportProgress("plugin_uninstall_progress_unloading")
-			// Bug fix: native plugins can keep DLL/.node handles open until their unload callbacks run.
-			// Release the runtime first so Windows can move the plugin directory to trash successfully.
-			GetPluginManager().UnloadPlugin(ctx, plugin)
-			pluginAlreadyUnloaded = true
-
-			reportProgress("plugin_uninstall_progress_removing")
-			removeErr := trash.MoveToTrash(plugin.PluginDirectory)
-			if removeErr != nil {
-				runtime := ConvertToRuntime(plugin.Metadata.Runtime)
-				// Bug fix: the shared runtime process may keep native files mapped even after the plugin
-				// unload callback runs. Retry deletion while the host is stopped, then always start it back.
-				reportProgress("plugin_uninstall_progress_stopping_host")
-				plugin.Host.Stop(ctx)
-				reportProgress("plugin_uninstall_progress_retrying_removal")
-				removeErr = moveToTrashWithRetry(ctx, plugin.PluginDirectory)
-				restartErr := GetPluginManager().RestartHostForRuntime(ctx, runtime, []string{plugin.Metadata.Id}, progressCallback)
-				if restartErr != nil {
-					logger.Error(ctx, fmt.Sprintf("failed to restart %s host while uninstalling plugin %s(%s): %s", runtime, plugin.Metadata.GetName(ctx), plugin.Metadata.Version, restartErr.Error()))
-				}
-			}
-			if removeErr != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to remove plugin directory %s: %s", plugin.PluginDirectory, removeErr.Error()))
-				// If deletion still fails, reload the plugin so the current session does not stay half-uninstalled.
-				reportProgress("plugin_uninstall_progress_restoring_plugin", plugin.Metadata.GetName(ctx))
-				if restoreErr := GetPluginManager().LoadPlugin(ctx, plugin.PluginDirectory); restoreErr != nil {
-					logger.Error(ctx, fmt.Sprintf("failed to restore plugin %s(%s) after uninstall rollback: %s", plugin.Metadata.GetName(ctx), plugin.Metadata.Version, restoreErr.Error()))
-				}
-				reloadSettingPlugins(ctx)
+		// script plugin: delete the actual script file under user scripts directory
+		scriptPath := path.Join(util.GetLocation().GetUserScriptPluginsDirectory(), plugin.Metadata.Entry)
+		if util.IsFileExists(scriptPath) {
+			if removeErr := trash.MoveToTrash(scriptPath); removeErr != nil {
+				logger.Error(ctx, fmt.Sprintf("failed to remove script file %s: %s", diagnostic.PathKind(scriptPath), diagnostic.ErrorKind(removeErr)))
 				return removeErr
 			}
+		}
+	} else if IsSingleFilePlugin(plugin.Metadata) {
+		reportProgress("plugin_uninstall_progress_unloading")
+		if removeErr := s.uninstallSingleFilePlugin(ctx, plugin); removeErr != nil {
+			return removeErr
+		}
+		pluginAlreadyUnloaded = true
+	} else {
+		reportProgress("plugin_uninstall_progress_unloading")
+		// Bug fix: native plugins can keep DLL/.node handles open until their unload callbacks run.
+		// Release the runtime first so Windows can move the plugin directory to trash successfully.
+		GetPluginManager().UnloadPlugin(ctx, plugin)
+		pluginAlreadyUnloaded = true
+
+		reportProgress("plugin_uninstall_progress_removing")
+		removeErr := trash.MoveToTrash(plugin.PluginDirectory)
+		if removeErr != nil {
+			runtime := ConvertToRuntime(plugin.Metadata.Runtime)
+			// Bug fix: the shared runtime process may keep native files mapped even after the plugin
+			// unload callback runs. Retry deletion while the host is stopped, then always start it back.
+			reportProgress("plugin_uninstall_progress_stopping_host")
+			plugin.Host.Stop(ctx)
+			reportProgress("plugin_uninstall_progress_retrying_removal")
+			removeErr = moveToTrashWithRetry(ctx, plugin.PluginDirectory)
+			if plugin.process == nil {
+				restartErr := GetPluginManager().RestartHostForRuntime(ctx, runtime, []string{plugin.Metadata.Id}, progressCallback)
+				if restartErr != nil {
+					logger.Error(ctx, fmt.Sprintf("host restart during plugin uninstall failed: %s", diagnostic.ErrorKind(restartErr)))
+				}
+			}
+		}
+		if removeErr != nil {
+			logger.Error(ctx, fmt.Sprintf("failed to remove plugin directory %s: %s", diagnostic.PathKind(plugin.PluginDirectory), diagnostic.ErrorKind(removeErr)))
+			// If deletion still fails, reload the plugin so the current session does not stay half-uninstalled.
+			reportProgress("plugin_uninstall_progress_restoring_plugin", plugin.Metadata.GetName(ctx))
+			if restoreErr := GetPluginManager().LoadPlugin(ctx, plugin.PluginDirectory); restoreErr != nil {
+				logger.Error(ctx, fmt.Sprintf("plugin uninstall rollback failed: %s", diagnostic.ErrorKind(restoreErr)))
+			}
+			reloadSettingPlugins(ctx)
+			return removeErr
 		}
 	}
 
@@ -1030,14 +1036,32 @@ func (s *Store) uninstallLocked(ctx context.Context, plugin *Instance, skipClean
 		reportProgress("plugin_uninstall_progress_cleaning_settings")
 		if db := database.GetDB(); db != nil {
 			if err := setting.NewPluginSettingStore(db, plugin.Metadata.Id).DeleteAll(); err != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to delete plugin settings %s(%s): %s", plugin.Metadata.GetName(ctx), plugin.Metadata.Version, err.Error()))
+				logger.Error(ctx, fmt.Sprintf("plugin settings removal failed: %s", diagnostic.ErrorKind(err)))
 			}
+		}
+	}
+
+	// Replacing plugin files during an upgrade or reinstall must retain the ID-based cache.
+	if !preserveCache {
+		reportProgress("plugin_uninstall_progress_cleaning_cache")
+		if cacheErr := util.GetLocation().RemovePluginCacheDirectory(plugin.Metadata.Id); cacheErr != nil {
+			logger.Error(ctx, fmt.Sprintf("plugin cache removal failed: %s", diagnostic.ErrorKind(cacheErr)))
 		}
 	}
 
 	if !pluginAlreadyUnloaded {
 		reportProgress("plugin_uninstall_progress_unloading")
 		GetPluginManager().UnloadPlugin(ctx, plugin)
+	}
+	if !preserveCache && plugin.process != nil {
+		if plugin.process.runtimeTriggers != nil {
+			if err := plugin.process.runtimeTriggers.DeleteLocal(); err != nil {
+				return err
+			}
+		}
+	}
+	if !preserveCache && GetPluginManager().lifecycle.alarms != nil {
+		GetPluginManager().lifecycle.alarms.DeleteAllForPlugin(plugin.Metadata.Id)
 	}
 	reloadSettingPlugins(ctx)
 
@@ -1063,7 +1087,7 @@ func moveToTrashWithRetry(ctx context.Context, pluginDirectory string) error {
 		}
 
 		delay := retryDelays[attempt-1]
-		logger.Warn(ctx, fmt.Sprintf("failed to move plugin directory %s to trash on attempt %d/%d: %s; retrying in %s", pluginDirectory, attempt, maxAttempts, removeErr, delay))
+		logger.Warn(ctx, fmt.Sprintf("failed to move plugin directory %s to trash on attempt %d/%d: %s; retrying in %s", diagnostic.PathKind(pluginDirectory), attempt, maxAttempts, diagnostic.ErrorKind(removeErr), delay))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

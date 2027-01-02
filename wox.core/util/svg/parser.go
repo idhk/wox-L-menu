@@ -1,6 +1,7 @@
 package svg
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"image/color"
@@ -34,25 +35,102 @@ type pathStyle struct {
 	dashes        []float64
 	dashOffset    float64
 	matrix        rasterx.Matrix2D
-	maskID        string
+	// localMatrix is this element's own transform, before ancestor transforms.
+	localMatrix rasterx.Matrix2D
+	// localOpacity is this element's own opacity, before ancestor opacity.
+	localOpacity float64
+	maskID       string
 }
 
 type svgShape struct {
-	path  rasterx.Path
-	style pathStyle
+	path         rasterx.Path
+	style        pathStyle
+	tag          string
+	attributes   map[string]string
+	parentGroup  int
+	localMatrix  rasterx.Matrix2D
+	localOpacity float64
+	animations   []svgAnimation
+}
+
+// svgGroup is one non-shape element. Ancestor transforms stay here so a group
+// animation can replace that element's transform without rebaking every child.
+type svgGroup struct {
+	parent       int
+	localMatrix  rasterx.Matrix2D
+	localOpacity float64
+	animations   []svgAnimation
 }
 
 type viewBox struct {
 	x, y, width, height float64
 }
 
+// svgGradient stores a parsed gradient before href/xlink:href inheritance is resolved.
+type svgGradient struct {
+	id        string
+	isRadial  bool
+	href      string
+	stops     []rasterx.GradStop
+	points    [5]float64
+	hasPoint  [5]bool
+	units     rasterx.GradientUnits
+	hasUnits  bool
+	spread    rasterx.SpreadMethod
+	hasSpread bool
+	matrix    rasterx.Matrix2D
+	hasMatrix bool
+}
+
 // Icon is a parsed SVG document that can be rendered repeatedly at different sizes.
 type Icon struct {
-	viewBox             viewBox
-	preserveAspectRatio string
-	shapes              []svgShape
-	gradients           map[string]*rasterx.Gradient
-	masks               map[string][]svgShape
+	intrinsicWidth, intrinsicHeight float64
+	viewBox                         viewBox
+	preserveAspectRatio             string
+	shapes                          []svgShape
+	groups                          []svgGroup
+	gradients                       map[string]*rasterx.Gradient
+	masks                           map[string][]svgShape
+}
+
+// ViewBoxSize exposes the authored aspect ratio without coupling callers to SVG internals.
+func (icon *Icon) ViewBoxSize() (width, height float64) {
+	return icon.viewBox.width, icon.viewBox.height
+}
+
+// absoluteLength ignores dimensions that depend on a viewport or font.
+func absoluteLength(value string) float64 {
+	if strings.HasSuffix(value, "em") || strings.HasSuffix(value, "ex") || strings.HasSuffix(value, "%") {
+		return 0
+	}
+	length, err := parseLength(value)
+	if err != nil || !(length > 0) || math.IsInf(length, 0) {
+		return 0
+	}
+	return length
+}
+
+// IntrinsicSize prefers the authored viewport, falling back to the viewBox for scalable assets.
+func (icon *Icon) IntrinsicSize() (float64, float64) {
+	w, h := icon.intrinsicWidth, icon.intrinsicHeight
+	vw, vh := icon.ViewBoxSize()
+	switch {
+	case w == 0 && h == 0:
+		return vw, vh
+	case w == 0:
+		w = h * (vw / vh)
+	case h == 0:
+		h = w * (vh / vw)
+	}
+	return w, h
+}
+
+// openElement is one start tag still waiting for its end tag.
+type openElement struct {
+	group    int
+	shape    int
+	maskID   string
+	hasShape bool
 }
 
 // Parse reads the SVG subset used by Wox icons into a reusable document.
@@ -62,16 +140,25 @@ func Parse(reader io.Reader) (*Icon, error) {
 
 // parseIcon reads the SVG subset and resolves currentColor before shapes are stored.
 func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("read SVG: %w", err)
+	}
+	// A <style> block may follow the shapes it colors, so collect those rules first.
+	rules := collectStyleRules(data)
+
 	icon := &Icon{gradients: map[string]*rasterx.Gradient{}, masks: map[string][]svgShape{}, preserveAspectRatio: "xMidYMid meet"}
 	style := defaultPathStyle()
 	if currentColor != nil {
 		style.currentColor = currentColor
 	}
 	styles := []pathStyle{style}
-	decoder := xml.NewDecoder(reader)
+	stack := []openElement{{group: -1, shape: -1}}
+	decoder := xml.NewDecoder(bytes.NewReader(data))
 	defsDepth := 0
 	maskIDs := []string{}
-	var currentGradient *rasterx.Gradient
+	rawGradients := map[string]*svgGradient{}
+	var currentGradient *svgGradient
 
 	for {
 		token, err := decoder.Token()
@@ -84,11 +171,25 @@ func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
 		switch element := token.(type) {
 		case xml.StartElement:
 			attributes := attributeMap(element.Attr)
-			style, err := applyStyle(styles[len(styles)-1], attributes)
+			// Animation elements reuse the name fill for a timing mode. Parsing
+			// fill="freeze" as a paint rejects otherwise valid icons.
+			if isAnimationElement(element.Name.Local) {
+				styles = append(styles, styles[len(styles)-1])
+				if anim, ok := readAnimation(element.Name.Local, attributes); ok {
+					icon.addAnimation(stack, anim)
+				}
+				stack = append(stack, openElement{group: -1, shape: -1})
+				continue
+			}
+			style, err := applyStyle(styles[len(styles)-1], element.Name.Local, attributes, rules)
 			if err != nil {
 				return nil, fmt.Errorf("parse <%s> style: %w", element.Name.Local, err)
 			}
 			styles = append(styles, style)
+			parentGroup := -1
+			if len(stack) > 0 {
+				parentGroup = stack[len(stack)-1].group
+			}
 
 			switch element.Name.Local {
 			case "svg":
@@ -100,21 +201,21 @@ func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
 			case "mask":
 				maskIDs = append(maskIDs, attributes["id"])
 			case "linearGradient":
-				gradient, id, err := readLinearGradient(attributes)
+				gradient, id, err := readLinearGradient(attributes, gradientHref(element.Attr))
 				if err != nil {
 					return nil, err
 				}
 				if id != "" {
-					icon.gradients[id] = gradient
+					rawGradients[id] = gradient
 				}
 				currentGradient = gradient
 			case "radialGradient":
-				gradient, id, err := readRadialGradient(attributes)
+				gradient, id, err := readRadialGradient(attributes, gradientHref(element.Attr))
 				if err != nil {
 					return nil, err
 				}
 				if id != "" {
-					icon.gradients[id] = gradient
+					rawGradients[id] = gradient
 				}
 				currentGradient = gradient
 			case "stop":
@@ -123,7 +224,7 @@ func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
 					if err != nil {
 						return nil, err
 					}
-					currentGradient.Stops = append(currentGradient.Stops, stop)
+					currentGradient.stops = append(currentGradient.stops, stop)
 				}
 			default:
 				// Mask contents live in <defs>, but they still have to be parsed so
@@ -134,16 +235,24 @@ func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
 						return nil, fmt.Errorf("parse <%s>: %w", element.Name.Local, err)
 					}
 					if recognized && len(path) > 0 {
-						shape := svgShape{path: path, style: style}
+						shape := svgShape{
+							path: path, style: style, tag: element.Name.Local, attributes: attributes,
+							parentGroup: parentGroup, localMatrix: style.localMatrix, localOpacity: style.localOpacity,
+						}
 						if len(maskIDs) > 0 {
 							id := maskIDs[len(maskIDs)-1]
 							shape.style.maskID = ""
 							icon.masks[id] = append(icon.masks[id], shape)
-						} else {
-							icon.shapes = append(icon.shapes, shape)
+							stack = append(stack, openElement{group: parentGroup, shape: len(icon.masks[id]) - 1, maskID: id, hasShape: true})
+							continue
 						}
+						icon.shapes = append(icon.shapes, shape)
+						stack = append(stack, openElement{group: parentGroup, shape: len(icon.shapes) - 1, hasShape: true})
+						continue
 					}
 				}
+				icon.groups = append(icon.groups, svgGroup{parent: parentGroup, localMatrix: style.localMatrix, localOpacity: style.localOpacity})
+				stack = append(stack, openElement{group: len(icon.groups) - 1, shape: -1})
 			}
 		case xml.EndElement:
 			switch element.Name.Local {
@@ -159,10 +268,15 @@ func parseIcon(reader io.Reader, currentColor color.Color) (*Icon, error) {
 			if len(styles) > 1 {
 				styles = styles[:len(styles)-1]
 			}
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
 		}
 	}
 
-	if icon.viewBox.width <= 0 || icon.viewBox.height <= 0 {
+	// Resolve gradient href chains after parsing so forward references work.
+	icon.gradients = resolveGradients(rawGradients)
+	if !(icon.viewBox.width > 0 && icon.viewBox.height > 0) || math.IsInf(icon.viewBox.width, 0) || math.IsInf(icon.viewBox.height, 0) {
 		return nil, fmt.Errorf("SVG requires a positive viewBox or width and height")
 	}
 	return icon, nil
@@ -182,6 +296,8 @@ func defaultPathStyle() pathStyle {
 		lineCap:       rasterx.ButtCap,
 		lineJoin:      rasterx.Miter,
 		matrix:        rasterx.Identity,
+		localMatrix:   rasterx.Identity,
+		localOpacity:  1,
 	}
 }
 
@@ -193,6 +309,8 @@ func (icon *Icon) readRoot(attributes map[string]string) error {
 		}
 		icon.viewBox = viewBox{x: values[0], y: values[1], width: values[2], height: values[3]}
 	}
+	icon.intrinsicWidth = absoluteLength(attributes["width"])
+	icon.intrinsicHeight = absoluteLength(attributes["height"])
 	if icon.viewBox.width == 0 {
 		icon.viewBox.width, _ = parseLength(attributes["width"])
 	}
@@ -213,9 +331,16 @@ func attributeMap(attributes []xml.Attr) map[string]string {
 	return result
 }
 
-func applyStyle(base pathStyle, attributes map[string]string) (pathStyle, error) {
-	properties := make(map[string]string, len(attributes))
+// applyStyle layers presentation attributes, author <style> rules, then the inline style attribute.
+func applyStyle(base pathStyle, tag string, attributes map[string]string, rules []cssRule) (pathStyle, error) {
+	properties := make(map[string]string, len(attributes)+4)
 	for key, value := range attributes {
+		if key == "style" {
+			continue
+		}
+		properties[key] = value
+	}
+	for key, value := range matchingStyleProperties(tag, attributes, rules) {
 		properties[key] = value
 	}
 	if inline := attributes["style"]; inline != "" {
@@ -226,8 +351,14 @@ func applyStyle(base pathStyle, attributes map[string]string) (pathStyle, error)
 			}
 		}
 	}
+	return applyProperties(base, properties)
+}
 
+// applyProperties writes one flat set of presentation values onto a copy of base.
+func applyProperties(base pathStyle, properties map[string]string) (pathStyle, error) {
 	style := base
+	style.localMatrix = rasterx.Identity
+	style.localOpacity = 1
 	if value := properties["color"]; value != "" {
 		parsed, err := parseColor(value)
 		if err != nil {
@@ -257,7 +388,8 @@ func applyStyle(base pathStyle, attributes map[string]string) (pathStyle, error)
 		if err != nil {
 			return style, err
 		}
-		style.opacity *= clampUnit(opacity)
+		style.localOpacity = clampUnit(opacity)
+		style.opacity = base.opacity * style.localOpacity
 	}
 	if value := properties["fill-opacity"]; value != "" {
 		opacity, err := parseFraction(value)
@@ -326,11 +458,12 @@ func applyStyle(base pathStyle, attributes map[string]string) (pathStyle, error)
 		style.dashOffset = offset
 	}
 	if value := properties["transform"]; value != "" {
-		matrix, err := parseTransform(style.matrix, value)
+		local, err := parseTransform(rasterx.Identity, value)
 		if err != nil {
 			return style, err
 		}
-		style.matrix = matrix
+		style.localMatrix = local
+		style.matrix = base.matrix.Mult(local)
 	}
 	if value, ok := properties["mask"]; ok {
 		id, err := parseMaskReference(value)
@@ -411,6 +544,9 @@ func parseColor(value string) (color.Color, error) {
 	}
 	if strings.HasPrefix(lower, "rgb(") || strings.HasPrefix(lower, "rgba(") {
 		open := strings.IndexByte(value, '(')
+		if open < 0 || !strings.HasSuffix(value, ")") || open+1 > len(value)-1 {
+			return nil, fmt.Errorf("invalid SVG color %q", value)
+		}
 		components := strings.FieldsFunc(value[open+1:len(value)-1], func(r rune) bool { return r == ',' || r == ' ' || r == '/' })
 		if len(components) != 3 && len(components) != 4 {
 			return nil, fmt.Errorf("invalid SVG color %q", value)
@@ -540,66 +676,182 @@ func readShape(tag string, attributes map[string]string) (rasterx.Path, bool, er
 	}
 }
 
-func readLinearGradient(attributes map[string]string) (*rasterx.Gradient, string, error) {
-	gradient := &rasterx.Gradient{Points: [5]float64{0, 0, 1, 0, 0}, Matrix: rasterx.Identity}
+// gradientHref extracts the local #id referenced by href or xlink:href.
+// Per SVG 2, an unnamespaced href takes precedence over xlink:href when both are present.
+func gradientHref(attrs []xml.Attr) string {
+	xlinkHref := ""
+	for _, attr := range attrs {
+		if !strings.EqualFold(attr.Name.Local, "href") {
+			continue
+		}
+		value := strings.TrimSpace(attr.Value)
+		if attr.Name.Space == "" {
+			if strings.HasPrefix(value, "#") {
+				return value[1:]
+			}
+			return ""
+		}
+		if xlinkHref == "" {
+			xlinkHref = value
+		}
+	}
+	if strings.HasPrefix(xlinkHref, "#") {
+		return xlinkHref[1:]
+	}
+	return ""
+}
+
+func readLinearGradient(attributes map[string]string, href string) (*svgGradient, string, error) {
+	gradient := &svgGradient{
+		id:     attributes["id"],
+		href:   href,
+		points: [5]float64{0, 0, 1, 0, 0},
+		matrix: rasterx.Identity,
+	}
 	var err error
 	for index, key := range []string{"x1", "y1", "x2", "y2"} {
 		if value := attributes[key]; value != "" {
-			gradient.Points[index], err = parseFraction(value)
+			gradient.points[index], err = parseFraction(value)
 			if err != nil {
 				return nil, "", err
 			}
+			gradient.hasPoint[index] = true
 		}
 	}
 	if err := applyGradientAttributes(gradient, attributes); err != nil {
 		return nil, "", err
 	}
-	return gradient, attributes["id"], nil
+	return gradient, gradient.id, nil
 }
 
-func readRadialGradient(attributes map[string]string) (*rasterx.Gradient, string, error) {
-	gradient := &rasterx.Gradient{Points: [5]float64{0.5, 0.5, 0.5, 0.5, 0.5}, Matrix: rasterx.Identity, IsRadial: true}
+func readRadialGradient(attributes map[string]string, href string) (*svgGradient, string, error) {
+	gradient := &svgGradient{
+		id:       attributes["id"],
+		href:     href,
+		isRadial: true,
+		points:   [5]float64{0.5, 0.5, 0.5, 0.5, 0.5},
+		matrix:   rasterx.Identity,
+	}
 	var err error
 	for index, key := range []string{"cx", "cy", "fx", "fy", "r"} {
 		if value := attributes[key]; value != "" {
-			gradient.Points[index], err = parseFraction(value)
+			gradient.points[index], err = parseFraction(value)
 			if err != nil {
 				return nil, "", err
 			}
+			gradient.hasPoint[index] = true
 		}
-	}
-	if attributes["fx"] == "" {
-		gradient.Points[2] = gradient.Points[0]
-	}
-	if attributes["fy"] == "" {
-		gradient.Points[3] = gradient.Points[1]
 	}
 	if err := applyGradientAttributes(gradient, attributes); err != nil {
 		return nil, "", err
 	}
-	return gradient, attributes["id"], nil
+	return gradient, gradient.id, nil
 }
 
-func applyGradientAttributes(gradient *rasterx.Gradient, attributes map[string]string) error {
-	if strings.EqualFold(attributes["gradientunits"], "userSpaceOnUse") {
-		gradient.Units = rasterx.UserSpaceOnUse
+func applyGradientAttributes(gradient *svgGradient, attributes map[string]string) error {
+	if value := attributes["gradientunits"]; value != "" {
+		gradient.hasUnits = true
+		if strings.EqualFold(value, "userSpaceOnUse") {
+			gradient.units = rasterx.UserSpaceOnUse
+		} else {
+			gradient.units = rasterx.ObjectBoundingBox
+		}
 	}
-	switch strings.ToLower(attributes["spreadmethod"]) {
-	case "reflect":
-		gradient.Spread = rasterx.ReflectSpread
-	case "repeat":
-		gradient.Spread = rasterx.RepeatSpread
-	default:
-		gradient.Spread = rasterx.PadSpread
+	if value := attributes["spreadmethod"]; value != "" {
+		gradient.hasSpread = true
+		switch strings.ToLower(value) {
+		case "reflect":
+			gradient.spread = rasterx.ReflectSpread
+		case "repeat":
+			gradient.spread = rasterx.RepeatSpread
+		default:
+			gradient.spread = rasterx.PadSpread
+		}
 	}
 	if value := attributes["gradienttransform"]; value != "" {
 		matrix, err := parseTransform(rasterx.Identity, value)
 		if err != nil {
 			return err
 		}
-		gradient.Matrix = matrix
+		gradient.matrix = matrix
+		gradient.hasMatrix = true
 	}
 	return nil
+}
+
+// resolveGradients expands href/xlink:href inheritance chains for all parsed gradients.
+func resolveGradients(raw map[string]*svgGradient) map[string]*rasterx.Gradient {
+	resolved := make(map[string]*rasterx.Gradient, len(raw))
+	for id, source := range raw {
+		resolved[id] = resolveGradient(source, raw)
+	}
+	return resolved
+}
+
+// resolveGradient flattens one gradient's inheritance chain with cycle protection.
+func resolveGradient(source *svgGradient, raw map[string]*svgGradient) *rasterx.Gradient {
+	points := source.points
+	hasPoint := source.hasPoint
+	units := source.units
+	hasUnits := source.hasUnits
+	spread := source.spread
+	hasSpread := source.hasSpread
+	matrix := source.matrix
+	hasMatrix := source.hasMatrix
+	stops := append([]rasterx.GradStop(nil), source.stops...)
+
+	visited := map[string]bool{source.id: true}
+	for nextID := source.href; nextID != "" && !visited[nextID]; {
+		ancestor := raw[nextID]
+		if ancestor == nil {
+			break
+		}
+		visited[nextID] = true
+		if len(stops) == 0 && len(ancestor.stops) > 0 {
+			stops = append([]rasterx.GradStop(nil), ancestor.stops...)
+		}
+		if !hasUnits && ancestor.hasUnits {
+			units = ancestor.units
+			hasUnits = true
+		}
+		if !hasSpread && ancestor.hasSpread {
+			spread = ancestor.spread
+			hasSpread = true
+		}
+		if !hasMatrix && ancestor.hasMatrix {
+			matrix = ancestor.matrix
+			hasMatrix = true
+		}
+		// Only inherit geometry points from gradients of the same type.
+		if ancestor.isRadial == source.isRadial {
+			for i := 0; i < 5; i++ {
+				if !hasPoint[i] && ancestor.hasPoint[i] {
+					points[i] = ancestor.points[i]
+					hasPoint[i] = true
+				}
+			}
+		}
+		nextID = ancestor.href
+	}
+
+	if source.isRadial {
+		// Default focal point to the resolved center rather than the raw pre-inheritance center.
+		if !hasPoint[2] {
+			points[2] = points[0]
+		}
+		if !hasPoint[3] {
+			points[3] = points[1]
+		}
+	}
+
+	return &rasterx.Gradient{
+		Points:   points,
+		Stops:    stops,
+		Matrix:   matrix,
+		Spread:   spread,
+		Units:    units,
+		IsRadial: source.isRadial,
+	}
 }
 
 func readGradientStop(attributes map[string]string) (rasterx.GradStop, error) {
@@ -728,7 +980,25 @@ func parseLength(value string) (float64, error) {
 	if value == "" {
 		return 0, nil
 	}
-	for _, suffix := range []string{"px", "pt", "pc", "cm", "mm", "in", "em", "ex"} {
+	// Absolute units are converted to the px the renderer works in. em and ex are relative
+	// to the font size, which the renderer has none of, so they stay unitless.
+	for _, unit := range []struct {
+		suffix string
+		scale  float64
+	}{
+		{"px", 1},
+		{"in", 96},
+		{"cm", 96 / 2.54},
+		{"mm", 96 / 25.4},
+		{"pt", 96.0 / 72.0},
+		{"pc", 16},
+	} {
+		if strings.HasSuffix(value, unit.suffix) {
+			parsed, err := strconv.ParseFloat(strings.TrimSuffix(value, unit.suffix), 64)
+			return parsed * unit.scale, err
+		}
+	}
+	for _, suffix := range []string{"em", "ex"} {
 		value = strings.TrimSuffix(value, suffix)
 	}
 	return strconv.ParseFloat(value, 64)

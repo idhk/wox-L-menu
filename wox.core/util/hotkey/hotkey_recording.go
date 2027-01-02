@@ -1,6 +1,7 @@
 package hotkey
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sort"
@@ -9,8 +10,6 @@ import (
 	"wox/util"
 	"wox/util/keyboard"
 )
-
-const recordingModifierChordDebounce = 120 * time.Millisecond
 
 type recordedHotkey struct {
 	Hotkey string
@@ -104,6 +103,8 @@ func parseHotkeyKind(kind string) (hotkeyKind, bool) {
 		return hotkeyKindCapsLockCombo, true
 	case hotkeyKindHoldModifier:
 		return hotkeyKindHoldModifier, true
+	case hotkeyKindHoldKey:
+		return hotkeyKindHoldKey, true
 	case hotkeyKindPressModifier:
 		return hotkeyKindPressModifier, true
 	default:
@@ -144,7 +145,27 @@ func (m *hotkeyRecordingSessionManager) Start(options recordingSessionOptions) (
 	}
 
 	state := newRecordingRawState(allowed, options.onRecorded)
-	listener, err := addRawKeyListener(state.HandleEvent)
+	listener, err := addModifierKeyListener(state.HandleEvent, func(key keyboard.Key) bool {
+		return allowed[hotkeyKindPressModifier] || allowed[hotkeyKindHoldModifier] || allowed[hotkeyKindDoubleModifier]
+	})
+	util.GetLogger().Info(state.diagnosticCtx, fmt.Sprintf("hotkey recorder start: allowed=%v listenerError=%v backend={%s}", options.allowedKinds, err, keyboard.RawKeyboardDiagnostics()))
+	if err == nil {
+		// Sample even with no incoming events, including Secure Input changes during recording.
+		util.Go(state.diagnosticCtx, "hotkey recorder diagnostics", func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-state.diagnosticCtx.Done():
+					return
+				case <-ticker.C:
+					util.GetLogger().Info(state.diagnosticCtx, "hotkey recorder backend: "+keyboard.RawKeyboardDiagnostics())
+				}
+			}
+		})
+	} else {
+		state.diagnosticCancel()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -161,7 +182,9 @@ func (m *hotkeyRecordingSessionManager) Start(options recordingSessionOptions) (
 
 	m.listener = listener
 	m.state = state
-	return hotkeyRecordingCapability{RawRecorderAvailable: true}, nil
+	// A registered tap may deliver modifiers but no ordinary keys. Keep local
+	// normal-combo candidates available even when raw subscription succeeds.
+	return hotkeyRecordingCapability{RawRecorderAvailable: true, FallbackAllowedKinds: recordingFallbackKinds(allowed)}, nil
 }
 
 func (m *hotkeyRecordingSessionManager) Stop() {
@@ -241,6 +264,11 @@ func recordingFallbackKinds(allowed map[hotkeyKind]bool) []hotkeyKind {
 // keeps recording state separate from registered hotkey runtime state so the
 // settings UI cannot perturb active global hotkeys.
 type recordingRawState struct {
+	diagnosticCtx     context.Context
+	diagnosticCancel  context.CancelFunc
+	eventCount        int
+	candidateCount    int
+	eventReasons      map[string]int
 	mu                sync.Mutex
 	allowed           map[hotkeyKind]bool
 	onRecorded        func(recordedHotkey)
@@ -252,10 +280,17 @@ type recordingRawState struct {
 	holdPendingKeys   []keyboard.Key
 	holdPendingTimer  *time.Timer
 	pressPendingTimer *time.Timer
+	keyPending        keyboard.Key
+	keyTimer          *time.Timer
+	keySequence       uint64
+	keyHoldRecorded   bool
 }
 
 func newRecordingRawState(allowed map[hotkeyKind]bool, onRecorded func(recordedHotkey)) *recordingRawState {
+	ctx, cancel := context.WithCancel(util.NewTraceContext())
 	state := &recordingRawState{
+		eventReasons:  make(map[string]int),
+		diagnosticCtx: ctx, diagnosticCancel: cancel,
 		allowed:       allowed,
 		onRecorded:    onRecorded,
 		pressed:       map[keyboard.Key]bool{},
@@ -284,8 +319,11 @@ func newRecordingRawState(allowed map[hotkeyKind]bool, onRecorded func(recordedH
 }
 
 func (s *recordingRawState) Close() {
+	s.diagnosticCancel()
+	util.GetLogger().Info(s.diagnosticCtx, "hotkey recorder closing backend: "+keyboard.RawKeyboardDiagnostics())
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	util.GetLogger().Info(s.diagnosticCtx, fmt.Sprintf("hotkey recorder summary: events=%d candidates=%d reasons=%v pressedModifiers=%v", s.eventCount, s.candidateCount, s.eventReasons, s.currentGenericModifiersLocked()))
 
 	if s.holdPendingTimer != nil {
 		s.holdPendingTimer.Stop()
@@ -295,6 +333,11 @@ func (s *recordingRawState) Close() {
 		s.pressPendingTimer.Stop()
 		s.pressPendingTimer = nil
 	}
+	if s.keyTimer != nil {
+		s.keyTimer.Stop()
+		s.keyTimer = nil
+	}
+	s.keySequence++
 }
 
 func (s *recordingRawState) HandleEvent(event keyboard.RawKeyEvent) bool {
@@ -330,16 +373,92 @@ func (s *recordingRawState) HandleEvent(event keyboard.RawKeyEvent) bool {
 		s.handleHoldModifierRecordingLocked(event)
 	}
 
-	if s.allowed[hotkeyKindNormalCombo] && event.Type == keyboard.EventTypeKeyDown && !isSpecificModifierKey(event.Key) {
+	keyConsumed, keyRecorded := s.handleStandaloneHoldRecordingLocked(event)
+	consume = consume || keyConsumed
+	recorded = append(recorded, keyRecorded...)
+	if !keyConsumed && s.allowed[hotkeyKindNormalCombo] && event.Type == keyboard.EventTypeKeyDown && !isSpecificModifierKey(event.Key) {
 		if hotkeyStr := s.normalComboStringLocked(event.Key); hotkeyStr != "" {
 			recorded = append(recorded, recordedHotkey{Hotkey: hotkeyStr, Kind: hotkeyKindNormalCombo})
 			consume = true
 		}
 	}
+	s.eventCount++
+	reason := "modifier_or_keyup"
+	if event.Type == keyboard.EventTypeKeyDown && !isSpecificModifierKey(event.Key) {
+		switch {
+		case !s.allowed[hotkeyKindNormalCombo]:
+			reason = "normal_combo_not_allowed"
+		case normalKeyString(event.Key) == "":
+			reason = "unsupported_key"
+		case len(s.currentGenericModifiersLocked()) == 0 && !isStandaloneRecordingKey(event.Key):
+			reason = "no_tracked_modifier"
+		default:
+			reason = "normal_combo_candidate"
+		}
+	}
+	s.eventReasons[reason]++
+	// Bound detail but retain totals; omit key codes/characters from rejected input.
+	if s.eventCount <= 40 {
+		util.GetLogger().Info(s.diagnosticCtx, fmt.Sprintf("hotkey recorder event: index=%d type=%d nativeType=%d nativeFlags=%x modifiers=%d trackedModifiers=%v unknownKey=%t reason=%s candidates=%d consumed=%t", s.eventCount, event.Type, event.NativeEventType, event.NativeFlags, event.Modifiers, s.currentGenericModifiersLocked(), event.Key == keyboard.KeyUnknown, reason, len(recorded), consume))
+	}
 	s.mu.Unlock()
 
 	s.dispatchRecorded(recorded)
 	return consume
+}
+
+// handleStandaloneHoldRecordingLocked waits for release or the shared hold threshold.
+func (s *recordingRawState) handleStandaloneHoldRecordingLocked(event keyboard.RawKeyEvent) (bool, []recordedHotkey) {
+	if !s.allowed[hotkeyKindHoldKey] {
+		return false, nil
+	}
+	if s.keyPending != keyboard.KeyUnknown && event.Key == s.keyPending && event.Type == keyboard.EventTypeKeyUp {
+		if s.keyTimer != nil {
+			s.keyTimer.Stop()
+			s.keyTimer = nil
+		}
+		s.keySequence++
+		key := s.keyPending
+		s.keyPending = keyboard.KeyUnknown
+		if !s.keyHoldRecorded && s.allowed[hotkeyKindNormalCombo] {
+			return true, []recordedHotkey{{Hotkey: normalKeyString(key), Kind: hotkeyKindNormalCombo}}
+		}
+		return true, nil
+	}
+	if event.Type != keyboard.EventTypeKeyDown {
+		return false, nil
+	}
+	if s.keyPending != keyboard.KeyUnknown && event.Key == s.keyPending {
+		return true, nil
+	}
+	if s.keyPending != keyboard.KeyUnknown {
+		if s.keyTimer != nil {
+			s.keyTimer.Stop()
+			s.keyTimer = nil
+		}
+		s.keySequence++
+		s.keyPending = keyboard.KeyUnknown
+	}
+	if !isStandaloneRecordingKey(event.Key) || !keyboard.SupportsStandaloneHold(event.Key) || len(s.currentGenericModifiersLocked()) != 0 || event.Modifiers != 0 {
+		return false, nil
+	}
+	s.keyPending = event.Key
+	s.keyHoldRecorded = false
+	s.keySequence++
+	sequence := s.keySequence
+	s.keyTimer = time.AfterFunc(holdPressDelay, func() {
+		s.mu.Lock()
+		if s.keyPending == keyboard.KeyUnknown || s.keySequence != sequence {
+			s.mu.Unlock()
+			return
+		}
+		key := s.keyPending
+		s.keyHoldRecorded = true
+		s.keyTimer = nil
+		s.mu.Unlock()
+		s.dispatchRecorded([]recordedHotkey{{Hotkey: normalKeyString(key), Kind: hotkeyKindHoldKey}})
+	})
+	return true, nil
 }
 
 func (s *recordingRawState) updatePressedLocked(event keyboard.RawKeyEvent) {
@@ -425,7 +544,7 @@ func (s *recordingRawState) handleHoldModifierRecordingLocked(event keyboard.Raw
 	s.cancelHoldPendingLocked()
 	s.holdPendingCombo = combo
 	s.holdPendingKeys = keys
-	s.holdPendingTimer = time.AfterFunc(recordingModifierChordDebounce, func() {
+	s.holdPendingTimer = time.AfterFunc(holdPressDelay, func() {
 		s.mu.Lock()
 		combo := s.holdPendingCombo
 		keys := append([]keyboard.Key(nil), s.holdPendingKeys...)
@@ -487,7 +606,7 @@ func (s *recordingRawState) normalComboStringLocked(key keyboard.Key) string {
 	}
 
 	modifiers := s.currentGenericModifiersLocked()
-	if len(modifiers) == 0 && !isFunctionKey(key) {
+	if len(modifiers) == 0 && !isStandaloneRecordingKey(key) {
 		return ""
 	}
 
@@ -499,8 +618,9 @@ func (s *recordingRawState) normalComboStringLocked(key keyboard.Key) string {
 	return joinHotkeyParts(parts)
 }
 
-func isFunctionKey(key keyboard.Key) bool {
-	return key >= keyboard.KeyF1 && key <= keyboard.KeyF24
+// isStandaloneRecordingKey allows function keys, Insert and Delete without modifiers.
+func isStandaloneRecordingKey(key keyboard.Key) bool {
+	return key == keyboard.KeyInsert || key == keyboard.KeyDelete || (key >= keyboard.KeyF1 && key <= keyboard.KeyF24)
 }
 
 func (s *recordingRawState) currentGenericModifiersLocked() []keyboard.Key {
@@ -535,6 +655,10 @@ func (s *recordingRawState) dispatchRecorded(recorded []recordedHotkey) {
 		if result.Hotkey == "" || result.Kind == hotkeyKindUnknown || s.onRecorded == nil {
 			continue
 		}
+		s.mu.Lock()
+		s.candidateCount++
+		s.mu.Unlock()
+		util.GetLogger().Info(s.diagnosticCtx, fmt.Sprintf("hotkey recorder dispatch: hotkey=%s kind=%s", result.Hotkey, result.Kind))
 		s.onRecorded(result)
 	}
 }
@@ -554,6 +678,8 @@ func normalKeyString(key keyboard.Key) string {
 		return "tab"
 	case keyboard.KeyDelete:
 		return "delete"
+	case keyboard.KeyInsert:
+		return "insert"
 	case keyboard.KeyLeft:
 		return "left"
 	case keyboard.KeyRight:

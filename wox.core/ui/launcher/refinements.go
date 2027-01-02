@@ -1,15 +1,19 @@
 package launcher
 
 import (
+	"context"
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 	"time"
 
+	"wox/plugin"
+	"wox/setting"
 	launcherview "wox/ui/launcher/view"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
+	"wox/util"
+	"wox/util/diagnostic"
 )
 
 const (
@@ -18,12 +22,23 @@ const (
 )
 
 func (a *App) refinementViewProps(snapshot viewSnapshot, width, height, imageScale float32) launcherview.RefinementsProps {
-	fallback := a.translate("i18n:ui_query_refinement_filters")
+	fallback := a.language.translate("i18n:ui_query_refinement_filters")
 	if strings.HasPrefix(fallback, "ui query refinement") || fallback == "" {
 		fallback = "Filters"
 	}
 	groups := make([]launcherview.RefinementGroup, 0, len(snapshot.refinements))
 	for _, refinement := range snapshot.refinements {
+		selected := splitRefinementValues(snapshot.refinementValues[refinement.ID])
+		group := launcherview.RefinementGroup{Title: a.language.translate(refinement.Title), Hotkey: strings.Join(formatHotkeyLabels(refinement.Hotkey), "+")}
+		if refinementUsesDropdown(refinement) {
+			group.ID = refinement.ID
+			group.Current = a.refinementSelectionLabel(refinement, selected)
+			group.Expanded = refinement.ID == a.resultList.refinementPicker.id
+			group.OnTap = func() { a.toggleRefinementPicker(refinement.ID) }
+			group.OnKey = func(event woxui.KeyEvent) bool { return a.onRefinementGroupKey(refinement.ID, event) }
+			groups = append(groups, group)
+			continue
+		}
 		options := refinement.Options
 		if len(options) == 0 {
 			value := "true"
@@ -36,8 +51,8 @@ func (a *App) refinementViewProps(snapshot viewSnapshot, width, height, imageSca
 		for _, option := range options {
 			refinementID := refinement.ID
 			converted = append(converted, launcherview.RefinementOption{
-				Value: option.Value, Label: a.translate(option.Title), Count: option.Count, Icon: a.imageForSize(option.Icon, physicalImageSize(int(snapshot.densityMetrics.scaled(16)), imageScale)),
-				Selected: slices.Contains(splitRefinementValues(snapshot.refinementValues[refinement.ID]), option.Value),
+				Value: option.Value, Label: a.language.translate(option.Title), Count: option.Count, Icon: a.imageForSize(option.Icon, physicalImageSize(int(snapshot.densityMetrics.scaled(16)), imageScale)),
+				Selected: slices.Contains(selected, option.Value),
 				OnTap:    func() { a.selectRefinementOption(refinementID, option.Value) },
 			})
 		}
@@ -45,21 +60,40 @@ func (a *App) refinementViewProps(snapshot viewSnapshot, width, height, imageSca
 		if !strings.Contains(hotkey, "+") {
 			hotkey = ""
 		}
-		groups = append(groups, launcherview.RefinementGroup{Title: a.translate(refinement.Title), Hotkey: hotkey, Options: converted})
+		group.Hotkey, group.Options = hotkey, converted
+		groups = append(groups, group)
 	}
-	return launcherview.RefinementsProps{
+	props := launcherview.RefinementsProps{
 		Revision: snapshot.refinementsRevision,
 		Width:    width, Height: height, Theme: snapshot.palette.componentTheme(), Window: a.window, DensityScale: snapshot.densityMetrics.scale,
-		Summary: a.refinementSummary(snapshot, fallback), DefaultLabel: fallback, Open: snapshot.refinementOpen,
+		SummaryLabels: a.refinementSummaryLabels(snapshot), DefaultLabel: fallback, Open: snapshot.refinementOpen,
 		Tooltip: a.refinementToggleTooltip(), Groups: groups, OnToggle: func() { a.toggleRefinementBar() },
 		OnTooltip: a.setRefinementTooltip,
+		PickerID:  a.resultList.refinementPicker.id,
 	}
+	if len(props.SummaryLabels) > 0 {
+		props.ClearLabel = a.language.translate("i18n:ui_query_refinement_clear")
+		props.OnClear = a.clearRefinementSelections
+	}
+	if width > 0 && a.resultList.refinementDefault.scope.PluginID != "" {
+		saved := a.resultList.refinementDefault.matches(snapshot.refinementValues)
+		label := "i18n:ui_query_refinement_default_save"
+		if saved {
+			label = "i18n:ui_query_refinement_default_remove"
+		}
+		props.DefaultButton = &launcherview.RefinementDefaultButtonProps{
+			Label: a.language.translate(label), Hotkey: strings.Join(formatHotkeyLabels(refinementDefaultHotkey()), "+"),
+			Saved: saved, Busy: a.resultList.refinementDefaultBusy || !a.canToggleRefinementDefault(),
+			OnToggle: a.toggleRefinementDefault, OnTooltip: a.setRefinementDefaultTooltip,
+		}
+	}
+	return props
 }
 
-// refinementToggleTooltip advertises the same Ctrl/Cmd+F shortcut the launcher binds to the filter bar.
+// refinementToggleTooltip advertises the configured shortcut for the filter bar.
 func (a *App) refinementToggleTooltip() string {
-	hotkey := strings.Join(formatHotkeyLabels(primaryHotkey("f")), "+")
-	text := a.translate("i18n:ui_query_refinement_filters_tooltip")
+	hotkey := strings.Join(formatHotkeyLabels(a.refinementHotkey()), "+")
+	text := a.language.translate("i18n:ui_query_refinement_filters_tooltip")
 	if strings.HasPrefix(text, "ui query refinement") || text == "" {
 		text = "Filter search results ({hotkey})"
 	}
@@ -68,7 +102,7 @@ func (a *App) refinementToggleTooltip() string {
 
 // setRefinementTooltip anchors filter-button help to the launcher query accessory.
 func (a *App) setRefinementTooltip(inside bool, text string, anchor woxui.Rect) {
-	a.setNativeHoverTooltip(&a.refinementTooltipRevision, "go-ui-refinement", "update refinement tooltip", inside, text, anchor, "top", func() *woxui.Window { return a.window })
+	a.tooltips.setNativeHoverTooltip(&a.resultList.refinementTooltipRevision, "go-ui-refinement", "update refinement tooltip", inside, text, anchor, "top", func() *woxui.Window { return a.window })
 }
 
 func (a *App) buildRefinementToggle(snapshot viewSnapshot, imageScale float32) woxwidget.Widget {
@@ -83,36 +117,23 @@ func (a *App) buildRefinementBar(snapshot viewSnapshot, width, height, imageScal
 	return launcherview.RefinementsBoundary(a.refinementViewProps(snapshot, width, height, imageScale))
 }
 
-func (a *App) refinementSummary(snapshot viewSnapshot, fallback string) string {
-	labels := make([]string, 0, 2)
-	activeControls := 0
+// refinementSummaryLabels gives each active filter group one slot in the header.
+func (a *App) refinementSummaryLabels(snapshot viewSnapshot) []string {
+	labels := make([]string, 0, len(snapshot.refinements))
 	for _, refinement := range snapshot.refinements {
-		selected := normalizeRefinementValues(refinement, splitRefinementValues(snapshot.refinementValues[refinement.ID]))
-		defaults := normalizeRefinementValues(refinement, nil)
-		if sameStringSet(selected, defaults) {
+		selected := splitRefinementValues(snapshot.refinementValues[refinement.ID])
+		if len(selected) == 0 || sameStringSet(selected, refinement.DefaultValue) {
 			continue
 		}
-		activeControls++
-		for _, value := range selected {
-			for _, option := range refinement.Options {
-				if option.Value == value {
-					labels = append(labels, a.translate(option.Title))
-					break
-				}
-			}
-			if len(labels) == 2 {
-				break
-			}
+		label := a.refinementSelectionLabel(refinement, selected)
+		if refinement.Type == plugin.QueryRefinementTypeToggle && len(refinement.Options) == 0 {
+			label = a.language.translate(refinement.Title)
+		}
+		if label != "" {
+			labels = append(labels, label)
 		}
 	}
-	if len(labels) == 0 {
-		return fallback
-	}
-	label := strings.Join(labels, ", ")
-	if activeControls > len(labels) {
-		label += fmt.Sprintf(" +%d", activeControls-len(labels))
-	}
-	return label
+	return labels
 }
 
 func sameStringSet(left, right []string) bool {
@@ -135,64 +156,85 @@ func (a *App) applyRefinementsLocked(refinements []queryRefinement) {
 		if refinement.ID == "" || refinement.Type == "" {
 			continue
 		}
-		selected := splitRefinementValues(a.query.QueryRefinements[refinement.ID])
-		selected = normalizeRefinementValues(refinement, selected)
-		if len(selected) > 0 {
+		value, hasSelection := a.querySession.query.QueryRefinements[refinement.ID]
+		selected := splitRefinementValues(value)
+		refinement.DefaultValue = normalizeRefinementValues(refinement, nil)
+		// An explicitly empty multi-select must not pick its defaults again after a query refresh.
+		if !hasSelection || len(selected) > 0 || refinement.Type != plugin.QueryRefinementTypeMultiSelect {
+			selected = normalizeRefinementValues(refinement, selected)
+		}
+		if len(selected) > 0 || (hasSelection && refinement.Type == plugin.QueryRefinementTypeMultiSelect) {
 			values[refinement.ID] = strings.Join(selected, ",")
 		}
 		valid = append(valid, refinement)
 	}
-	a.refinements = valid
-	a.refinementsSectionRevision++
-	a.query.QueryRefinements = values
-	a.refinementScope = a.queryScopeIdentityLocked(a.query.QueryText)
+	a.resultList.refinements = valid
+	a.resultList.refinementsSectionRevision++
+	a.querySession.query.QueryRefinements = values
+	a.resultList.refinementScope = a.querySession.queryScopeIdentityLocked(a.querySession.query.QueryText)
 	if len(valid) == 0 {
-		a.refinementOpen = false
+		a.resultList.refinementOpen = false
 	}
+	a.reconcileRefinementPicker()
 }
 
 // applyQueryTextChangeLocked starts a new query while retaining controls only inside their plugin scope.
 func (a *App) applyQueryTextChangeLocked(text string) {
-	a.canRecallHistory = false
-	a.reuseCompletionHintLocked(text)
-	nextScope := a.queryScopeIdentityLocked(text)
-	preservePluginLayout := a.shouldPreservePluginLayoutLocked(text)
-	if a.refinementScope != "" && nextScope != a.refinementScope {
-		a.refinements = nil
-		a.refinementsSectionRevision++
-		a.refinementOpen = false
-		a.refinementScope = ""
-		a.query.QueryRefinements = map[string]string{}
+	a.querySession.editedSinceShow = true
+	text = a.querySession.updateQueryHintText(text)
+	a.querySession.canRecallHistory = false
+	a.querySession.reuseCompletionHintLocked(text)
+	nextScope := a.querySession.queryScopeIdentityLocked(text)
+	transition := a.queryTransitionForEdit(text)
+	if a.resultList.refinementScope != "" && nextScope != a.resultList.refinementScope {
+		a.resultList.clearRefinements()
+		a.querySession.query.QueryRefinements = map[string]string{}
 	}
-	a.query.QueryText = text
-	a.query.QueryID = newID()
-	a.queryContext = queryContext{}
-	a.queryContextKnown = false
-	a.resultScrollDetached = false
-	a.beginQueryTransitionLocked(preservePluginLayout)
+	if a.querySession.query.QueryText == "" {
+		a.querySession.previousQueryWasGlobal = true
+	}
+	wasShowingWidgets := a.widgets.observing
+	a.querySession.query.QueryText = text
+	a.syncHomepageWidgetRow()
+	if !wasShowingWidgets && a.widgets.observing && len(a.widgets.cards) > 0 {
+		// Drop stale search results when returning to an active widget wall so the
+		// transition frame does not glue previous query rows underneath the widgets.
+		a.resultList.clearRows()
+	}
+	a.beginQueryGenerationLocked()
+	a.querySession.editedQueryID = a.querySession.query.QueryID
+	a.resultList.resultScrollDetached = false
+	a.querySession.beginQueryTransitionLocked(transition)
 	// Preserve the visible global accessory until the backend classifies the new query.
-	a.stopGlanceLocked(false)
-	a.actionPanel = false
-	a.actionSelected = 0
-	a.actionSelectionKey = ""
-	a.actionFilter = nil
-	a.chatFullscreen = false
+	a.glance.stopGlanceLocked(false)
+	a.actions.clearActionPanelStateLocked()
+	a.chat.chatFullscreen = false
+	a.webView.clearWebViewPreviewModeLocked()
 }
 
-// shouldPreservePluginLayoutLocked keeps confirmed plugin chrome stable while the same scope remains active.
-func (a *App) shouldPreservePluginLayoutLocked(nextText string) bool {
-	if a.query.QueryType != "input" || !a.queryContextKnown || a.queryContext.IsGlobalQuery {
-		return false
+type queryTransition struct {
+	preservePluginLayout bool
+	emptyState           launcherview.LauncherEmptyState
+}
+
+// Capture both lines before starting the next generation clears the plugin context.
+func (a *App) queryTransitionForEdit(nextText string) queryTransition {
+	q := &a.querySession
+	if q.query.QueryType != "input" || q.queryScopeIdentityLocked(q.query.QueryText) != q.queryScopeIdentityLocked(nextText) {
+		return queryTransition{}
 	}
-	if len(a.query.QueryScope.Plugins) > 0 {
-		return a.queryScopeIdentityLocked(a.query.QueryText) == a.queryScopeIdentityLocked(nextText)
+	if !q.queryContextKnown {
+		// Another edit can arrive before the previous one is classified.
+		return queryTransition{preservePluginLayout: q.transitionEmptyState.Title != "", emptyState: q.transitionEmptyState}
 	}
-	return a.queryContext.PluginID != "" &&
-		refinementQueryScope(a.query.QueryText) == refinementQueryScope(nextText)
+	if q.queryContext.IsGlobalQuery || (len(q.query.QueryScope.Plugins) == 0 && q.queryContext.PluginID == "") {
+		return queryTransition{}
+	}
+	return queryTransition{preservePluginLayout: true, emptyState: a.emptyResultsState()}
 }
 
 // queryScopeIdentityLocked returns the stable scope key for refinements and layout retention.
-func (a *App) queryScopeIdentityLocked(text string) string {
+func (a *queryController) queryScopeIdentityLocked(text string) string {
 	if len(a.query.QueryScope.Plugins) > 0 {
 		return toCoreQueryScope(a.query.QueryScope).Identity()
 	}
@@ -200,31 +242,34 @@ func (a *App) queryScopeIdentityLocked(text string) string {
 }
 
 // beginQueryTransitionLocked gives fast query responses time to replace the visible snapshot without an empty frame.
-func (a *App) beginQueryTransitionLocked(preservePluginLayout bool) {
+func (a *queryController) beginQueryTransitionLocked(transition queryTransition) {
+	a.releaseRefreshResultHoldLocked()
 	a.resetQueryTransitionLocked()
 	a.resetQueryLoadingLocked()
-	if a.visible && len(a.results) > 0 && (a.query.QueryText != "" || len(a.query.QueryScope.Plugins) > 0 || a.show.StartPage == "mru") {
+	hasContent := len(a.resultList.results) > 0 || transition.emptyState.Title != ""
+	if a.visible() && hasContent && (a.query.QueryText != "" || len(a.query.QueryScope.Plugins) > 0 || setting.NormalizeStartPage(a.startPage()) == setting.StartPageHomepage) {
+		a.transitionEmptyState = transition.emptyState
 		queryID := a.query.QueryID
 		a.queryTransitionTimer = time.AfterFunc(staleQueryResultsDuration, func() {
 			if err := a.runOnUI("show pending query results", func() {
-				a.showPendingQueryResults(queryID, preservePluginLayout)
+				a.showPendingQueryResults(queryID, transition.preservePluginLayout)
 			}); err != nil {
-				log.Printf("dispatch pending query results: %v", err)
+				util.GetLogger().Warn(context.Background(), "dispatch pending query results failed: "+diagnostic.ErrorKind(err))
 			}
 		})
 	} else {
-		a.results = nil
-		a.resultsSectionRevision++
-		a.resultsQueryID = ""
-		a.selected = -1
-		if !preservePluginLayout {
-			a.layout = queryLayout{}
+		a.resultList.results = nil
+		a.resultList.resultsSectionRevision++
+		a.resultList.resultsQueryID = ""
+		a.resultList.selected = -1
+		if !transition.preservePluginLayout {
+			a.resultList.layout = queryLayout{}
 		}
 	}
 }
 
 // startQueryLoadingLocked starts Flutter's delay for every shared query entry point.
-func (a *App) startQueryLoadingLocked() {
+func (a *queryController) startQueryLoadingLocked() {
 	a.resetQueryLoadingLocked()
 	if a.query.QueryText == "" && len(a.query.QueryScope.Plugins) == 0 {
 		return
@@ -232,38 +277,39 @@ func (a *App) startQueryLoadingLocked() {
 	queryID := a.query.QueryID
 	a.queryLoadingTimer = time.AfterFunc(queryLoadingDelay, func() {
 		if err := a.runOnUI("show query loading", func() { a.showQueryLoading(queryID) }); err != nil {
-			log.Printf("dispatch query loading: %v", err)
+			util.GetLogger().Warn(context.Background(), "dispatch query loading failed: "+diagnostic.ErrorKind(err))
 		}
 	})
 }
 
 // resetQueryLoadingLocked cancels both the delayed trigger and any visible loading state.
-func (a *App) resetQueryLoadingLocked() {
+func (a *queryController) resetQueryLoadingLocked() {
 	if a.queryLoadingTimer != nil {
 		a.queryLoadingTimer.Stop()
 		a.queryLoadingTimer = nil
 	}
 	wasLoading := a.queryLoading
 	a.queryLoading = false
-	if wasLoading && a.host != nil {
-		a.host.InvalidateBoundary(launcherview.LauncherQueryLoadingBoundaryKey)
+	if wasLoading && a.host() != nil {
+		a.host().InvalidateBoundary(launcherview.LauncherQueryLoadingBoundaryKey)
 	}
 }
 
 // showQueryLoading exposes the spinner only while the same query still has no result snapshot.
-func (a *App) showQueryLoading(queryID string) {
-	queryReturned := a.resultsQueryID == queryID && (len(a.results) > 0 || a.queryComplete)
-	if a.destroyed.Load() || a.query.QueryID != queryID || queryReturned {
+func (a *queryController) showQueryLoading(queryID string) {
+	queryReturned := a.resultList.resultsQueryID == queryID && (len(a.resultList.results) > 0 || a.queryComplete)
+	if a.isDestroyed() || a.query.QueryID != queryID || queryReturned {
 		return
 	}
 	a.queryLoadingTimer = nil
 	a.queryLoading = true
-	if a.window != nil {
-		_ = a.window.Invalidate()
+	if a.window() != nil {
+		_ = a.window().Invalidate()
 	}
 }
 
-func (a *App) resetQueryTransitionLocked() {
+func (a *queryController) resetQueryTransitionLocked() {
+	a.transitionEmptyState = launcherview.LauncherEmptyState{}
 	if a.queryTransitionTimer != nil {
 		a.queryTransitionTimer.Stop()
 		a.queryTransitionTimer = nil
@@ -271,46 +317,60 @@ func (a *App) resetQueryTransitionLocked() {
 }
 
 // showPendingQueryResults clears stale content without shrinking the window while the current query is still waiting.
-func (a *App) showPendingQueryResults(queryID string, preservePluginLayout bool) {
-	if a.query.QueryID != queryID || a.resultsQueryID == queryID {
+func (a *queryController) showPendingQueryResults(queryID string, preservePluginLayout bool) {
+	if a.isDestroyed() || a.query.QueryID != queryID || a.resultList.resultsQueryID == queryID {
 		return
 	}
-	a.queryTransitionTimer = nil
-	a.results = nil
-	a.resultsSectionRevision++
-	a.resultsQueryID = ""
-	a.selected = -1
-	a.resultScrollDetached = false
+	a.resetQueryTransitionLocked()
+	a.resultList.results = nil
+	a.resultList.resultsSectionRevision++
+	a.resultList.resultsQueryID = ""
+	a.resultList.selected = -1
+	a.resultList.resultScrollDetached = false
 	if !preservePluginLayout {
-		a.layout = queryLayout{}
+		a.resultList.layout = queryLayout{}
 	}
 	a.reconcileSelectedPreview()
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
 func (a *App) toggleRefinementBar() bool {
-	if len(a.refinements) == 0 || a.show.HideQueryBox {
+	if len(a.resultList.refinements) == 0 || a.show.HideQueryBox {
 		return false
 	}
-	a.refinementOpen = !a.refinementOpen
+	a.resultList.refinementOpen = !a.resultList.refinementOpen
+	if !a.resultList.refinementOpen {
+		a.resultList.refinementPicker = refinementPicker{}
+	}
+	// Keep typing in the query until the user opens a specific picker.
+	a.resultList.refinementFocusPending = launcherview.LauncherQueryInputKey
+	if a.window == nil {
+		return true
+	}
 	if err := a.applyWindowBounds(); err != nil {
-		log.Printf("resize launcher for query refinements: %v", err)
+		util.GetLogger().Warn(a.lifecycleCtx, "resize launcher for query refinements failed: "+diagnostic.ErrorKind(err))
 	}
 	_ = a.window.Invalidate()
 	return true
 }
 
-// onRefinementHotkey applies the first matching query-scoped refinement without moving query focus.
+// onRefinementHotkey retains blind cycling until the user shows the filter bar.
 func (a *App) onRefinementHotkey(event woxui.KeyEvent) bool {
 	if a.show.HideQueryBox {
 		return false
 	}
-	for index := range a.refinements {
-		refinement := &a.refinements[index]
+	for index := range a.resultList.refinements {
+		refinement := &a.resultList.refinements[index]
 		if !hotkeyMatches(refinement.Hotkey, event) {
 			continue
 		}
-		a.updateRefinementSelection(refinement, nextRefinementHotkeyValues(*refinement, splitRefinementValues(a.query.QueryRefinements[refinement.ID])))
+		if a.resultList.refinementOpen && refinementUsesDropdown(*refinement) {
+			if !event.Repeat {
+				a.toggleRefinementPicker(refinement.ID)
+			}
+			return true
+		}
+		a.updateRefinementSelection(refinement, nextRefinementHotkeyValues(*refinement, splitRefinementValues(a.querySession.query.QueryRefinements[refinement.ID])))
 		return true
 	}
 	return false
@@ -324,7 +384,9 @@ func nextRefinementHotkeyValues(refinement queryRefinement, selected []string) [
 			optionValues = append(optionValues, option.Value)
 		}
 	}
-	selected = normalizeRefinementValues(refinement, selected)
+	if refinement.Type != plugin.QueryRefinementTypeMultiSelect {
+		selected = normalizeRefinementValues(refinement, selected)
+	}
 
 	switch refinement.Type {
 	case "toggle":
@@ -373,19 +435,13 @@ func nextRefinementHotkeyValues(refinement queryRefinement, selected []string) [
 }
 
 func (a *App) selectRefinementOption(refinementID, value string) {
-	var refinement *queryRefinement
-	for index := range a.refinements {
-		if a.refinements[index].ID == refinementID {
-			refinement = &a.refinements[index]
-			break
-		}
-	}
+	refinement := a.refinementByID(refinementID)
 	if refinement == nil || value == "" {
 		return
 	}
-	selected := splitRefinementValues(a.query.QueryRefinements[refinementID])
+	selected := splitRefinementValues(a.querySession.query.QueryRefinements[refinementID])
 	switch refinement.Type {
-	case "multiSelect", "toggle":
+	case plugin.QueryRefinementTypeMultiSelect, plugin.QueryRefinementTypeToggle:
 		if slices.Contains(selected, value) {
 			selected = slices.DeleteFunc(selected, func(candidate string) bool { return candidate == value })
 		} else {
@@ -399,30 +455,58 @@ func (a *App) selectRefinementOption(refinementID, value string) {
 
 // updateRefinementSelection routes keyboard and pointer changes through the same query refresh path.
 func (a *App) updateRefinementSelection(refinement *queryRefinement, selected []string) {
-	preservePluginLayout := a.shouldPreservePluginLayoutLocked(a.query.QueryText)
-	selected = normalizeRefinementValues(*refinement, selected)
-	if len(selected) == 0 {
-		delete(a.query.QueryRefinements, refinement.ID)
+	multiSelect := refinement.Type == plugin.QueryRefinementTypeMultiSelect
+	if !multiSelect || len(selected) > 0 {
+		selected = normalizeRefinementValues(*refinement, selected)
+	}
+	if len(selected) == 0 && !multiSelect {
+		delete(a.querySession.query.QueryRefinements, refinement.ID)
 	} else {
-		a.query.QueryRefinements[refinement.ID] = strings.Join(selected, ",")
+		if a.querySession.query.QueryRefinements == nil {
+			a.querySession.query.QueryRefinements = make(map[string]string)
+		}
+		a.querySession.query.QueryRefinements[refinement.ID] = strings.Join(selected, ",")
 	}
-	a.query.QueryID = newID()
-	a.queryContext = queryContext{}
-	a.queryContextKnown = false
-	a.completionHint = nil
-	a.resultScrollDetached = false
-	a.beginQueryTransitionLocked(preservePluginLayout)
-	a.stopGlanceLocked(true)
-	a.actionPanel = false
-	a.actionSelected = 0
-	a.actionSelectionKey = ""
-	a.actionFilter = nil
-	a.chatFullscreen = false
-	a.reconcileSelectedPreview()
+	a.refreshRefinementResults()
+}
+
+// clearRefinementSelections restores the same plugin defaults the summary treats as inactive.
+func (a *App) clearRefinementSelections() {
+	values := make(map[string]string, len(a.resultList.refinements))
+	for _, refinement := range a.resultList.refinements {
+		if len(refinement.DefaultValue) > 0 {
+			values[refinement.ID] = strings.Join(refinement.DefaultValue, ",")
+		}
+	}
+	a.querySession.query.QueryRefinements = values
+	a.dismissRefinementPicker()
+	a.resultList.refinementFocusPending = launcherview.LauncherQueryInputKey
+	a.refreshRefinementResults()
+}
+
+// refreshRefinementResults starts one query after the entire selection change is applied.
+func (a *App) refreshRefinementResults() {
+	transition := a.queryTransitionForEdit(a.querySession.query.QueryText)
+	a.resultList.refinementsSectionRevision++
+	a.beginQueryGenerationLocked()
+	a.querySession.completionHint = nil
+	a.resultList.resultScrollDetached = false
+	a.querySession.beginQueryTransitionLocked(transition)
+	a.glance.stopGlanceLocked(true)
+	a.actions.clearActionPanelStateLocked()
+	a.chat.chatFullscreen = false
+	a.webView.clearWebViewPreviewModeLocked()
+	a.previews.reconcileSelectedPreview()
 	if err := a.sendCurrentQuery(); err != nil {
-		log.Printf("send query after refinement change: %v", err)
+		util.GetLogger().Warn(a.lifecycleCtx, fmt.Sprintf("send query after refinement change: %v", err))
 	}
-	_ = a.window.Invalidate()
+	if a.window != nil {
+		_ = a.window.Invalidate()
+	}
+}
+
+func refinementIsSingleChoice(refinement queryRefinement) bool {
+	return refinement.Type == plugin.QueryRefinementTypeSingleSelect || refinement.Type == plugin.QueryRefinementTypeSort
 }
 
 func normalizeRefinementValues(refinement queryRefinement, values []string) []string {
@@ -446,10 +530,10 @@ func normalizeRefinementValues(refinement queryRefinement, values []string) []st
 	if len(normalized) == 0 && len(values) == 0 {
 		normalized = filter(refinement.DefaultValue)
 	}
-	if (refinement.Type == "singleSelect" || refinement.Type == "sort") && len(normalized) == 0 && len(refinement.Options) > 0 {
+	if refinementIsSingleChoice(refinement) && len(normalized) == 0 && len(refinement.Options) > 0 {
 		normalized = []string{refinement.Options[0].Value}
 	}
-	if (refinement.Type == "singleSelect" || refinement.Type == "sort") && len(normalized) > 1 {
+	if refinementIsSingleChoice(refinement) && len(normalized) > 1 {
 		normalized = normalized[:1]
 	}
 	return normalized

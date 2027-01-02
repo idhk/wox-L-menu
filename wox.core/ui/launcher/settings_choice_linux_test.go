@@ -14,32 +14,57 @@ func TestSetSettingChoiceTooltipUsesInlineFallbackOnLinux(t *testing.T) {
 	}
 	app := newApp(false, nil, woxui.NewWindowManager(), newAppInstanceRegistry(), nil, true, "", launcherWindowID)
 	defer app.cancel()
-	app.settingsOpen = true
+	app.settingsWindow.open = true
+	// settingsNativeWindow always hops through runOnUI. The real Linux dispatcher
+	// runs that inline when the caller is already the UI thread. A one-slot queue
+	// that does not reenter fills up inside invalidate and blocks the hide path.
+	queued := make(chan func(), 1)
+	depth := 0
+	app.uiCall = func(fn func()) error {
+		if depth > 0 {
+			fn()
+			return nil
+		}
+		queued <- fn
+		return nil
+	}
 
 	anchor := woxui.Rect{X: 320, Y: 180, Width: 14, Height: 14}
-	app.setSettingChoiceTooltip(true, "  tooltip content  ", anchor)
-	if app.settingsInlineTooltip != nil {
+	app.settingsWindow.setSettingChoiceTooltip(true, "  tooltip content  ", anchor)
+	if app.settingsWindow.inlineTooltip != nil {
 		t.Fatal("inline tooltip must wait for the shared hover dwell")
 	}
-	deadline := time.Now().Add(nativeHoverTooltipDelay + 300*time.Millisecond)
-	for app.settingsInlineTooltip == nil && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	// Apply queued UI work on the test thread, just like the native event loop.
+	select {
+	case apply := <-queued:
+		depth++
+		apply()
+		depth--
+	case <-time.After(nativeHoverTooltipDelay + time.Second):
+		t.Fatal("inline tooltip did not dispatch after dwell")
 	}
-	if app.settingsInlineTooltip == nil {
+	if app.settingsWindow.inlineTooltip == nil {
 		t.Fatal("expected inline tooltip state on linux after the hover dwell")
 	}
-	if app.settingsInlineTooltip.Text != "tooltip content" {
-		t.Fatalf("tooltip text = %q, want trimmed content", app.settingsInlineTooltip.Text)
+	if app.settingsWindow.inlineTooltip.Text != "tooltip content" {
+		t.Fatalf("tooltip text = %q, want trimmed content", app.settingsWindow.inlineTooltip.Text)
 	}
-	if app.settingsInlineTooltip.Anchor != anchor {
-		t.Fatalf("tooltip anchor = %#v, want %#v", app.settingsInlineTooltip.Anchor, anchor)
+	if app.settingsWindow.inlineTooltip.Anchor != anchor {
+		t.Fatalf("tooltip anchor = %#v, want %#v", app.settingsWindow.inlineTooltip.Anchor, anchor)
 	}
-	if app.settingsInlineTooltip.Side != "top" {
-		t.Fatalf("tooltip side = %q, want top", app.settingsInlineTooltip.Side)
+	if app.settingsWindow.inlineTooltip.Side != "top" {
+		t.Fatalf("tooltip side = %q, want top", app.settingsWindow.inlineTooltip.Side)
 	}
 
-	app.setSettingChoiceTooltip(false, "", woxui.Rect{})
-	if app.settingsInlineTooltip != nil {
-		t.Fatalf("tooltip state = %#v, want nil after hide", app.settingsInlineTooltip)
+	app.settingsWindow.setSettingChoiceTooltip(false, "", woxui.Rect{})
+	depth++
+	select {
+	case apply := <-queued:
+		apply()
+	default:
+	}
+	depth--
+	if app.settingsWindow.inlineTooltip != nil {
+		t.Fatalf("tooltip state = %#v, want nil after hide", app.settingsWindow.inlineTooltip)
 	}
 }

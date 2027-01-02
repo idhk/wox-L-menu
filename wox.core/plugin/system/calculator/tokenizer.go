@@ -1,9 +1,12 @@
 package calculator
 
 import (
-	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+	"wox/util/calc"
 
 	"github.com/shopspring/decimal"
 )
@@ -32,17 +35,23 @@ func (e *invalidTokenError) Error() string {
 	curr := ""
 	pos := e.position
 	for _, line := range strings.Split(e.input, "\n") {
-		len := len(line)
+		lineLen := utf8.RuneCountInString(line)
 		curr += line + "\n"
-		if pos < len {
+		if pos < lineLen {
+			if pos < 0 {
+				return ""
+			}
 			return curr + strings.Repeat(" ", pos) + "^ invalid token"
 		}
-		pos -= len + 1
+		pos -= lineLen + 1
 	}
 	return ""
 }
 
-const operators = "+-*/^(),;"
+const (
+	operators             = "+-*/^(),;"
+	maxScientificExponent = 1000
+)
 
 func isOperator(char rune) bool {
 	for _, op := range operators {
@@ -53,83 +62,6 @@ func isOperator(char rune) bool {
 	return false
 }
 
-// numberPrefix parses a number string with given separators.
-func numberPrefix(chars []rune, i *int, n int, thousandsSep, decimalSep string) (string, error) {
-	current := *i
-	seenDecimal := false
-	var sb strings.Builder
-
-	for current < n {
-		char := chars[current]
-
-		// 1. Check for Digit
-		if char >= '0' && char <= '9' {
-			sb.WriteRune(char)
-			current++
-			continue
-		}
-
-		// 2. Check for Decimal Separator
-		if !seenDecimal && decimalSep != "" && strings.HasPrefix(string(chars[current:]), decimalSep) {
-			// If decimalSep is also an operator (like ','), only consume it if valid as decimal part
-			// Heuristic: require following digit if it's an ambiguous separator
-			shouldConsume := true
-			isAmbiguous := isOperator(rune(decimalSep[0]))
-
-			if isAmbiguous {
-				sepLen := len(decimalSep)
-				if current+sepLen < n {
-					nextChar := chars[current+sepLen]
-					// Check if next char is digit
-					if nextChar < '0' || nextChar > '9' {
-						shouldConsume = false
-					}
-				} else {
-					// EOF after separator? "1,". Treat as valid.
-				}
-			}
-
-			if shouldConsume {
-				current += len(decimalSep)
-				sb.WriteRune('.')
-				seenDecimal = true
-				continue
-			}
-		}
-
-		// 3. Check for Thousands Separator
-		// Only allowed before decimal point
-		if !seenDecimal && thousandsSep != "" && strings.HasPrefix(string(chars[current:]), thousandsSep) {
-			sepLen := len(thousandsSep)
-			// Must be followed by 3 digits
-			if current+sepLen+3 <= n {
-				validGroup := true
-				for k := 0; k < 3; k++ {
-					if chars[current+sepLen+k] < '0' || chars[current+sepLen+k] > '9' {
-						validGroup = false
-						break
-					}
-				}
-				if validGroup {
-					current += sepLen // consume separator
-					// Don't consume it (skip it)
-					continue
-				}
-			}
-		}
-
-		// Nothing matched, break
-		break
-	}
-
-	if sb.Len() == 0 || (sb.Len() == 1 && sb.String() == ".") {
-		return "", errors.New("expected a number")
-	}
-
-	*i = current
-	return sb.String(), nil
-}
-
 func isAlpha(char rune) bool {
 	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
 }
@@ -138,8 +70,36 @@ func isAlNum(char rune) bool {
 	return isAlpha(char) || (char >= '0' && char <= '9')
 }
 
+// scanScientificExponent parses an optional e/E scientific exponent immediately following a number.
+func scanScientificExponent(chars []rune, start int) (exp int, end int, matched bool, err error) {
+	if start >= len(chars) || (chars[start] != 'e' && chars[start] != 'E') {
+		return 0, start, false, nil
+	}
+
+	j := start + 1
+	if j < len(chars) && (chars[j] == '+' || chars[j] == '-') {
+		j++
+	}
+
+	digitStart := j
+	for j < len(chars) && chars[j] >= '0' && chars[j] <= '9' {
+		j++
+	}
+	if j == digitStart {
+		return 0, start, false, nil
+	}
+
+	expStr := string(chars[start+1 : j])
+	exp, convErr := strconv.Atoi(expStr)
+	if convErr != nil || exp < -maxScientificExponent || exp > maxScientificExponent {
+		return 0, start, true, fmt.Errorf("scientific notation exponent out of range: %s", expStr)
+	}
+
+	return exp, j, true, nil
+}
+
 func tokenize(input string, thousandsSep, decimalSep string) ([]token, error) {
-	input = normalizeNumberSeparators(input)
+	input = calc.NormalizeNumberSeparators(input)
 	chars := []rune(input)
 	i := 0
 	n := len(chars)
@@ -162,10 +122,18 @@ func tokenize(input string, thousandsSep, decimalSep string) ([]token, error) {
 			continue
 		}
 
-		if number, err := numberPrefix(chars, &i, n, thousandsSep, decimalSep); err == nil {
+		if number, err := calc.NumberPrefix(chars, &i, n, thousandsSep, decimalSep); err == nil {
 			val, parseErr := decimal.NewFromString(number)
 			if parseErr != nil {
 				return nil, parseErr
+			}
+			exp, end, matched, expErr := scanScientificExponent(chars, i)
+			if expErr != nil {
+				return nil, expErr
+			}
+			if matched {
+				val = val.Shift(int32(exp))
+				i = end
 			}
 			tokens = append(tokens, token{kind: numberToken, val: val})
 			continue
@@ -181,14 +149,4 @@ func tokenize(input string, thousandsSep, decimalSep string) ([]token, error) {
 	}
 	tokens = append(tokens, token{kind: eosToken})
 	return tokens, nil
-}
-
-func normalizeNumberSeparators(input string) string {
-	replacer := strings.NewReplacer(
-		"\u00A0", " ", // no-break space
-		"\u202F", " ", // narrow no-break space
-		"\u2009", " ", // thin space
-		"\u2007", " ", // figure space
-	)
-	return replacer.Replace(input)
 }

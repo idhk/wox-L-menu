@@ -2,9 +2,11 @@ package textoverlay
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 
 	"wox/common"
+	"wox/setting"
 	woxcomponent "wox/ui/launcher/component"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -17,6 +19,114 @@ func TestRuntimeTextWindowGrowsUntilMaximumHeight(t *testing.T) {
 	}
 	if height := runtimeTextWindowHeight(720, 0, 600); height != 600 {
 		t.Fatalf("long content height = %v, want 600", height)
+	}
+}
+
+// Short tooltip text can be smaller than its shortcut in both dimensions.
+func TestRuntimeTextOverlayReservesWholeShortcut(t *testing.T) {
+	window := &woxui.Window{}
+	labels := []string{"J", "K"}
+	instance := runtimeTextOverlay{options: Options{
+		Message: "Go", FontSize: 9, HotkeyLabels: labels, Window: overlay.WindowOptions{Width: 300},
+	}}
+	layout := instance.measure(window, woxui.Rect{Width: 1200, Height: 800})
+	chip, width := textOverlayHotkeyChip(window, labels, overlay.ThemeChrome{})
+	box := chip.(woxwidget.Container)
+	if layout.viewportHeight < box.Height || box.Width != width || layout.textWidth+runtimeTextLeadingGap+width != layout.contentSize.Width {
+		t.Fatalf("shortcut %vx%v, text width %v, available %vx%v", box.Width, box.Height, layout.textWidth, layout.contentSize.Width, layout.viewportHeight)
+	}
+}
+
+func TestRuntimeTextOverlayScrollableLayout(t *testing.T) {
+	window := &woxui.Window{}
+	workArea := woxui.Rect{Width: 1200, Height: 800}
+	compactFontSize := setting.ScaleUiDensity(12, setting.UiDensityCompact)
+
+	for _, tc := range []struct {
+		name           string
+		options        Options
+		wantScrollable bool
+		checkNoScroll  bool
+	}{
+		{
+			name: "compact single-line tooltip",
+			options: Options{
+				Message:  "内置系统插件",
+				FontSize: compactFontSize,
+				Padding:  woxwidget.Insets{Left: 11, Top: 8, Right: 11, Bottom: 8},
+				Window:   overlay.WindowOptions{MinWidth: 1, MaxWidth: 400, MaxHeight: 600},
+			},
+			wantScrollable: false,
+			checkNoScroll:  true,
+		},
+		{
+			name: "compact single-line quickjump dialog hint",
+			options: Options{
+				Message:  "可用 Wox 搜索当前文件夹，按 Cmd+G 或点击开始搜索。",
+				FontSize: compactFontSize,
+				Window:   overlay.WindowOptions{MaxWidth: 500},
+			},
+			wantScrollable: false,
+		},
+		{
+			name: "adaptive-height overlay with title bar",
+			options: Options{
+				Title:    "Translate",
+				Message:  "Hello",
+				FontSize: 12,
+				Window:   overlay.WindowOptions{MaxWidth: 400, MaxHeight: 600},
+			},
+			wantScrollable: false,
+		},
+		{
+			name: "long text exceeding max height",
+			options: Options{
+				Message:  strings.Repeat("line\n", 30) + "line",
+				FontSize: 12,
+				Window:   overlay.WindowOptions{MaxWidth: 400, MaxHeight: 160},
+			},
+			wantScrollable: true,
+		},
+		{
+			name: "explicit small window height",
+			options: Options{
+				Message:  "line1\nline2\nline3\nline4\nline5",
+				FontSize: 12,
+				Window:   overlay.WindowOptions{MaxWidth: 400, Height: 60},
+			},
+			wantScrollable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &runtimeTextOverlay{
+				options: tc.options,
+				scroll:  woxwidget.NewScrollController(0),
+			}
+			instance.window = window
+			instance.layout = instance.measure(window, workArea)
+			if instance.layout.scrollable != tc.wantScrollable {
+				t.Fatalf("scrollable = %v, want %v (windowHeight=%v viewportHeight=%v textHeight=%v)",
+					instance.layout.scrollable, tc.wantScrollable,
+					instance.layout.windowSize.Height, instance.layout.viewportHeight,
+					instance.layout.textLayout.Size.Height+runtimeTextBottomPadding)
+			}
+			if tc.checkNoScroll {
+				root := instance.build(woxui.FrameInfo{Size: instance.layout.windowSize})
+				hasScrollView := false
+				walkTextOverlayWidget(root, func(widget woxwidget.Widget) {
+					stateful, ok := widget.(woxwidget.Stateful)
+					if !ok {
+						return
+					}
+					if _, ok := stateful.Widget.(woxcomponent.ScrollViewProps); ok {
+						hasScrollView = true
+					}
+				})
+				if hasScrollView {
+					t.Fatal("unclamped single-line tooltip unexpectedly rendered a WoxScrollView")
+				}
+			}
+		})
 	}
 }
 
@@ -230,7 +340,7 @@ func TestRuntimeTextCopyTooltipIsAnchoredAboveTitleButton(t *testing.T) {
 
 func TestRuntimeTextWindowChromeDefersToSystemCorners(t *testing.T) {
 	for _, goos := range []string{"windows", "darwin"} {
-		radius, borderWidth, borderColor := runtimeTextWindowChrome(goos)
+		radius, borderWidth, borderColor := textOverlayWindowChrome(goos, runtimeTextSystemCornerRadius)
 		if radius != 0 || borderWidth != 0 || borderColor.A != 0 {
 			t.Fatalf("%s chrome = radius %v border %v/%#v, want system window corners only", goos, radius, borderWidth, borderColor)
 		}
@@ -238,21 +348,20 @@ func TestRuntimeTextWindowChromeDefersToSystemCorners(t *testing.T) {
 }
 
 func TestRuntimeTextWindowChromeStrokesLinuxAlphaCorners(t *testing.T) {
-	radius, borderWidth, borderColor := runtimeTextWindowChrome("linux")
-	if woxui.HasNativeWindowMaterial() {
-		if radius != 0 || borderWidth != 0 || borderColor.A != 0 {
-			t.Fatalf("linux compositor blur chrome = radius %v border %v/%#v, want square corners", radius, borderWidth, borderColor)
-		}
-		return
+	// Supply both Linux radius outcomes independently of the test host's compositor.
+	radius, borderWidth, borderColor := textOverlayWindowChrome("linux", 0)
+	if radius != 0 || borderWidth != 0 || borderColor.A != 0 {
+		t.Errorf("linux compositor blur chrome = radius %v border %v/%#v, want square corners", radius, borderWidth, borderColor)
 	}
+	radius, borderWidth, borderColor = textOverlayWindowChrome("linux", runtimeTextSystemCornerRadius)
 	if radius != runtimeTextSystemCornerRadius || borderWidth != 1 || borderColor.A != 30 {
-		t.Fatalf("linux chrome = radius %v border %v/%#v, want 14px stroke for square GTK windows", radius, borderWidth, borderColor)
+		t.Errorf("linux fallback chrome = radius %v border %v/%#v, want rounded corners and a 1px stroke", radius, borderWidth, borderColor)
 	}
 }
 
 func TestRuntimeTextCopyTooltipUsesWindowChrome(t *testing.T) {
 	tooltip := runtimeTextCopyTooltip(80, "Copy date", woxui.TextStyle{Size: 11}, woxui.Color{R: 246, G: 246, B: 246, A: 255})
-	radius, borderWidth, borderColor := runtimeTextWindowChrome(runtime.GOOS)
+	radius, borderWidth, borderColor := runtimeTextWindowChrome()
 	if tooltip.Radius != radius || tooltip.BorderWidth != borderWidth || tooltip.BorderColor != borderColor {
 		t.Fatalf("copy tooltip chrome = radius %v border %v/%#v, want %+v/%v/%#v", tooltip.Radius, tooltip.BorderWidth, tooltip.BorderColor, radius, borderWidth, borderColor)
 	}
@@ -279,7 +388,7 @@ func TestRuntimeTextOverlayBuildUsesWindowChrome(t *testing.T) {
 	if !ok {
 		t.Fatalf("root panel type = %T, want Container", root.Children[0].Child)
 	}
-	radius, borderWidth, borderColor := runtimeTextWindowChrome(runtime.GOOS)
+	radius, borderWidth, borderColor := runtimeTextWindowChrome()
 	if panel.Radius != radius || panel.BorderWidth != borderWidth || panel.BorderColor != borderColor {
 		t.Fatalf("overlay panel chrome = radius %v border %v/%#v, want %v/%v/%#v", panel.Radius, panel.BorderWidth, panel.BorderColor, radius, borderWidth, borderColor)
 	}
@@ -325,19 +434,345 @@ func TestRuntimeTextOverlayBuildPaintsThemeBackground(t *testing.T) {
 	}
 }
 
-func TestRuntimeTextOverlayBuildInvokesClick(t *testing.T) {
+// Exercise hit testing through the message as well as the surrounding panel.
+func TestRuntimeTextOverlayRoutesHintClicks(t *testing.T) {
+	size := woxui.Size{Width: 240, Height: 44}
+	clicks := 0
+	instance := &runtimeTextOverlay{
+		layout: runtimeTextLayout{
+			windowSize: size, contentSize: woxui.Size{Width: 204, Height: 20},
+			viewportHeight: 20, textWidth: 204,
+			textLayout: woxwidget.TextBlockLayout{Size: woxui.Size{Width: 204, Height: 16}, LineHeight: 16},
+		},
+		options: Options{Message: "Click to search this folder", OnClick: func() bool { clicks++; return true }},
+	}
+	host := woxwidget.NewHost(instance.build)
+	host.Attach(&woxui.Window{})
+	defer host.Dispose()
+	host.Frame(&woxui.DisplayList{}, woxui.FrameInfo{Size: size, Scale: 1})
+	for i, point := range []woxui.Point{{X: 5, Y: 22}, {X: 60, Y: 22}} {
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: point})
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: point})
+		if clicks != i+1 {
+			t.Fatalf("click at %+v: got %d callbacks, want %d", point, clicks, i+1)
+		}
+	}
+}
+
+func TestTextOverlayIconTextGap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options Options
+		want    float32
+	}{
+		{"default", Options{Message: "message"}, runtimeTextLeadingGap},
+		{"toast", Options{Message: "message", Toast: &ToastOptions{}}, textOverlayScaled(12)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &runtimeTextOverlay{window: &woxui.Window{}, icon: &woxui.Image{}, options: tc.options}
+			instance.layout = instance.measure(instance.window, woxui.Rect{Width: 800, Height: 600})
+			found := false
+			walkTextOverlayWidget(instance.build(woxui.FrameInfo{Size: instance.layout.windowSize}), func(widget woxwidget.Widget) {
+				flex, ok := widget.(woxwidget.Flex)
+				if !ok || len(flex.Children) != 2 {
+					return
+				}
+				if _, ok := flex.Children[0].(woxwidget.Image); ok {
+					found = true
+					if flex.Gap != tc.want {
+						t.Fatalf("icon gap = %v, want %v", flex.Gap, tc.want)
+					}
+				}
+			})
+			if !found {
+				t.Fatal("icon and message row not found")
+			}
+		})
+	}
+}
+
+// An exact fit must keep both buttons aligned. A narrower work area moves
+// the action under the text without taking space from the message.
+func TestToastInlineTextWidth(t *testing.T) {
+	instance := &runtimeTextOverlay{
+		window: &woxui.Window{}, icon: &woxui.Image{},
+		options: Options{Message: "x", Toast: &ToastOptions{ActionLabel: "Go"}},
+	}
+	area := woxui.Rect{X: -1280, Y: -200, Width: 1280, Height: 800}
+	normal := instance.measure(instance.window, area)
+	area.Width = normal.windowSize.Width
+	exact := instance.measure(instance.window, area)
+	if exact.toast.actionBelow || exact.textWidth != normal.textWidth {
+		t.Fatalf("exact fit changed row: %+v", exact)
+	}
+	area.Width--
+	narrow := instance.measure(instance.window, area)
+	if !narrow.toast.actionBelow || narrow.textWidth < exact.textWidth || narrow.windowSize.Width > area.Width {
+		t.Fatalf("narrow work area: %+v", narrow)
+	}
+}
+
+// The shared action and close hit targets stay centered on both kinds of short toast.
+func TestToastControlAlignment(t *testing.T) {
+	for _, title := range []string{"", "文件同步"} {
+		instance := &runtimeTextOverlay{window: &woxui.Window{}, options: Options{Message: "OK", Toast: &ToastOptions{Title: title, ActionLabel: "Open", CloseLabel: "关闭"}}}
+		instance.layout = instance.measure(instance.window, woxui.Rect{Width: 1200, Height: 800})
+		toast := instance.layout.toast
+		if toast.actionHeight != 24 || toast.actionPadding != 10 {
+			t.Fatalf("action height %v, horizontal padding %v", toast.actionHeight, toast.actionPadding)
+		}
+		field, ok := findTextOverlayMessageField(instance.build(woxui.FrameInfo{Size: instance.layout.windowSize}))
+		if !ok || field.TextAlignmentY != 0.5 || field.Padding.Top != field.Padding.Bottom || field.Height != field.LineHeight+field.Padding.Top+field.Padding.Bottom {
+			t.Fatalf("title %q: message is not centered within its line", title)
+		}
+		host := woxwidget.NewHost(instance.build)
+		host.Attach(instance.window)
+		t.Cleanup(host.Dispose)
+		for _, scale := range []float32{1, 1.5, 2} {
+			host.Frame(&woxui.DisplayList{}, woxui.FrameInfo{Size: instance.layout.windowSize, Scale: scale})
+			a, hasAction := host.BoundsForKey("toast-action")
+			c, hasClose := host.BoundsForKey("text-overlay-close")
+			if !hasAction || !hasClose || c.Height != woxcomponent.SettingsCompactControlHeight || a.Height != c.Height || a.Y != c.Y || a.X+a.Width > c.X {
+				t.Fatalf("title %q at scale %v: action %+v, close %+v", title, scale, a, c)
+			}
+		}
+	}
+}
+
+// The footer aligns with the entire message column, including any scrollbar gutter.
+func TestToastFooterAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		icon       *woxui.Image
+	}{
+		{"two lines", "a\nb", nil},
+		{"plugin", "a\nb", &woxui.Image{}},
+		{"scrolling", strings.Repeat("a\n", 80), &woxui.Image{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := &runtimeTextOverlay{
+				window: &woxui.Window{}, icon: tc.icon, scroll: woxwidget.NewScrollController(0),
+				options: Options{Message: tc.body, Toast: &ToastOptions{Title: "File", ActionLabel: "Open", CloseLabel: "Close"}},
+			}
+			instance.layout = instance.measure(instance.window, woxui.Rect{X: -1280, Y: -200, Width: 560, Height: 200})
+			size := instance.layout.windowSize
+			columnKey := woxwidget.Key("text-overlay-message")
+			if instance.layout.scrollable {
+				columnKey = "text-overlay-scroll"
+			}
+			host := woxwidget.NewHost(instance.build)
+			host.Attach(instance.window)
+			t.Cleanup(host.Dispose)
+			for _, scale := range []float32{1, 1.5, 2} {
+				host.Frame(&woxui.DisplayList{}, woxui.FrameInfo{Size: size, Scale: scale})
+				a, hasAction := host.BoundsForKey("toast-action")
+				c, hasClose := host.BoundsForKey("text-overlay-close")
+				column, hasColumn := host.BoundsForKey(columnKey)
+				if !hasColumn || !hasAction || a.X+a.Width != column.X+column.Width || a.X+a.Width != c.X-8 {
+					t.Fatalf("scale %v: action %+v must align with %s %+v before close %+v", scale, a, columnKey, column, c)
+				}
+				if a.Y+a.Height != size.Height-12 || a.Height < woxcomponent.SettingsCompactControlHeight {
+					t.Fatalf("scale %v: action %+v, want bottom inset and compact hit area in %+v", scale, a, size)
+				}
+				if !hasClose || c.X+c.Width != size.Width-8 || c.Y != 8 || c.Y+c.Height > a.Y {
+					t.Fatalf("scale %v: close %+v, action %+v in %+v", scale, c, a, size)
+				}
+			}
+		})
+	}
+}
+
+// Scrolling applies to the full text column, including exceptionally tall plugin titles.
+func TestToastOverflowKeepsActionAndTextAccessible(t *testing.T) {
+	for _, tc := range []struct{ title, body string }{
+		{"文件同步", strings.Repeat("File received\n", 80) + "last"},
+		{strings.Repeat("title\n", 45), "last"},
+	} {
+		instance := &runtimeTextOverlay{window: &woxui.Window{}, scroll: woxwidget.NewScrollController(0),
+			options: Options{Message: tc.body, Toast: &ToastOptions{Title: tc.title, ActionLabel: "Open"}, Window: overlay.WindowOptions{MaxWidth: 560, MaxHeight: 200}},
+		}
+		for _, height := range []float32{800, 144} {
+			instance.layout = instance.measure(instance.window, woxui.Rect{Width: 320, Height: height})
+			l := instance.layout
+			if l.windowSize.Height != min(height, 200) || !l.scrollable || !l.toast.actionBelow || l.viewportHeight < l.toast.lineHeight {
+				t.Fatalf("overflow geometry: %+v", l)
+			}
+			root := instance.build(woxui.FrameInfo{Size: l.windowSize})
+			var scroller woxcomponent.ScrollViewProps
+			var outsideAction bool
+			walkTextOverlayWidget(root, func(child woxwidget.Widget) {
+				if state, ok := child.(woxwidget.Stateful); ok && state.Key == "text-overlay-scroll" {
+					scroller = state.Widget.(woxcomponent.ScrollViewProps)
+				}
+				if sem, ok := child.(woxwidget.Semantics); ok && sem.AutomationID == "toast-action" {
+					outsideAction = true
+				}
+			})
+			field, ok := findTextOverlayMessageField(scroller.Content)
+			if !ok || !field.ReadOnly || field.Value != tc.body || field.Width != scroller.ContentViewportWidth() || !outsideAction || scroller.ContentHeight < l.toast.title.Size.Height+field.Height {
+				t.Fatalf("scroll column lost content or covered the action: field=%v action=%v viewport=%v", ok, outsideAction, scroller.Height)
+			}
+		}
+	}
+}
+
+func TestToastBuildContainsOptionalTitleAndAction(t *testing.T) {
 	clicked := false
+	instance := &runtimeTextOverlay{
+		window: &woxui.Window{}, options: Options{Message: "message", Toast: &ToastOptions{Title: "title", ActionLabel: "open", OnAction: func() { clicked = true }}},
+	}
+	instance.layout = instance.measure(instance.window, woxui.Rect{Width: 800, Height: 600})
+	root := instance.build(woxui.FrameInfo{Size: instance.layout.windowSize})
+	field, ok := findTextOverlayMessageField(root)
+	foreground := overlay.CurrentThemeChrome().Foreground
+	secondary := foreground
+	secondary.A = uint8(uint16(secondary.A) * 3 / 4)
+	if !ok || field.TextColor != secondary || field.Style.Size != woxcomponent.SettingsSecondaryFontSize {
+		t.Fatalf("titled toast message color = %+v, want secondary %+v", field.TextColor, secondary)
+	}
+	hasTitle, hasAction, hasActionGap := false, false, false
+	walkTextOverlayWidget(root, func(child woxwidget.Widget) {
+		if text, ok := child.(woxwidget.TextBlock); ok && text.Value == "title" {
+			hasTitle = text.Style.Size == woxcomponent.SettingsLabelFontSize && text.Style.Weight == woxui.FontWeightSemibold
+		}
+		if row, ok := child.(woxwidget.Flex); ok && row.Axis == woxwidget.Horizontal && len(row.Children) == 2 {
+			if button, ok := row.Children[1].(woxwidget.Semantics); ok && button.AutomationID == "toast-action" {
+				hasActionGap = row.Gap == textOverlayScaled(12)
+			}
+		}
+		if button, ok := child.(woxwidget.Semantics); ok && button.AutomationID == "toast-action" {
+			hasAction = button.Label == "open"
+			if focus, ok := button.Child.(woxwidget.Focusable); ok {
+				focus.OnKey(woxui.KeyEvent{Key: woxui.KeyEnter, Down: true})
+			}
+		}
+	})
+	if !hasTitle || !hasAction || !hasActionGap || !clicked {
+		t.Fatalf("title=%v action=%v action gap=%v clicked=%v", hasTitle, hasAction, hasActionGap, clicked)
+	}
+	instance.options.Toast.Title = ""
+	instance.layout = instance.measure(instance.window, woxui.Rect{Width: 800, Height: 600})
+	root = instance.build(woxui.FrameInfo{Size: instance.layout.windowSize})
+	field, ok = findTextOverlayMessageField(root)
+	if !ok || field.TextColor != foreground || field.Style.Size != woxcomponent.SettingsLabelFontSize {
+		t.Fatalf("untitled toast message color = %+v, want foreground %+v", field.TextColor, foreground)
+	}
+}
+
+// Light material needs full foreground contrast. Dark detail remains subdued.
+func TestToastDetailContrast(t *testing.T) {
+	defer overlay.SetThemeProvider(nil)
+	for _, theme := range []common.Theme{
+		{OverlayBackgroundColor: "#181818", OverlayFontColor: "#ffffff"},
+		{OverlayBackgroundColor: "#c8caca", OverlayFontColor: "#454545"},
+	} {
+		overlay.SetThemeProvider(func() common.Theme { return theme })
+		instance := &runtimeTextOverlay{window: &woxui.Window{}, options: Options{Message: "detail", Toast: &ToastOptions{Title: "title"}}}
+		instance.layout = instance.measure(instance.window, woxui.Rect{Width: 800, Height: 600})
+		field, ok := findTextOverlayMessageField(instance.build(woxui.FrameInfo{Size: instance.layout.windowSize}))
+		chrome := overlay.CurrentThemeChrome()
+		if !ok || (chrome.Light && field.TextColor != chrome.Foreground) || (!chrome.Light && field.TextColor.A >= chrome.Foreground.A) {
+			t.Fatalf("detail color %+v for %+v", field.TextColor, chrome)
+		}
+	}
+}
+
+func TestRuntimeTextOverlayBuildUsesSelectableMessage(t *testing.T) {
+	const body = "Please provide the text to translate."
+	instance := &runtimeTextOverlay{
+		id: "ai-command",
+		layout: runtimeTextLayout{
+			windowSize:  woxui.Size{Width: 160, Height: 48},
+			contentSize: woxui.Size{Width: 140, Height: 28},
+			textWidth:   140,
+			textLayout:  woxwidget.TextBlockLayout{Size: woxui.Size{Width: 140, Height: 20}, LineHeight: 20},
+		},
+		options: Options{Message: body, ShowCopyButton: true, OnClick: func() bool { return true }},
+	}
+	root := instance.build(woxui.FrameInfo{Size: woxui.Size{Width: 160, Height: 48}})
+	field, ok := findTextOverlayMessageField(root)
+	if !ok {
+		t.Fatal("text overlay message is not a read-only text field")
+	}
+	if field.ID != "text-overlay-message-ai-command" || field.Value != body || !field.ReadOnly || !field.Transparent || !field.DisableHover {
+		t.Fatalf("text overlay field = %#v, want a transparent read-only message field", field)
+	}
+	if field.Theme.TextSelectionBackground.A == 0 {
+		t.Fatal("text overlay field is missing a selection wash")
+	}
+}
+
+func TestRuntimeTextOverlayBuildKeepsCenteredPlaceholderAsTextBlock(t *testing.T) {
 	instance := &runtimeTextOverlay{
 		layout: runtimeTextLayout{
 			windowSize:  woxui.Size{Width: 160, Height: 48},
 			contentSize: woxui.Size{Width: 140, Height: 28},
 			textWidth:   140,
+			textLayout:  woxwidget.TextBlockLayout{Size: woxui.Size{Width: 140, Height: 20}, LineHeight: 20},
 		},
-		options: Options{Message: "click", OnClick: func() bool { clicked = true; return true }},
+		options: Options{Message: "Launching App", CenterContent: true, Loading: true},
 	}
-	root := instance.build(woxui.FrameInfo{Size: woxui.Size{Width: 160, Height: 48}}).(woxwidget.Gesture)
-	root.OnTap()
-	if !clicked {
-		t.Fatal("clickable text overlay did not invoke OnClick")
+	root := instance.build(woxui.FrameInfo{Size: woxui.Size{Width: 160, Height: 48}})
+	if _, ok := findTextOverlayMessageField(root); ok {
+		t.Fatal("centered loading placeholder unexpectedly uses a text field")
+	}
+	if !findTextOverlayCenteredBlock(root) {
+		t.Fatal("centered loading placeholder is not a centered text block")
+	}
+}
+
+func findTextOverlayMessageField(widget woxwidget.Widget) (woxcomponent.TextFieldProps, bool) {
+	var found woxcomponent.TextFieldProps
+	ok := false
+	walkTextOverlayWidget(widget, func(child woxwidget.Widget) {
+		stateful, isStateful := child.(woxwidget.Stateful)
+		if !isStateful {
+			return
+		}
+		field, isField := stateful.Widget.(woxcomponent.TextFieldProps)
+		if !isField {
+			return
+		}
+		found = field
+		ok = true
+	})
+	return found, ok
+}
+
+func findTextOverlayCenteredBlock(widget woxwidget.Widget) bool {
+	found := false
+	walkTextOverlayWidget(widget, func(child woxwidget.Widget) {
+		block, ok := child.(woxwidget.TextBlock)
+		if ok && block.Centered && block.Value == "Launching App" {
+			found = true
+		}
+	})
+	return found
+}
+
+func walkTextOverlayWidget(widget woxwidget.Widget, visit func(woxwidget.Widget)) {
+	if widget == nil {
+		return
+	}
+	visit(widget)
+	switch typed := widget.(type) {
+	case woxwidget.Stack:
+		for _, child := range typed.Children {
+			walkTextOverlayWidget(child.Child, visit)
+		}
+	case woxwidget.Align:
+		walkTextOverlayWidget(typed.Child, visit)
+	case woxwidget.Flex:
+		for _, child := range typed.Children {
+			walkTextOverlayWidget(child, visit)
+		}
+	case woxwidget.Container:
+		walkTextOverlayWidget(typed.Child, visit)
+	case woxwidget.Gesture:
+		walkTextOverlayWidget(typed.Child, visit)
+	case woxwidget.Semantics:
+		walkTextOverlayWidget(typed.Child, visit)
+	case woxwidget.Focusable:
+		walkTextOverlayWidget(typed.Child, visit)
 	}
 }

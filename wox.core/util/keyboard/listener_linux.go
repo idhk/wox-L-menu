@@ -13,8 +13,15 @@ func init() {
 	isHyprlandGlobalHotkeyAvailablePlatform = isHyprlandGlobalHotkeyAvailableLinux
 }
 
+func TryRegisterGlobalHotkey(modifiers Modifier, key Key, callback func()) (HotkeyRegistration, error) {
+	return RegisterGlobalHotkey(modifiers, key, callback)
+}
+
 func RegisterGlobalHotkey(modifiers Modifier, key Key, callback func()) (HotkeyRegistration, error) {
 	if IsWaylandSession() {
+		if util.IsCosmicDesktopSession() {
+			return registerGlobalHotkeysLinuxCosmic([]GlobalHotkeySpec{{Modifiers: modifiers, Key: key, Callback: callback}})
+		}
 		// On Hyprland, the portal backend cannot deliver key events without
 		// manual compositor-side bind configuration. Use the native Hyprland
 		// Lua bind backend instead, which auto-registers via hyprctl.
@@ -24,15 +31,12 @@ func RegisterGlobalHotkey(modifiers Modifier, key Key, callback func()) (HotkeyR
 			})
 			return reg, err
 		}
+		if util.IsGnomeDesktopSession() {
+			return registerGlobalHotkeysLinuxGnome([]GlobalHotkeySpec{{Modifiers: modifiers, Key: key, Callback: callback}})
+		}
 		reg, err := registerGlobalHotkeyLinuxWayland(modifiers, key, callback)
 		if err == nil {
 			return reg, nil
-		}
-
-		if util.IsGnomeDesktopSession() {
-			util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-				"[hotkey] wayland portal unavailable (%v), falling back to GNOME custom keybindings", err))
-			return registerGlobalHotkeyLinuxGnome(modifiers, key, callback)
 		}
 
 		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
@@ -42,41 +46,36 @@ func RegisterGlobalHotkey(modifiers Modifier, key Key, callback func()) (HotkeyR
 	return registerGlobalHotkeyLinuxX11(modifiers, key, callback)
 }
 
+// WaylandHotkeyBindingStatus distinguishes native bindings from portal registrations
+// so callers only check desktop identity where portal authorization applies.
+func WaylandHotkeyBindingStatus() (bound, usesPortal bool) {
+	if isHyprlandSession() {
+		return hasHyprlandHotkeyBindings(), false
+	}
+	return HasWaylandPortalHotkeyBindings(), true
+}
+
 func registerGlobalHotkeysLinux(specs []GlobalHotkeySpec) (HotkeyRegistration, bool, error) {
 	if !IsWaylandSession() {
 		return nil, false, nil
+	}
+	if util.IsCosmicDesktopSession() {
+		registration, err := registerGlobalHotkeysLinuxCosmic(specs)
+		return registration, true, err
 	}
 
 	// On Hyprland, prefer the native Lua bind backend over the portal backend.
 	if isHyprlandSession() {
 		return registerGlobalHotkeysLinuxHyprland(specs)
 	}
+	if util.IsGnomeDesktopSession() {
+		registration, err := registerGlobalHotkeysLinuxGnome(specs)
+		return registration, true, err
+	}
 
 	registration, err := registerGlobalHotkeysLinuxWayland(specs)
 	if err == nil {
 		return registration, true, nil
-	}
-
-	if util.IsGnomeDesktopSession() {
-		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] wayland portal batch bind unavailable (%v), falling back to GNOME custom keybindings for all shortcuts", err))
-		// Register every shortcut via GNOME custom keybindings instead of
-		// returning handled=false. Returning false would make the caller fall
-		// back to individual RegisterGlobalHotkey calls, each of which may
-		// create a separate portal session and trigger its own permission
-		// dialog. GNOME custom keybindings do not use portal sessions and do
-		// not show permission dialogs, so batching them here avoids the
-		// multi-dialog problem entirely.
-		group := &globalHotkeyGroupRegistration{}
-		for _, spec := range specs {
-			reg, regErr := registerGlobalHotkeyLinuxGnome(spec.Modifiers, spec.Key, spec.Callback)
-			if regErr != nil {
-				_ = group.Unregister()
-				return nil, true, regErr
-			}
-			group.registrations = append(group.registrations, reg)
-		}
-		return group, true, nil
 	}
 
 	util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
@@ -86,11 +85,18 @@ func registerGlobalHotkeysLinux(specs []GlobalHotkeySpec) (HotkeyRegistration, b
 
 func AddRawKeyListener(handler RawKeyHandler) (RawKeySubscription, error) {
 	if IsWaylandSession() {
-		// On Wayland, the display server does not expose raw key events to
-		// applications. Try evdev direct-read as a fallback so double-modifier
-		// and CapsLock-combo hotkeys can still work when the user has read
-		// access to /dev/input/event* (membership in the 'input' group).
+		if isHyprlandSession() {
+			subscription, err := addRawKeyListenerLinuxHyprland(handler)
+			if err == nil || !IsEvdevReadAvailable() {
+				return subscription, err
+			}
+		}
+		// Other Wayland desktops and older Hyprland versions can use evdev
+		// when the user already has read access to /dev/input/event*.
 		if IsEvdevReadAvailable() {
+			if util.IsKDEWayland() {
+				return addRawKeyListenerLinuxKDE(handler)
+			}
 			return addRawKeyListenerLinuxEvdev(handler)
 		}
 		return addRawKeyListenerLinuxWayland(handler)

@@ -6,17 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 	"wox/database"
+	"wox/network"
 	"wox/util"
+	"wox/util/diagnostic"
 
 	"github.com/google/uuid"
 )
 
-const cloudSyncMaxOplogPushFailures = 3
+const (
+	cloudSyncMaxOplogPushFailures = 3
+	maxCloudSyncPages             = 1000
+)
 
 type CloudSyncConfig struct {
 	MaxBatchCount int
@@ -34,7 +40,12 @@ func DefaultCloudSyncConfig() CloudSyncConfig {
 	}
 }
 
+type UploadPolicy func(context.Context, []database.Oplog) ([]database.Oplog, []uint, error)
+
 type CloudSyncDependencies struct {
+	LocalKeyStatus    func(context.Context) CloudSyncKeyStatus
+	PrepareUploads    UploadPolicy
+	RecordFormat      func(context.Context) (RecordFormat, error)
 	Client            CloudSyncClient
 	Crypto            CloudSyncCrypto
 	DeviceProvider    CloudSyncDeviceProvider
@@ -45,22 +56,29 @@ type CloudSyncDependencies struct {
 	ExclusionProvider CloudSyncPluginExclusionProvider
 	SettingReloader   CloudSyncSettingReloader
 	HistoryStore      CloudSyncHistoryStore
+	ConflictPreserver ConflictPreserver
 	AutoSyncAllowed   func(ctx context.Context) bool
+	OnOplogsSynced    func(ctx context.Context, changes []CloudSyncChange)
 }
 
 type CloudSyncManager struct {
-	config           CloudSyncConfig
-	client           CloudSyncClient
-	crypto           CloudSyncCrypto
-	deviceProvider   CloudSyncDeviceProvider
-	applier          CloudSyncApplier
-	oplogStore       CloudSyncOplogStore
-	snapshotter      CloudSyncLocalSnapshotter
-	progressNotifier CloudSyncProgressNotifier
-	exclusions       CloudSyncPluginExclusionProvider
-	settingReloader  CloudSyncSettingReloader
-	historyStore     CloudSyncHistoryStore
-	autoSyncAllowed  func(ctx context.Context) bool
+	localKeyStatus    func(context.Context) CloudSyncKeyStatus
+	prepareUploads    UploadPolicy
+	recordFormat      func(context.Context) (RecordFormat, error)
+	config            CloudSyncConfig
+	client            CloudSyncClient
+	crypto            CloudSyncCrypto
+	deviceProvider    CloudSyncDeviceProvider
+	applier           CloudSyncApplier
+	oplogStore        CloudSyncOplogStore
+	snapshotter       CloudSyncLocalSnapshotter
+	progressNotifier  CloudSyncProgressNotifier
+	exclusions        CloudSyncPluginExclusionProvider
+	settingReloader   CloudSyncSettingReloader
+	historyStore      CloudSyncHistoryStore
+	conflictPreserver ConflictPreserver
+	autoSyncAllowed   func(ctx context.Context) bool
+	onOplogsSynced    func(ctx context.Context, changes []CloudSyncChange)
 
 	mu         sync.Mutex
 	pushMu     sync.Mutex
@@ -71,30 +89,40 @@ type CloudSyncManager struct {
 	rand       *rand.Rand
 	cancel     context.CancelFunc
 	started    bool
+	loopDone   chan struct{}
+	resetting  bool
+	activeOps  map[uint64]context.CancelFunc
+	nextOpID   uint64
+	loopWG     sync.WaitGroup
 }
 
 func NewCloudSyncManager(config CloudSyncConfig, deps CloudSyncDependencies) *CloudSyncManager {
 	normalized := normalizeCloudSyncConfig(config)
 	return &CloudSyncManager{
-		config:           normalized,
-		client:           deps.Client,
-		crypto:           deps.Crypto,
-		deviceProvider:   deps.DeviceProvider,
-		applier:          deps.Applier,
-		oplogStore:       deps.OplogStore,
-		snapshotter:      deps.Snapshotter,
-		progressNotifier: deps.ProgressNotifier,
-		exclusions:       deps.ExclusionProvider,
-		rand:             rand.New(rand.NewSource(time.Now().UnixNano())),
-		settingReloader:  deps.SettingReloader,
-		historyStore:     deps.HistoryStore,
-		autoSyncAllowed:  deps.AutoSyncAllowed,
+		localKeyStatus:    deps.LocalKeyStatus,
+		config:            normalized,
+		prepareUploads:    deps.PrepareUploads,
+		recordFormat:      deps.RecordFormat,
+		client:            deps.Client,
+		crypto:            deps.Crypto,
+		deviceProvider:    deps.DeviceProvider,
+		applier:           deps.Applier,
+		oplogStore:        deps.OplogStore,
+		snapshotter:       deps.Snapshotter,
+		progressNotifier:  deps.ProgressNotifier,
+		exclusions:        deps.ExclusionProvider,
+		rand:              rand.New(rand.NewSource(time.Now().UnixNano())),
+		settingReloader:   deps.SettingReloader,
+		historyStore:      deps.HistoryStore,
+		conflictPreserver: deps.ConflictPreserver,
+		autoSyncAllowed:   deps.AutoSyncAllowed,
+		onOplogsSynced:    deps.OnOplogsSynced,
 	}
 }
 
 func (m *CloudSyncManager) Start(ctx context.Context) {
 	m.mu.Lock()
-	if m.started {
+	if m.loopDone != nil || m.resetting {
 		m.mu.Unlock()
 		return
 	}
@@ -102,9 +130,19 @@ func (m *CloudSyncManager) Start(ctx context.Context) {
 	// Manager startup can do network I/O and must outlive short-lived UI and request contexts.
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	m.cancel = cancel
+	m.loopDone = make(chan struct{})
+	m.loopWG.Add(1)
 	m.mu.Unlock()
 
 	util.Go(runCtx, "cloud sync loop", func() {
+		defer func() {
+			m.mu.Lock()
+			close(m.loopDone)
+			m.loopDone = nil
+			m.started = false
+			m.loopWG.Done()
+			m.mu.Unlock()
+		}()
 		if err := m.updateCurrentDevice(runCtx); err != nil {
 			m.recordFailure(runCtx, err)
 			if isCloudSyncDeviceRevokedError(err) {
@@ -116,6 +154,9 @@ func (m *CloudSyncManager) Start(ctx context.Context) {
 }
 
 func (m *CloudSyncManager) updateCurrentDevice(ctx context.Context) error {
+	if network.IsOffline() {
+		return nil
+	}
 	if m.client == nil || m.deviceProvider == nil {
 		return nil
 	}
@@ -152,6 +193,9 @@ func (m *CloudSyncManager) runSyncLoop(ctx context.Context) {
 }
 
 func (m *CloudSyncManager) isAutoSyncAllowed(ctx context.Context) bool {
+	if network.IsOffline() {
+		return false
+	}
 	if m.autoSyncAllowed == nil {
 		return true
 	}
@@ -185,23 +229,111 @@ func (m *CloudSyncManager) syncOnce(ctx context.Context, pullReason string, push
 	m.PushPending(ctx, pushReason)
 }
 
+// Stop requests cancellation without waiting on the calling loop itself.
 func (m *CloudSyncManager) Stop(ctx context.Context) {
 	m.mu.Lock()
-	if !m.started {
-		m.mu.Unlock()
-		return
+	defer m.mu.Unlock()
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
 	}
 	m.started = false
-	cancel := m.cancel
-	m.cancel = nil
-	m.mu.Unlock()
+}
 
-	if cancel != nil {
+// trackOperation registers an in-flight sync operation so beginReset can cancel it promptly.
+func (m *CloudSyncManager) trackOperation(ctx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if m.resetting {
+		m.mu.Unlock()
 		cancel()
+		return opCtx, func() {}
+	}
+	if m.activeOps == nil {
+		m.activeOps = make(map[uint64]context.CancelFunc)
+	}
+	m.nextOpID++
+	id := m.nextOpID
+	m.activeOps[id] = cancel
+	m.mu.Unlock()
+	return opCtx, func() {
+		cancel()
+		m.mu.Lock()
+		delete(m.activeOps, id)
+		m.mu.Unlock()
 	}
 }
 
-// Progress returns the in-flight sync operation progress without persisting transient UI state.
+func tryLockUntil(ctx context.Context, mu *sync.Mutex, timeout time.Duration) bool {
+	if mu.TryLock() {
+		return true
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return mu.TryLock()
+		case <-ticker.C:
+			if mu.TryLock() {
+				return true
+			}
+		}
+	}
+}
+
+// beginReset prevents restarts and cancels active sync jobs before destructive cleanup.
+func (m *CloudSyncManager) beginReset(ctx context.Context) (func(), error) {
+	m.mu.Lock()
+	if m.resetting {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("cloud sync reset in progress")
+	}
+	m.resetting = true
+	done := m.loopDone
+	cancels := make([]context.CancelFunc, 0, len(m.activeOps))
+	for _, cancel := range m.activeOps {
+		cancels = append(cancels, cancel)
+	}
+	m.mu.Unlock()
+	release := func() { m.mu.Lock(); m.resetting = false; m.mu.Unlock() }
+	m.Stop(ctx)
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			release()
+			return nil, fmt.Errorf("cloud sync has not stopped")
+		}
+	}
+	if !tryLockUntil(ctx, &m.pullMu, 5*time.Second) {
+		release()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("cloud sync pull in progress")
+	}
+	if !tryLockUntil(ctx, &m.pushMu, 5*time.Second) {
+		m.pullMu.Unlock()
+		release()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("cloud sync push in progress")
+	}
+	return func() { m.pushMu.Unlock(); m.pullMu.Unlock(); release() }, nil
+}
+
 func (m *CloudSyncManager) Progress() CloudSyncProgress {
 	m.progressMu.RLock()
 	defer m.progressMu.RUnlock()
@@ -209,43 +341,60 @@ func (m *CloudSyncManager) Progress() CloudSyncProgress {
 }
 
 func (m *CloudSyncManager) PushPending(ctx context.Context, reason string) {
+	if network.IsOffline() {
+		return
+	}
+	ctx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
 	m.pushMu.Lock()
 	defer m.pushMu.Unlock()
 
-	m.pushPendingLocked(ctx, reason)
+	_ = m.pushPendingLocked(ctx, reason)
 }
 
 // PushLocalSnapshot queues the current local settings before reusing the normal pending-oplog push path.
-func (m *CloudSyncManager) PushLocalSnapshot(ctx context.Context, reason string) {
+func (m *CloudSyncManager) PushLocalSnapshot(ctx context.Context, reason string) error {
+	if network.IsOffline() {
+		return network.ErrOffline
+	}
+	ctx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
 	m.pushMu.Lock()
 	defer m.pushMu.Unlock()
 
 	if err := m.ensureConfigured(); err != nil {
 		m.recordFailure(ctx, err)
-		return
+		return err
 	}
 	if m.snapshotter == nil {
-		m.recordFailure(ctx, fmt.Errorf("cloud sync local snapshotter not configured"))
-		return
+		err := fmt.Errorf("cloud sync local snapshotter not configured")
+		m.recordFailure(ctx, err)
+		return err
 	}
 
 	if m.isBackoffActive(ctx) {
-		return
+		return errCloudSyncBackoff
 	}
 
 	m.setProgress(CloudSyncProgress{Operation: CloudSyncProgressOperationSnapshot})
 	if err := m.snapshotter.EnqueueLocalSnapshot(ctx); err != nil {
-		m.recordFailure(ctx, fmt.Errorf("failed to enqueue local snapshot: %w", err))
+		err = fmt.Errorf("failed to enqueue local snapshot: %w", err)
+		m.recordFailure(ctx, err)
 		m.clearProgress(CloudSyncProgressOperationSnapshot)
-		return
+		return err
 	}
 
 	m.clearProgress(CloudSyncProgressOperationSnapshot)
-	m.pushPendingLocked(ctx, reason)
+	return m.pushPendingLocked(ctx, reason)
 }
 
 // PushMissingLocalSnapshot uploads persisted local records whose identities do not exist on the server yet.
 func (m *CloudSyncManager) PushMissingLocalSnapshot(ctx context.Context, reason string) {
+	ctx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
 	m.pushMu.Lock()
 	defer m.pushMu.Unlock()
 
@@ -286,10 +435,10 @@ func (m *CloudSyncManager) PushMissingLocalSnapshot(ctx context.Context, reason 
 	}
 
 	m.clearProgress(CloudSyncProgressOperationSnapshot)
-	m.pushPendingLocked(ctx, reason)
+	_ = m.pushPendingLocked(ctx, reason)
 }
 
-func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string) {
+func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string) error {
 	startedAt := util.GetSystemTimestamp()
 	historyItemCount := 0
 	entityCounts := map[string]int{}
@@ -308,11 +457,11 @@ func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string)
 
 	if err := m.ensureConfigured(); err != nil {
 		fail(err)
-		return
+		return historyErr
 	}
 
 	if m.isBackoffActive(ctx) {
-		return
+		return errCloudSyncBackoff
 	}
 
 	total := m.countPendingOplogs(ctx)
@@ -327,16 +476,16 @@ func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string)
 	for {
 		if ctx.Err() != nil {
 			historyStatus = "cancelled"
-			return
+			return ctx.Err()
 		}
 
 		pending, err := m.oplogStore.LoadPending(ctx, m.config.MaxBatchCount*4)
 		if err != nil {
 			fail(fmt.Errorf("failed to load pending oplogs: %w", err))
-			return
+			return historyErr
 		}
 		if len(pending) == 0 {
-			return
+			return nil
 		}
 
 		if !progressStarted {
@@ -345,35 +494,45 @@ func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string)
 		}
 		m.setProgressFromOplog(CloudSyncProgressOperationPush, pending[0], processed, total)
 		eligible, dropped := m.filterOplogsByDisabledPlugins(ctx, pending)
+		if m.prepareUploads != nil && len(eligible) > 0 {
+			var blocked []uint
+			eligible, blocked, err = m.prepareUploads(ctx, eligible)
+			if err != nil {
+				fail(err)
+				return historyErr
+			}
+			dropped = append(dropped, blocked...)
+		}
 		if len(dropped) > 0 {
 			if err := m.oplogStore.MarkSynced(ctx, dropped); err != nil {
-				util.GetLogger().Warn(ctx, fmt.Sprintf("failed to drop disabled plugin oplogs: %v", err))
+				fail(fmt.Errorf("failed to retire excluded oplogs: %w", err))
+				return historyErr
 			}
 			processed += len(dropped)
 		}
 
 		if len(eligible) == 0 {
-			if len(dropped) > 0 {
+			if len(dropped) > 0 || (m.prepareUploads != nil && len(pending) == m.config.MaxBatchCount*4) {
 				m.setProgress(CloudSyncProgress{Operation: CloudSyncProgressOperationPush, Current: processed, Total: total})
 				continue
 			}
-			return
+			return nil
 		}
 
 		changes, oplogIds, err := m.buildPushBatch(ctx, eligible)
 		if err != nil {
 			fail(fmt.Errorf("failed to build push batch: %w", err))
-			return
+			return historyErr
 		}
 		if len(changes) == 0 {
-			return
+			return nil
 		}
 
 		m.setProgressFromOplog(CloudSyncProgressOperationPush, eligible[0], processed, total)
 		deviceId, err := m.deviceProvider.DeviceID(ctx)
 		if err != nil {
 			fail(fmt.Errorf("failed to get device id: %w", err))
-			return
+			return historyErr
 		}
 
 		resp, err := m.client.Push(ctx, CloudSyncPushRequest{
@@ -383,27 +542,30 @@ func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string)
 		})
 		if err != nil {
 			fail(fmt.Errorf("cloud sync push failed: %w", err))
-			return
+			return historyErr
 		}
 
 		syncedIds, rejectedFailures, err := m.resolvePushResults(resp, changes, oplogIds, eligible)
 		if err != nil {
 			fail(err)
-			return
+			return historyErr
 		}
 		if len(syncedIds) > 0 {
 			if err := m.oplogStore.MarkSynced(ctx, syncedIds); err != nil {
 				fail(fmt.Errorf("failed to mark oplogs synced: %w", err))
-				return
+				return historyErr
 			}
 			syncedChanges := cloudSyncChangesForIDs(changes, oplogIds, syncedIds)
+			if m.onOplogsSynced != nil {
+				m.onOplogsSynced(ctx, syncedChanges)
+			}
 			addCloudSyncChangeEntityCounts(entityCounts, syncedChanges)
 			historyKeys = append(historyKeys, cloudSyncChangeRecordKeys(syncedChanges)...)
 		}
 		if len(rejectedFailures) > 0 {
 			if err := m.oplogStore.MarkPushFailed(ctx, rejectedFailures); err != nil {
 				fail(fmt.Errorf("failed to mark oplogs failed: %w", err))
-				return
+				return historyErr
 			}
 			historyStatus = CloudSyncHistoryStatusFailed
 			if len(syncedIds) > 0 {
@@ -424,15 +586,25 @@ func (m *CloudSyncManager) pushPendingLocked(ctx context.Context, reason string)
 		m.recordPushSuccess(ctx, resp)
 
 		if len(rejectedFailures) > 0 {
-			return
+			return historyErr
 		}
-		if len(eligible) <= len(oplogIds) {
-			return
+		if len(eligible) <= len(oplogIds) && (m.prepareUploads == nil || len(pending) < m.config.MaxBatchCount*4) {
+			return nil
 		}
 	}
 }
 
 func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
+	if network.IsOffline() {
+		return
+	}
+	ctx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
+	// A restored backup is uploaded before this pull. Newer cloud timestamps would otherwise replace it.
+	if !m.ensureRestoredSnapshotPushed(ctx) {
+		return
+	}
 	m.pullMu.Lock()
 	defer m.pullMu.Unlock()
 
@@ -440,6 +612,7 @@ func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
 	pulled := 0
 	applied := 0
 	failed := 0
+	parked := 0
 	entityCounts := map[string]int{}
 	historyKeys := []CloudSyncRecordKey{}
 	historyDetails := []CloudSyncHistoryRecordDetail{}
@@ -482,18 +655,35 @@ func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
 		return
 	}
 
+	// A reset also restarts server revisions. Check the key before accepting an empty page at a stale cursor.
+	var version int
+	if m.localKeyStatus != nil {
+		local := m.localKeyStatus(ctx)
+		if !local.Available {
+			fail(ErrKeyNotFound)
+			return
+		}
+		version = local.Version
+	}
 	cursor := state.Cursor
+	pages := 0
 	for {
 		if ctx.Err() != nil {
 			historyStatus = "cancelled"
 			return
 		}
+		pages++
+		if pages > maxCloudSyncPages {
+			fail(fmt.Errorf("cloud sync pagination exceeded limit (%d)", maxCloudSyncPages))
+			return
+		}
 
 		resp, err := m.client.Pull(ctx, CloudSyncPullRequest{
-			DeviceID: deviceId,
-			Platform: util.GetCurrentPlatform(),
-			Cursor:   cursor,
-			Limit:    m.config.PullLimit,
+			KeyVersion: version,
+			DeviceID:   deviceId,
+			Platform:   util.GetCurrentPlatform(),
+			Cursor:     cursor,
+			Limit:      m.config.PullLimit,
 		})
 		if err != nil {
 			fail(fmt.Errorf("cloud sync pull failed: %w", err))
@@ -509,10 +699,22 @@ func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
 				Operation: CloudSyncProgressOperationPull,
 				Base:      progressBase,
 				Total:     0,
-			})
+			}, false)
 			applied += applyResult.Succeeded
 			failed += applyResult.Failed
+			parked += applyResult.Parked
 			historyDetails = append(historyDetails, applyResult.Details...)
+			if applyResult.haltErr != nil {
+				// Cursor stays put so the same page is retried. recordFailure also
+				// starts backoff, which keeps the following push from uploading oplogs
+				// that this page failed to retire.
+				fail(fmt.Errorf("cloud sync page not committed: %w", applyResult.haltErr))
+				return
+			}
+			if err := saveRetries(ctx, applyResult.retries); err != nil {
+				fail(err)
+				return
+			}
 			if applyErr := applyResult.Err(); applyErr != nil {
 				historyErr = fmt.Errorf("failed to apply remote records: %w", applyErr)
 			}
@@ -525,6 +727,10 @@ func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
 			m.setProgressFromRecord(CloudSyncProgressOperationPull, resp.Records[len(resp.Records)-1], pulled, 0)
 		}
 
+		if resp.HasMore && (resp.NextCursor == "" || resp.NextCursor == cursor) {
+			fail(fmt.Errorf("cloud sync pagination cursor did not advance"))
+			return
+		}
 		cursor = resp.NextCursor
 		if _, err := UpdateCloudSyncState(ctx, func(s *database.CloudSyncState) {
 			s.Cursor = cursor
@@ -538,7 +744,11 @@ func (m *CloudSyncManager) Pull(ctx context.Context, reason string) {
 		}
 
 		if !resp.HasMore {
-			if failed > 0 && applied == 0 {
+			if err := m.retryPending(ctx); err != nil {
+				fail(err)
+				return
+			}
+			if failed > parked && applied == 0 {
 				m.recordFailure(ctx, historyErr)
 			}
 			return
@@ -567,6 +777,11 @@ func (m *CloudSyncManager) HasRemoteSnapshotData(ctx context.Context) (bool, err
 
 // RestoreSnapshot applies the full server snapshot locally without treating snapshot offsets as incremental pull cursors.
 func (m *CloudSyncManager) RestoreSnapshot(ctx context.Context) error {
+	ctx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
+	m.pullMu.Lock()
+	defer m.pullMu.Unlock()
 	if m.client == nil {
 		return fmt.Errorf("cloud sync client not configured")
 	}
@@ -586,12 +801,18 @@ func (m *CloudSyncManager) RestoreSnapshot(ctx context.Context) error {
 	}
 
 	cursor := ""
+	pages := 0
 	defer m.clearProgress(CloudSyncProgressOperationRestore)
 	restored := 0
+	var deferredHotkeys []CloudSyncRecord
 	m.setProgress(CloudSyncProgress{Operation: CloudSyncProgressOperationRestore, Current: restored})
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		pages++
+		if pages > maxCloudSyncPages {
+			return fmt.Errorf("cloud sync snapshot pagination exceeded limit (%d)", maxCloudSyncPages)
 		}
 		resp, err := m.client.Snapshot(ctx, CloudSyncPullRequest{
 			DeviceID: deviceId,
@@ -604,22 +825,54 @@ func (m *CloudSyncManager) RestoreSnapshot(ctx context.Context) error {
 		}
 		if len(resp.Records) > 0 {
 			progressBase := restored
-			if err := m.applyRecordsWithProgress(ctx, resp.Records, &cloudSyncApplyProgress{
+			records := make([]CloudSyncRecord, 0, len(resp.Records))
+			for _, record := range resp.Records {
+				if isHotkeySyncRecord(record) {
+					deferredHotkeys = append(deferredHotkeys, record)
+				} else {
+					records = append(records, record)
+				}
+			}
+			result := m.applyRecordsWithDetails(ctx, records, &cloudSyncApplyProgress{
 				Operation: CloudSyncProgressOperationRestore,
 				Base:      progressBase,
 				Total:     0,
-			}); err != nil {
-				return fmt.Errorf("failed to apply remote snapshot: %w", err)
+			}, true)
+			if err := saveRetries(ctx, result.retries); err != nil {
+				return err
+			}
+			for _, detail := range result.Details {
+				if detail.Status == CloudSyncHistoryStatusFailed {
+					util.GetLogger().Warn(ctx, fmt.Sprintf("cloud sync restore failed: entity=%s", diagnosticEntityType(detail.EntityType)))
+				}
+			}
+			if result.restoreErr != nil {
+				return fmt.Errorf("failed to apply remote snapshot: %w", result.restoreErr)
 			}
 			restored += len(resp.Records)
 			m.setProgressFromRecord(CloudSyncProgressOperationRestore, resp.Records[len(resp.Records)-1], restored, 0)
+		}
+		if resp.HasMore && (resp.NextCursor == "" || resp.NextCursor == cursor) {
+			return fmt.Errorf("cloud sync snapshot pagination cursor did not advance")
 		}
 		cursor = resp.NextCursor
 		if !resp.HasMore {
 			break
 		}
 	}
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Deferred installations must not prevent unrelated snapshot records from restoring.
+	if err := m.retryPending(ctx); err != nil {
+		return fmt.Errorf("failed to process pending snapshot records: %w", err)
+	}
+	// Snapshot pages may carry shortcuts before the account switch.
+	if len(deferredHotkeys) > 0 {
+		if result := m.applyRecordsWithDetails(ctx, deferredHotkeys, nil, true); result.restoreErr != nil {
+			return fmt.Errorf("failed to apply remote shortcuts: %w", result.restoreErr)
+		}
+	}
 	_, err = UpdateCloudSyncState(ctx, func(s *database.CloudSyncState) {
 		s.LastPullTs = util.GetSystemTimestamp()
 		s.LastError = ""
@@ -639,7 +892,7 @@ func (m *CloudSyncManager) applyRecords(ctx context.Context, records []CloudSync
 
 // applyRecordsWithProgress applies remote records and optionally reports per-record UI progress.
 func (m *CloudSyncManager) applyRecordsWithProgress(ctx context.Context, records []CloudSyncRecord, progress *cloudSyncApplyProgress) error {
-	return m.applyRecordsWithDetails(ctx, records, progress).Err()
+	return m.applyRecordsWithDetails(ctx, records, progress, false).Err()
 }
 
 // cloudSyncApplyProgress reports which remote record is currently being applied.
@@ -652,11 +905,18 @@ type cloudSyncApplyProgress struct {
 // cloudSyncApplyRecordsResult tracks per-item outcomes for one local apply batch.
 type cloudSyncApplyRecordsResult struct {
 	Details []CloudSyncHistoryRecordDetail
+	retries []cloudSyncRetryItem
 
 	Succeeded int
 	Failed    int
+	Parked    int
 
 	err error
+	// Optional installations may fail without preventing bootstrap and future pulls.
+	restoreErr error
+	// haltErr means authentication or bookkeeping failed and the cursor must stay put.
+	// The batch stops so the pull cursor and restore bootstrap stay retryable.
+	haltErr error
 }
 
 // Err returns the last per-record apply error for callers that still need aggregate failure semantics.
@@ -669,88 +929,315 @@ func (r *cloudSyncApplyRecordsResult) addSucceeded(record CloudSyncRecord) {
 	r.Details = append(r.Details, cloudSyncHistoryDetailFromRecord(record, CloudSyncHistoryStatusSucceeded, ""))
 }
 
-func (r *cloudSyncApplyRecordsResult) addFailed(record CloudSyncRecord, err error) {
+func (r *cloudSyncApplyRecordsResult) addFailed(record CloudSyncRecord, err error, blocksRestore bool) {
 	r.Failed++
 	r.err = err
+	if blocksRestore {
+		r.restoreErr = err
+	}
 	r.Details = append(r.Details, cloudSyncHistoryDetailFromRecord(record, CloudSyncHistoryStatusFailed, userFacingCloudSyncError(err)))
 }
 
+// applyUnderSyncMutation compares, applies, and retires conflicting oplogs while holding
+// the sync lock. A local write either happens before the comparison or after cleanup.
+func (m *CloudSyncManager) applyUnderSyncMutation(ctx context.Context, apply func() error, record CloudSyncRecord, raw string, restore bool) (skipped bool, localTs int64, applyErr error, noteErr error) {
+	var notify func()
+	_ = WithLocalSyncMutation(func() error {
+		if !m.shouldApplyHotkeyRecord(record) {
+			applyErr = errSkippedHotkeyPolicy
+			return nil
+		}
+		if !restore {
+			var older bool
+			older, localTs = remoteChangeIsOlder(record)
+			if older {
+				skipped = true
+				return nil
+			}
+		}
+		preexisting, err := loadPreApplyOplogs(record, restore)
+		if err != nil {
+			noteErr = err
+			return nil
+		}
+		if m.conflictPreserver != nil {
+			if conflict, found := findConflict(record, raw, preexisting); found {
+				notify, noteErr = m.conflictPreserver.PreserveConflict(ctx, conflict)
+				if noteErr != nil {
+					return nil
+				}
+			}
+		}
+		applyErr = apply()
+		if applyErr != nil && !errors.Is(applyErr, ErrSyncedHotkeyUnavailable) {
+			return nil
+		}
+		noteErr = noteRemoteChangeForApply(record, restore, preexisting)
+		return nil
+	})
+	if notify != nil {
+		notify()
+	}
+	return skipped, localTs, applyErr, noteErr
+}
+
+// applyInstallRecord keeps plugin and theme downloads outside the sync lock.
+// User installs hold installMu and then take the sync lock to write the oplog.
+// Holding the sync lock across InstallLocal waits on installMu in the opposite
+// order and also blocks unrelated setting writes for the whole download.
+// Oplogs created during the download stay queued: cleanup only retires the
+// snapshot taken before install.
+func (m *CloudSyncManager) applyInstallRecord(apply func() error, record CloudSyncRecord, restore bool) (skipped bool, localTs int64, applyErr error, noteErr error) {
+	var preexisting []preApplyOplog
+	_ = WithLocalSyncMutation(func() error {
+		if !restore {
+			var older bool
+			older, localTs = remoteChangeIsOlder(record)
+			if older {
+				skipped = true
+				return nil
+			}
+		}
+		var err error
+		preexisting, err = loadPreApplyOplogs(record, restore)
+		if err != nil {
+			noteErr = err
+		}
+		return nil
+	})
+	if skipped || noteErr != nil {
+		return skipped, localTs, nil, noteErr
+	}
+	applyErr = apply()
+	if applyErr != nil {
+		return skipped, localTs, applyErr, nil
+	}
+	_ = WithLocalSyncMutation(func() error {
+		noteErr = noteRemoteChangeForApply(record, restore, preexisting)
+		return nil
+	})
+	return skipped, localTs, nil, noteErr
+}
+
+// deliverDeferredPluginSettingNotification runs a plugin callback after the sync lock is free.
+func (m *CloudSyncManager) deliverDeferredPluginSettingNotification(ctx context.Context, pluginID string, key string, value string) {
+	notifier, ok := m.applier.(DeferredPluginSettingNotifier)
+	if !ok {
+		return
+	}
+	notifier.DeliverDeferredPluginSettingNotification(ctx, pluginID, key, value)
+}
+
+// finishRemoteApply runs one record through compare, apply, and oplog cleanup.
+// applied is false when the remote change lost last-write-wins or the value itself failed.
+// lockAroundApply is false for install records so the download does not hold the sync lock.
+func (m *CloudSyncManager) finishRemoteApply(ctx context.Context, result *cloudSyncApplyRecordsResult, record CloudSyncRecord, raw string, restore bool, blocksRestore bool, lockAroundApply bool, apply func() error) (halt bool, applied bool) {
+	var skipped bool
+	var localTs int64
+	var applyErr error
+	var noteErr error
+	if lockAroundApply {
+		skipped, localTs, applyErr, noteErr = m.applyUnderSyncMutation(ctx, apply, record, raw, restore)
+	} else {
+		skipped, localTs, applyErr, noteErr = m.applyInstallRecord(apply, record, restore)
+	}
+	if skipped {
+		logSkippedOlderRemoteChange(ctx, record, localTs)
+		result.addSucceeded(record)
+		return false, false
+	}
+	if noteErr != nil {
+		result.addFailed(record, noteErr, true)
+		result.haltErr = noteErr
+		return true, false
+	}
+	if applyErr != nil {
+		if errors.Is(applyErr, errSkippedHotkeyPolicy) {
+			return false, false
+		}
+		if errors.Is(applyErr, ErrSkippedUnsupportedOS) {
+			result.Details = append(result.Details, cloudSyncHistoryDetailFromRecord(record, CloudSyncHistoryStatusSkippedUnsupportedOS, ""))
+			return false, false
+		}
+		if errors.Is(applyErr, ErrSyncedHotkeyUnavailable) {
+			result.Succeeded++
+			result.Details = append(result.Details, cloudSyncHistoryDetailFromRecord(record, CloudSyncHistoryStatusHotkeyUnavailable, ""))
+			return false, true
+		}
+		retryReason := CloudSyncRetryReasonTransient
+		if errors.Is(applyErr, ErrPluginNotReady) {
+			blocksRestore = false
+			retryReason = CloudSyncRetryReasonPluginNotReady
+			result.Parked++
+		}
+		result.retries = append(result.retries, cloudSyncRetryItem{Record: record, Reason: retryReason})
+		result.addFailed(record, applyErr, blocksRestore)
+		return false, false
+	}
+	result.addSucceeded(record)
+	return false, true
+}
+
 // applyRecordsWithDetails keeps applying independent remote records after one item fails.
-func (m *CloudSyncManager) applyRecordsWithDetails(ctx context.Context, records []CloudSyncRecord, progress *cloudSyncApplyProgress) cloudSyncApplyRecordsResult {
+// restore adopts the cloud snapshot instead of protecting newer unpushed local changes.
+func (m *CloudSyncManager) applyRecordsWithDetails(ctx context.Context, records []CloudSyncRecord, progress *cloudSyncApplyProgress, restore bool) cloudSyncApplyRecordsResult {
+	started := time.Now()
+	defer func() {
+		util.GetLogger().Debug(ctx, fmt.Sprintf("cloud_sync_timing stage=apply_records count=%d restore=%t costMs=%d", len(records), restore, time.Since(started).Milliseconds()))
+	}()
 	disabled := m.disabledPluginSet(ctx)
 	appliedWoxSetting := false
 	appliedPluginSetting := false
 	appliedInstalledPlugin := false
 	appliedInstalledTheme := false
 	themeSettingChanged := false
+	var installedPluginIDs []string
 	result := cloudSyncApplyRecordsResult{}
-	for index, record := range records {
+	format, err := m.formatForBatch(ctx)
+	if err != nil {
+		result.err = err
+		result.restoreErr = err
+		result.haltErr = err
+		return result
+	}
+records:
+	for index, record := range orderHotkeyPolicy(records) {
 		if progress != nil {
 			// Include the current item in the count so long installs still show movement.
 			m.setProgressFromRecord(progress.Operation, record, progress.Base+index+1, progress.Total)
 		}
-		if record.EntityType == EntityPluginSetting || record.EntityType == EntityInstalledPlugin {
-			pluginID := record.PluginID
-			if record.EntityType == EntityInstalledPlugin && pluginID == "" {
-				pluginID = record.Key
-			}
-			if _, blocked := disabled[pluginID]; blocked {
-				continue
-			}
+		if _, blocked := disabled[syncExclusionPluginID(record.EntityType, record.PluginID, record.Key)]; blocked {
+			continue
 		}
-		if !isSyncRecordForCurrentPlatform(record) {
+		if !isSyncRecordForCurrentPlatform(record) || !m.shouldApplyHotkeyRecord(record) {
 			continue
 		}
 
-		var rawValue string
-		if record.Op == OpUpsert {
-			if record.Value == nil {
-				result.addFailed(record, fmt.Errorf("missing encrypted value for upsert"))
-				continue
-			}
-			aad := buildCloudSyncAAD(record.EntityType, record.PluginID, record.Key, record.Op)
-			plaintext, err := m.crypto.Decrypt(ctx, *record.Value, aad)
-			if err != nil {
-				result.addFailed(record, err)
-				continue
-			}
-			rawValue = plaintext
+		rawValue, err := m.openRecord(ctx, format, record)
+		if err != nil {
+			result.addFailed(record, err, true)
+			result.haltErr = err
+			break records
 		}
 
+		// Explicit restore may replace local edits, but must never roll back an authenticated remote baseline.
+		if format == RecordAuthenticated {
+			var seen int64
+			err := database.GetDB().WithContext(ctx).Model(&database.CloudSyncRecordVersion{}).
+				Where("entity_type = ? AND entity_id = ? AND key = ? AND client_ts >= ?", record.EntityType, syncRecordEntityID(record), record.Key, record.ClientTs).Count(&seen).Error
+			if err != nil {
+				result.addFailed(record, err, true)
+				result.haltErr = err
+				break records
+			}
+			if seen > 0 {
+				result.addSucceeded(record)
+				continue
+			}
+		}
+
+		// Incremental sync protects a newer unpushed local change. Restore replaces
+		// local state, including newer oplogs written before sync was enabled.
+		// Both decisions run inside finishRemoteApply with the apply and cleanup.
 		switch record.EntityType {
 		case EntityWoxSetting:
 			willChangeCurrentTheme := themeSettingWillChange(record, rawValue)
-			if err := m.applier.ApplyWoxSetting(ctx, record.Key, record.Op, rawValue); err != nil {
-				result.addFailed(record, err)
+			halt, applied := m.finishRemoteApply(ctx, &result, record, rawValue, restore, true, true, func() error {
+				return m.applier.ApplyWoxSetting(ctx, record.Key, record.Op, rawValue)
+			})
+			if halt {
+				break records
+			}
+			if !applied {
 				continue
 			}
-			appliedWoxSetting = true
-			themeSettingChanged = themeSettingChanged || willChangeCurrentTheme
-			result.addSucceeded(record)
+			if pluginID := PluginProcessSettingID(record.Key); pluginID != "" {
+				if notifier, ok := m.applier.(SyncedPluginProcessNotifier); ok {
+					notifier.RefreshSyncedPluginProcess(ctx, pluginID)
+				}
+				appliedPluginSetting = true
+			} else {
+				if notifier, ok := m.applier.(SyncedWoxSettingNotifier); ok {
+					notifier.NotifySyncedWoxSetting(record.Key)
+				}
+				appliedWoxSetting = true
+				themeSettingChanged = themeSettingChanged || willChangeCurrentTheme
+			}
 		case EntityPluginSetting:
-			if err := m.applier.ApplyPluginSetting(ctx, record.PluginID, record.Key, record.Op, rawValue); err != nil {
-				result.addFailed(record, err)
+			halt, applied := m.finishRemoteApply(ctx, &result, record, rawValue, restore, true, true, func() error {
+				return m.applier.ApplyPluginSetting(ctx, record.PluginID, record.Key, record.Op, rawValue)
+			})
+			if halt {
+				break records
+			}
+			if !applied {
 				continue
 			}
+			clearRetriesForAppliedRecord(ctx, record)
 			appliedPluginSetting = true
-			result.addSucceeded(record)
+			// The callback can await a setting write on another goroutine. That
+			// write needs the sync lock, so it must run only after this record's
+			// apply and bookkeeping have released it.
+			notifyValue := rawValue
+			if record.Op == OpDelete {
+				notifyValue = ""
+			}
+			m.deliverDeferredPluginSettingNotification(ctx, record.PluginID, record.Key, notifyValue)
 		case EntityInstalledPlugin:
-			if err := m.applier.ApplyInstalledPlugin(ctx, record.Key, record.Op, rawValue); err != nil {
-				result.addFailed(record, err)
+			halt, applied := m.finishRemoteApply(ctx, &result, record, rawValue, restore, record.Op != OpUpsert, false, func() error {
+				return m.applier.ApplyInstalledPlugin(ctx, record.Key, record.Op, rawValue)
+			})
+			if halt {
+				break records
+			}
+			if !applied {
 				continue
 			}
 			appliedInstalledPlugin = true
-			result.addSucceeded(record)
+			if record.Op == OpUpsert {
+				// Re-arm parked rows immediately on install so even if a later record halts this page,
+				// the next normal Pull/retryPending will still replay them.
+				if rearmErr := rearmPluginRetries(ctx, record.Key); rearmErr != nil {
+					util.GetLogger().Warn(ctx, fmt.Sprintf("failed to rearm parked settings after auto-install for plugin %s: %s", record.Key, rearmErr.Error()))
+				}
+				installedPluginIDs = append(installedPluginIDs, record.Key)
+			}
 		case EntityInstalledTheme:
-			if err := m.applier.ApplyInstalledTheme(ctx, record.Key, record.Op, rawValue); err != nil {
-				result.addFailed(record, err)
+			halt, applied := m.finishRemoteApply(ctx, &result, record, rawValue, restore, record.Op != OpUpsert, false, func() error {
+				return m.applier.ApplyInstalledTheme(ctx, record.Key, record.Op, rawValue)
+			})
+			if halt {
+				break records
+			}
+			if !applied {
 				continue
 			}
 			appliedInstalledTheme = true
-			result.addSucceeded(record)
 		default:
-			util.GetLogger().Warn(ctx, fmt.Sprintf("unknown cloud sync entity type: %s", record.EntityType))
+			util.GetLogger().Warn(ctx, "unknown cloud sync entity type")
 			result.addSucceeded(record)
+		}
+	}
+
+	if result.haltErr == nil && len(installedPluginIDs) > 0 {
+		// Replay parked settings for plugins auto-installed by cloud sync while already holding pullMu.
+		seen := make(map[string]struct{}, len(installedPluginIDs))
+		for _, pluginID := range installedPluginIDs {
+			normalized := strings.ToLower(strings.TrimSpace(pluginID))
+			if normalized == "" {
+				continue
+			}
+			if _, ok := seen[normalized]; ok {
+				continue
+			}
+			seen[normalized] = struct{}{}
+			replayed, replayErr := m.retryPendingForPlugin(ctx, normalized)
+			if replayErr != nil {
+				util.GetLogger().Warn(ctx, fmt.Sprintf("failed to replay parked settings after auto-install for plugin %s: %s", normalized, replayErr.Error()))
+			}
+			if replayed > 0 {
+				appliedPluginSetting = true
+			}
 		}
 	}
 
@@ -760,6 +1247,7 @@ func (m *CloudSyncManager) applyRecordsWithDetails(ctx context.Context, records 
 
 // cloudSyncHistoryDetailFromRecord converts an apply attempt into persisted history detail.
 func cloudSyncHistoryDetailFromRecord(record CloudSyncRecord, status string, errorMessage string) CloudSyncHistoryRecordDetail {
+	encoded, _ := json.Marshal(record) // Wire record fields cannot fail JSON encoding.
 	return CloudSyncHistoryRecordDetail{
 		EntityType: record.EntityType,
 		PluginID:   record.PluginID,
@@ -767,6 +1255,7 @@ func cloudSyncHistoryDetailFromRecord(record CloudSyncRecord, status string, err
 		Op:         record.Op,
 		Status:     status,
 		Error:      errorMessage,
+		SizeBytes:  len(encoded),
 	}
 }
 
@@ -838,12 +1327,20 @@ func (m *CloudSyncManager) reloadAppliedSettings(ctx context.Context, reloadWoxS
 }
 
 func (m *CloudSyncManager) buildPushBatch(ctx context.Context, oplogs []database.Oplog) ([]CloudSyncChange, []uint, error) {
+	started := time.Now()
+	defer func() {
+		util.GetLogger().Debug(ctx, fmt.Sprintf("cloud_sync_timing stage=build_push_batch candidates=%d costMs=%d", len(oplogs), time.Since(started).Milliseconds()))
+	}()
 	var changes []CloudSyncChange
 	var oplogIds []uint
 	var totalBytes int
 
+	format, err := m.formatForBatch(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, oplog := range oplogs {
-		change, err := m.oplogToChange(ctx, oplog)
+		change, err := m.oplogToChange(ctx, oplog, format)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -975,6 +1472,7 @@ func cloudSyncPushHistoryDetails(changes []CloudSyncChange, oplogIds []uint, syn
 		if status == "" {
 			continue
 		}
+		encoded, _ := json.Marshal(changes[i]) // Wire change fields cannot fail JSON encoding.
 		details = append(details, CloudSyncHistoryRecordDetail{
 			EntityType: changes[i].EntityType,
 			PluginID:   changes[i].PluginID,
@@ -982,6 +1480,7 @@ func cloudSyncPushHistoryDetails(changes []CloudSyncChange, oplogIds []uint, syn
 			Op:         changes[i].Op,
 			Status:     status,
 			Error:      errorMessage,
+			SizeBytes:  len(encoded),
 		})
 	}
 	return details
@@ -1007,16 +1506,23 @@ func lastCloudSyncOplogPushFailureError(failures []CloudSyncOplogPushFailure) st
 	return "cloud sync change rejected"
 }
 
-func (m *CloudSyncManager) oplogToChange(ctx context.Context, oplog database.Oplog) (CloudSyncChange, error) {
+func (m *CloudSyncManager) oplogToChange(ctx context.Context, oplog database.Oplog, format RecordFormat) (CloudSyncChange, error) {
 	pluginId := ""
 	if oplog.EntityType == EntityPluginSetting {
 		pluginId = oplog.EntityID
 	}
 
 	var encrypted *CloudSyncEncryptedValue
-	if oplog.Operation == OpUpsert {
-		aad := buildCloudSyncAAD(oplog.EntityType, pluginId, oplog.Key, oplog.Operation)
-		value, err := m.crypto.Encrypt(ctx, oplog.Value, aad)
+	if format == RecordAuthenticated && oplog.Timestamp <= 0 {
+		return CloudSyncChange{}, fmt.Errorf("missing client timestamp")
+	}
+	if oplog.Operation == OpUpsert || format == RecordAuthenticated {
+		aad := recordAAD(format, oplog.EntityType, pluginId, oplog.Key, oplog.Operation, oplog.Timestamp)
+		payload := oplog.Value
+		if oplog.Operation == OpDelete {
+			payload = ""
+		}
+		value, err := m.crypto.Encrypt(ctx, payload, aad)
 		if err != nil {
 			return CloudSyncChange{}, err
 		}
@@ -1024,13 +1530,14 @@ func (m *CloudSyncManager) oplogToChange(ctx context.Context, oplog database.Opl
 	}
 
 	return CloudSyncChange{
-		ChangeID:   uuid.NewString(),
-		EntityType: oplog.EntityType,
-		PluginID:   pluginId,
-		Key:        oplog.Key,
-		Op:         oplog.Operation,
-		ClientTs:   oplog.Timestamp,
-		Value:      encrypted,
+		RecordFormat: format,
+		ChangeID:     uuid.NewString(),
+		EntityType:   oplog.EntityType,
+		PluginID:     pluginId,
+		Key:          oplog.Key,
+		Op:           oplog.Operation,
+		ClientTs:     oplog.Timestamp,
+		Value:        encrypted,
 	}, nil
 }
 
@@ -1043,20 +1550,29 @@ func (m *CloudSyncManager) filterOplogsByDisabledPlugins(ctx context.Context, op
 	eligible := make([]database.Oplog, 0, len(oplogs))
 	var dropped []uint
 	for _, oplog := range oplogs {
-		if oplog.EntityType == EntityPluginSetting || oplog.EntityType == EntityInstalledPlugin {
-			pluginID := oplog.EntityID
-			if pluginID == "" {
-				pluginID = oplog.Key
-			}
-			if _, blocked := disabled[pluginID]; blocked {
-				dropped = append(dropped, oplog.ID)
-				continue
-			}
+		if _, blocked := disabled[syncExclusionPluginID(oplog.EntityType, oplog.EntityID, oplog.Key)]; blocked {
+			dropped = append(dropped, oplog.ID)
+			continue
 		}
 		eligible = append(eligible, oplog)
 	}
 
 	return eligible, dropped
+}
+
+// syncExclusionPluginID includes Core-owned process settings in per-plugin Cloud Sync exclusions.
+func syncExclusionPluginID(entityType string, pluginID string, key string) string {
+	switch entityType {
+	case EntityWoxSetting:
+		return strings.ToLower(PluginProcessSettingID(key))
+	case EntityInstalledPlugin, EntityPluginSetting:
+		if pluginID == "" {
+			pluginID = key
+		}
+		return strings.ToLower(pluginID)
+	default:
+		return ""
+	}
 }
 
 func (m *CloudSyncManager) disabledPluginSet(ctx context.Context) map[string]struct{} {
@@ -1074,7 +1590,7 @@ func (m *CloudSyncManager) disabledPluginSet(ctx context.Context) map[string]str
 		if pluginId == "" {
 			continue
 		}
-		disabled[pluginId] = struct{}{}
+		disabled[strings.ToLower(pluginId)] = struct{}{}
 	}
 
 	return disabled
@@ -1088,7 +1604,7 @@ func (m *CloudSyncManager) countPendingOplogs(ctx context.Context) int {
 
 	total, err := counter.CountPending(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to count pending cloud sync oplogs: %v", err))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to count pending cloud sync oplogs: %s", diagnostic.ErrorKind(err)))
 		return 0
 	}
 	return total
@@ -1172,7 +1688,7 @@ func (m *CloudSyncManager) ensureConfigured() error {
 func (m *CloudSyncManager) isBackoffActive(ctx context.Context) bool {
 	state, err := LoadCloudSyncState(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to load cloud sync state: %v", err))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to load cloud sync state: %s", diagnostic.ErrorKind(err)))
 		return false
 	}
 
@@ -1181,14 +1697,21 @@ func (m *CloudSyncManager) isBackoffActive(ctx context.Context) bool {
 }
 
 func (m *CloudSyncManager) recordFailure(ctx context.Context, err error) {
+	if network.IsOffline() {
+		return
+	}
 	if err == nil {
 		return
 	}
 
+	var apiErr *CloudSyncRequestError
+	keyChanged := errors.As(err, &apiErr) && apiErr.Code == "sync_key_changed"
 	_, _ = UpdateCloudSyncState(ctx, func(state *database.CloudSyncState) {
+		if keyChanged {
+			state.Bootstrapped = false
+		}
 		state.LastError = userFacingCloudSyncError(err)
-		var requestErr *CloudSyncRequestError
-		if errors.As(err, &requestErr) && requestErr.Code == "device_revoked" {
+		if keyChanged || isCloudSyncDeviceRevokedError(err) {
 			state.RetryCount = 0
 			state.BackoffUntil = 0
 			return
@@ -1197,7 +1720,7 @@ func (m *CloudSyncManager) recordFailure(ctx context.Context, err error) {
 		state.BackoffUntil = util.GetSystemTimestamp() + m.nextBackoffMs(state.RetryCount)
 	})
 
-	if isCloudSyncDeviceRevokedError(err) {
+	if keyChanged || isCloudSyncDeviceRevokedError(err) {
 		m.Stop(ctx)
 	}
 }
@@ -1232,6 +1755,7 @@ func (m *CloudSyncManager) recordOperationHistory(ctx context.Context, operation
 	}
 
 	finishedAt := util.GetSystemTimestamp()
+	util.GetLogger().Debug(ctx, fmt.Sprintf("cloud_sync_timing stage=operation operation=%s reason=%s count=%d status=%s costMs=%d", operation, reason, itemCount, status, finishedAt-startedAt))
 	record := CloudSyncHistoryRecord{
 		Operation:    operation,
 		Reason:       reason,
@@ -1249,7 +1773,7 @@ func (m *CloudSyncManager) recordOperationHistory(ctx context.Context, operation
 	}
 
 	if recordErr := m.historyStore.Record(ctx, record); recordErr != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to record cloud sync history: %v", recordErr))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to record cloud sync history: %s", diagnostic.ErrorKind(recordErr)))
 	}
 }
 
@@ -1379,4 +1903,348 @@ func minInt(a int, b int) int {
 		return a
 	}
 	return b
+}
+
+// formatForBatch avoids a keyring lookup per record when checking the pinned protocol.
+func (m *CloudSyncManager) formatForBatch(ctx context.Context) (RecordFormat, error) {
+	if m.recordFormat == nil {
+		return RecordLegacy, nil
+	}
+	return m.recordFormat(ctx)
+}
+
+// recordAAD preserves legacy bytes and uses unambiguous field boundaries for authenticated records.
+func recordAAD(format RecordFormat, entity, pluginID, key, op string, ts int64) string {
+	if format == RecordLegacy {
+		return buildCloudSyncAAD(entity, pluginID, key, op)
+	}
+	encoded, _ := json.Marshal([]any{"wox.sync.v2", entity, pluginID, key, op, ts})
+	return string(encoded)
+}
+
+// openRecord never falls back to legacy verification after authentication fails.
+func (m *CloudSyncManager) openRecord(ctx context.Context, format RecordFormat, r CloudSyncRecord) (string, error) {
+	if r.Op != OpUpsert && r.Op != OpDelete {
+		return "", fmt.Errorf("invalid cloud sync operation")
+	}
+	if format == RecordLegacy && r.Op == OpDelete {
+		return "", nil
+	}
+	if r.Value == nil {
+		return "", fmt.Errorf("missing encrypted value for %s", r.Op)
+	}
+	if format == RecordAuthenticated && r.ClientTs <= 0 {
+		return "", fmt.Errorf("missing client timestamp")
+	}
+	raw, err := m.crypto.Decrypt(ctx, *r.Value, recordAAD(format, r.EntityType, r.PluginID, r.Key, r.Op, r.ClientTs))
+	if err != nil {
+		return "", err
+	}
+	if r.Op == OpDelete && raw != "" {
+		return "", fmt.Errorf("unexpected deletion payload")
+	}
+	return raw, nil
+}
+
+// SyncInstalledPlugin replays parked local retries for pluginID and falls back to
+// a targeted cloud plugin snapshot so manually installed plugins receive their settings immediately.
+func (m *CloudSyncManager) SyncInstalledPlugin(ctx context.Context, pluginID string) (int, error) {
+	pluginID = strings.TrimSpace(pluginID)
+	if m == nil || pluginID == "" || m.ensureConfigured() != nil || m.applier == nil {
+		return 0, nil
+	}
+	if m.localKeyStatus != nil && !m.localKeyStatus(ctx).Available {
+		return 0, nil
+	}
+	state, err := LoadCloudSyncState(ctx)
+	if err != nil || !state.Bootstrapped {
+		return 0, nil
+	}
+	if _, blocked := m.disabledPluginSet(ctx)[strings.ToLower(pluginID)]; blocked {
+		return 0, nil
+	}
+
+	opCtx, stopOp := m.trackOperation(ctx)
+	defer stopOp()
+
+	// Re-arm parked retries before acquiring pullMu so even if ctx expires waiting on pullMu,
+	// the active/next Pull's retryPending pass will pick up the newly installed plugin's settings.
+	if rearmErr := rearmPluginRetries(ctx, pluginID); rearmErr != nil {
+		util.GetLogger().Warn(opCtx, fmt.Sprintf("failed to rearm parked settings for installed plugin %s: %s", pluginID, rearmErr.Error()))
+	}
+
+	snapshotClient, supportsPluginSnapshot := m.client.(CloudSyncPluginSnapshotClient)
+	canFetchCloud := supportsPluginSnapshot && !network.IsOffline() && !m.isBackoffActive(context.WithoutCancel(ctx))
+
+	lockTimeout := 5 * time.Second
+	if deadline, ok := opCtx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < lockTimeout {
+			if remaining < 0 {
+				lockTimeout = 0
+			} else {
+				lockTimeout = remaining
+			}
+		}
+	}
+	if !tryLockUntil(opCtx, &m.pullMu, lockTimeout) {
+		// Avoid blocking manual/store install behind a long background pull; finish replay/snapshot asynchronously.
+		bgCtx := context.WithoutCancel(ctx)
+		util.Go(bgCtx, "cloud sync installed plugin fallback", func() {
+			fallbackCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+			defer cancel()
+			fallbackOpCtx, stopFallback := m.trackOperation(fallbackCtx)
+			defer stopFallback()
+			if !tryLockUntil(fallbackOpCtx, &m.pullMu, 15*time.Second) {
+				return
+			}
+			replayed, err := m.retryPendingForPlugin(fallbackOpCtx, pluginID)
+			applied := replayed
+			if err == nil && replayed == 0 && canFetchCloud {
+				var pulled int
+				pulled, err = m.pullPluginSnapshotLocked(fallbackOpCtx, snapshotClient, pluginID)
+				applied += pulled
+			}
+			m.pullMu.Unlock()
+			if err == nil && applied > 0 {
+				m.reloadAppliedSettings(fallbackOpCtx, false, true, false, false, false)
+			}
+		})
+		if err := opCtx.Err(); err != nil {
+			return 0, err
+		}
+		return 0, context.DeadlineExceeded
+	}
+	replayed, replayErr := m.retryPendingForPlugin(opCtx, pluginID)
+	if replayErr != nil {
+		m.pullMu.Unlock()
+		return replayed, replayErr
+	}
+
+	totalApplied := replayed
+	if canFetchCloud && replayed == 0 {
+		pulled, pullErr := m.pullPluginSnapshotLocked(opCtx, snapshotClient, pluginID)
+		m.pullMu.Unlock()
+		if pullErr != nil {
+			if totalApplied > 0 {
+				m.reloadAppliedSettings(opCtx, false, true, false, false, false)
+			}
+			return totalApplied, pullErr
+		}
+		totalApplied += pulled
+		if totalApplied > 0 {
+			m.reloadAppliedSettings(opCtx, false, true, false, false, false)
+		}
+		return totalApplied, nil
+	}
+	m.pullMu.Unlock()
+
+	if totalApplied > 0 {
+		m.reloadAppliedSettings(opCtx, false, true, false, false, false)
+	}
+	if canFetchCloud && replayed > 0 {
+		// Local parked retries already populated settings immediately; refresh newer cloud updates in the background.
+		bgCtx := context.WithoutCancel(ctx)
+		util.Go(bgCtx, "cloud sync plugin snapshot refresh", func() {
+			refreshCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+			defer cancel()
+			refreshOpCtx, stopRefresh := m.trackOperation(refreshCtx)
+			defer stopRefresh()
+			if !tryLockUntil(refreshOpCtx, &m.pullMu, 10*time.Second) {
+				return
+			}
+			pulled, err := m.pullPluginSnapshotLocked(refreshOpCtx, snapshotClient, pluginID)
+			m.pullMu.Unlock()
+			if err == nil && pulled > 0 {
+				m.reloadAppliedSettings(refreshOpCtx, false, true, false, false, false)
+			}
+		})
+	}
+	return totalApplied, nil
+}
+
+// pullPluginSnapshotLocked pulls paginated plugin_setting records directly from the cloud snapshot endpoint
+// while pullMu is already held, used when no local parked retries exist for pluginID.
+func (m *CloudSyncManager) pullPluginSnapshotLocked(ctx context.Context, client CloudSyncPluginSnapshotClient, pluginID string) (int, error) {
+	if m.deviceProvider == nil {
+		return 0, fmt.Errorf("cloud sync device provider not configured")
+	}
+	deviceID, err := m.deviceProvider.DeviceID(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get device id: %w", err)
+	}
+
+	cursor := ""
+	pages := 0
+	appliedTotal := 0
+	for {
+		if ctx.Err() != nil {
+			return appliedTotal, ctx.Err()
+		}
+		pages++
+		if pages > maxCloudSyncPages {
+			return appliedTotal, fmt.Errorf("cloud sync plugin snapshot pagination exceeded limit (%d)", maxCloudSyncPages)
+		}
+
+		resp, err := client.PluginSnapshot(ctx, CloudSyncPluginSnapshotRequest{
+			DeviceID: deviceID,
+			Platform: util.GetCurrentPlatform(),
+			PluginID: pluginID,
+			Cursor:   cursor,
+			Limit:    m.config.PullLimit,
+		})
+		if err != nil {
+			var reqErr *CloudSyncRequestError
+			if errors.As(err, &reqErr) && reqErr.StatusCode == http.StatusNotFound {
+				// Older wox-sync servers do not implement /v1/sync/plugin/snapshot.
+				return appliedTotal, nil
+			}
+			return appliedTotal, err
+		}
+
+		if len(resp.Records) > 0 {
+			filtered := make([]CloudSyncRecord, 0, len(resp.Records))
+			for _, rec := range resp.Records {
+				if rec.EntityType == EntityPluginSetting && strings.EqualFold(rec.PluginID, pluginID) {
+					filtered = append(filtered, rec)
+				}
+			}
+			if len(filtered) > 0 {
+				res := m.applyRecordsWithDetails(ctx, filtered, nil, false)
+				if res.haltErr != nil {
+					return appliedTotal, res.haltErr
+				}
+				if err := saveRetries(ctx, res.retries); err != nil {
+					return appliedTotal, err
+				}
+				appliedTotal += res.Succeeded
+			}
+		}
+
+		if resp.HasMore && (resp.NextCursor == "" || resp.NextCursor == cursor) {
+			return appliedTotal, fmt.Errorf("cloud sync plugin snapshot cursor did not advance")
+		}
+		cursor = resp.NextCursor
+		if !resp.HasMore {
+			break
+		}
+	}
+	return appliedTotal, nil
+}
+
+// ListPluginBackups lists the user's daily plugin configuration backups for the current platform.
+func (m *CloudSyncManager) ListPluginBackups(ctx context.Context) ([]CloudSyncPluginBackupSummary, error) {
+	if err := m.ensureConfigured(); err != nil {
+		return nil, err
+	}
+	backupClient, ok := m.client.(CloudSyncPluginBackupClient)
+	if !ok {
+		return nil, fmt.Errorf("cloud sync plugin backups not supported by client")
+	}
+	deviceID, err := m.deviceProvider.DeviceID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get device id: %w", err)
+	}
+	resp, err := backupClient.ListPluginBackups(ctx, CloudSyncPluginBackupListRequest{
+		DeviceID: deviceID,
+		Platform: util.GetCurrentPlatform(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	return resp.Backups, nil
+}
+
+// DeletePluginBackup removes a plugin's cloud configuration backup.
+func (m *CloudSyncManager) DeletePluginBackup(ctx context.Context, pluginID string) error {
+	if err := m.ensureConfigured(); err != nil {
+		return err
+	}
+	backupClient, ok := m.client.(CloudSyncPluginBackupClient)
+	if !ok {
+		return fmt.Errorf("cloud sync plugin backups not supported by client")
+	}
+	deviceID, err := m.deviceProvider.DeviceID(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get device id: %w", err)
+	}
+	_, err = backupClient.DeletePluginBackup(ctx, CloudSyncPluginBackupDeleteRequest{
+		DeviceID: deviceID,
+		PluginID: pluginID,
+	})
+	return err
+}
+
+// RestorePluginBackup downloads, pre-flight authenticates, and merges a plugin's cloud backup into local settings.
+func (m *CloudSyncManager) RestorePluginBackup(ctx context.Context, pluginID string) (CloudSyncPluginBackupRestoreResult, error) {
+	if err := m.ensureConfigured(); err != nil {
+		return CloudSyncPluginBackupRestoreResult{}, err
+	}
+	backupClient, ok := m.client.(CloudSyncPluginBackupClient)
+	if !ok {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("cloud sync plugin backups not supported by client")
+	}
+	backupApplier, ok := m.applier.(CloudSyncPluginBackupApplier)
+	if !ok {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("cloud sync plugin backup restore not supported by applier")
+	}
+	if m.localKeyStatus != nil && !m.localKeyStatus(ctx).Available {
+		return CloudSyncPluginBackupRestoreResult{}, ErrKeyNotFound
+	}
+	deviceID, err := m.deviceProvider.DeviceID(ctx)
+	if err != nil {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("failed to get device id: %w", err)
+	}
+
+	resp, err := backupClient.GetPluginBackup(ctx, CloudSyncPluginBackupGetRequest{
+		DeviceID: deviceID,
+		Platform: util.GetCurrentPlatform(),
+		PluginID: pluginID,
+	})
+	if err != nil {
+		return CloudSyncPluginBackupRestoreResult{}, err
+	}
+	if resp == nil {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("empty plugin backup response")
+	}
+	if !strings.EqualFold(resp.Backup.PluginID, pluginID) {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("plugin backup response plugin_id mismatch")
+	}
+
+	format := normalizeRecordFormat(resp.Backup.RecordFormat)
+	decrypted := make(map[string]string, len(resp.Records))
+	for _, record := range resp.Records {
+		if record.EntityType != EntityPluginSetting || !isSyncRecordForCurrentPlatform(record) {
+			continue
+		}
+		if !strings.EqualFold(record.PluginID, resp.Backup.PluginID) {
+			return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("plugin backup record plugin_id mismatch")
+		}
+		if record.Op != OpUpsert {
+			continue
+		}
+		// Pre-flight authenticate every record before mutating any local plugin setting.
+		rawValue, err := m.openRecord(ctx, format, record)
+		if err != nil {
+			return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("failed to authenticate backup record %s: %w", record.Key, err)
+		}
+		decrypted[record.Key] = rawValue
+	}
+
+	applied, skippedLocal, skippedSandbox, err := backupApplier.RestorePluginSettings(ctx, pluginID, decrypted)
+	if err != nil {
+		return CloudSyncPluginBackupRestoreResult{}, err
+	}
+	if applied > 0 {
+		m.reloadAppliedSettings(ctx, false, true, false, false, false)
+		m.PushPending(ctx, "restore-plugin-backup")
+	}
+	return CloudSyncPluginBackupRestoreResult{
+		PluginID:       pluginID,
+		Applied:        applied,
+		SkippedLocal:   skippedLocal,
+		SkippedSandbox: skippedSandbox,
+	}, nil
 }

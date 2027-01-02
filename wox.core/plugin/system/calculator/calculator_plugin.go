@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode"
 	"wox/common"
+	"wox/common/icons"
 	"wox/plugin"
 	"wox/setting/definition"
 	"wox/util"
@@ -16,7 +17,7 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-var calculatorIcon = common.PluginCalculatorIcon
+var calculatorIcon = icons.Get(icons.PluginCalculator)
 
 const (
 	calculatorExpressionScore int64 = 50
@@ -43,10 +44,10 @@ type CalculatorPlugin struct {
 
 func (c *CalculatorPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "bd723c38-f28d-4152-8621-76fd21d6456e",
+		Id:            common.CalculatorPluginID,
 		Name:          "i18n:plugin_calculator_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/calculator.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -135,7 +136,6 @@ func (c *CalculatorPlugin) Init(ctx context.Context, initParams plugin.InitParam
 
 func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
 	var results []plugin.QueryResult
-	autoRecordQueryHistory := false
 
 	if query.TriggerKeyword == "" {
 		if !c.hasOperator(query.Search) {
@@ -153,17 +153,18 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 		formattedResult := c.formatWithSeparators(val, thousandsSep, decimalSep)
 
 		c.addCalculatorHistoryDebounced(ctx, query.Search, result)
-		autoRecordQueryHistory = true
 
 		results = append(results, plugin.QueryResult{
-			Title:    formattedResult,
-			Icon:     calculatorIcon,
-			Score:    calculatorExpressionScore,
-			ScoreKey: calculatorExpressionScoreKey(query.Search),
+			Title:       formattedResult,
+			Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadText, Text: formattedResult}},
+			Icon:        calculatorIcon,
+			Score:       calculatorExpressionScore,
+			IdentityKey: calculatorExpressionIdentityKey(query.Search),
+			Restore:     calculatorRestore(query.Search),
 			Actions: []plugin.QueryResultAction{
 				{
 					Name: "i18n:plugin_calculator_copy_result",
-					Icon: common.CopyIcon,
+					Icon: icons.Get(icons.ActionCopyOriginal),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						c.histories = append(c.histories, CalculatorHistory{
 							Expression: query.Search,
@@ -177,7 +178,7 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 				{
 					Name:      "i18n:plugin_calculator_copy_result_with_thousands_separator",
 					IsDefault: true,
-					Icon:      common.CopyIcon,
+					Icon:      icons.Get(icons.ActionCopy),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						c.histories = append(c.histories, CalculatorHistory{
 							Expression: query.Search,
@@ -201,17 +202,18 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 			formattedResult := c.formatWithSeparators(val, thousandsSep, decimalSep)
 
 			c.addCalculatorHistoryDebounced(ctx, query.Search, result)
-			autoRecordQueryHistory = true
 
 			results = append(results, plugin.QueryResult{
-				Title:    formattedResult,
-				Icon:     calculatorIcon,
-				Score:    calculatorExpressionScore,
-				ScoreKey: calculatorExpressionScoreKey(query.Search),
+				Title:       formattedResult,
+				Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadText, Text: formattedResult}},
+				Icon:        calculatorIcon,
+				Score:       calculatorExpressionScore,
+				IdentityKey: calculatorExpressionIdentityKey(query.Search),
+				Restore:     calculatorRestore(query.Search),
 				Actions: []plugin.QueryResultAction{
 					{
 						Name: "i18n:plugin_calculator_copy_result",
-						Icon: common.CopyIcon,
+						Icon: icons.Get(icons.ActionCopyOriginal),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							clipboard.WriteText(result)
 						},
@@ -219,7 +221,7 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 					{
 						Name:      "i18n:plugin_calculator_copy_result_with_thousands_separator",
 						IsDefault: true,
-						Icon:      common.CopyIcon,
+						Icon:      icons.Get(icons.ActionCopy),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							clipboard.WriteText(formattedResult)
 						},
@@ -247,13 +249,16 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 				}
 
 				results = append(results, plugin.QueryResult{
-					Title:    h.Expression,
-					SubTitle: formattedHistoryResult,
-					Icon:     calculatorIcon,
+					Title:       h.Expression,
+					SubTitle:    formattedHistoryResult,
+					Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadText, Text: formattedHistoryResult}},
+					IdentityKey: calculatorExpressionIdentityKey(h.Expression),
+					Icon:        calculatorIcon,
+					Restore:     calculatorRestore(h.Expression),
 					Actions: []plugin.QueryResultAction{
 						{
 							Name: "i18n:plugin_calculator_copy_result",
-							Icon: common.CopyIcon,
+							Icon: icons.Get(icons.ActionCopyOriginal),
 							Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 								clipboard.WriteText(h.Result)
 							},
@@ -261,13 +266,14 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 						{
 							Name:      "i18n:plugin_calculator_copy_result_with_thousands_separator",
 							IsDefault: true,
-							Icon:      common.CopyIcon,
+							Icon:      icons.Get(icons.ActionCopy),
 							Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 								clipboard.WriteText(formattedHistoryResult)
 							},
 						},
 						{
 							Name:                   "i18n:plugin_calculator_recalculate",
+							Icon:                   icons.Get(icons.ActionUpdate),
 							PreventHideAfterAction: true,
 							Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 								c.api.ChangeQuery(ctx, common.PlainQuery{
@@ -281,20 +287,69 @@ func (c *CalculatorPlugin) Query(ctx context.Context, query plugin.Query) plugin
 			}
 		}
 
-		if len(results) == 0 {
-			results = append(results, plugin.QueryResult{
-				Title:   "i18n:plugin_calculator_input_expression",
-				Icon:    calculatorIcon,
-				Actions: []plugin.QueryResultAction{},
-			})
+		if len(results) == 0 && strings.TrimSpace(query.Search) == "" {
+			return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{
+				Title:    "i18n:plugin_calculator_input_expression",
+				SubTitle: "i18n:plugin_calculator_expression_example",
+			}}
 		}
 	}
 
-	return plugin.QueryResponse{Results: results, AutoRecordQueryHistory: autoRecordQueryHistory}
+	return plugin.NewQueryResponse(results)
 }
 
-func calculatorExpressionScoreKey(expression string) string {
+func calculatorExpressionIdentityKey(expression string) string {
 	return "calculator:" + strings.TrimSpace(expression)
+}
+
+func calculatorRestore(expression string) *plugin.QueryResultRestore {
+	return &plugin.QueryResultRestore{
+		Data: common.ContextData{"query": strings.TrimSpace(expression)},
+	}
+}
+
+// RestoreQueryResult recalculates the stored expression so the restored result stays current.
+func (c *CalculatorPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	query := strings.TrimSpace(request.Data["query"])
+	if query == "" {
+		query = strings.TrimPrefix(strings.TrimSpace(request.IdentityKey), "calculator:")
+	}
+	if query == "" {
+		return nil, fmt.Errorf("empty calculator query in restore data")
+	}
+
+	thousandsSep, decimalSep := c.getSeparators(ctx)
+	val, err := Calculate(query, thousandsSep, decimalSep)
+	if err != nil {
+		return nil, fmt.Errorf("no result for query: %s", query)
+	}
+	result := val.String()
+	formattedResult := c.formatWithSeparators(val, thousandsSep, decimalSep)
+	return &plugin.QueryResult{
+		Title:       formattedResult,
+		Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadText, Text: formattedResult}},
+		SubTitle:    query,
+		Icon:        calculatorIcon,
+		IdentityKey: calculatorExpressionIdentityKey(query),
+		Restore:     calculatorRestore(query),
+		Actions: []plugin.QueryResultAction{
+			{
+				Name: "i18n:plugin_calculator_copy_result",
+				Icon: icons.Get(icons.ActionCopyOriginal),
+				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+					clipboard.WriteText(result)
+				},
+			},
+			{
+				Name:      "i18n:plugin_calculator_copy_result_with_thousands_separator",
+				IsDefault: true,
+				Icon:      icons.Get(icons.ActionCopy),
+				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+					clipboard.WriteText(formattedResult)
+				},
+			},
+		},
+	}, nil
 }
 
 func (c *CalculatorPlugin) getDecimalSeparator(ctx context.Context) DecimalSeparator {
@@ -380,8 +435,36 @@ func (c *CalculatorPlugin) addThousandsSeparator(s string, sep string) string {
 	return string(result)
 }
 
+// hasScientificNotation reports whether query contains a digit-prefixed e/E exponent so standalone literals like 2.7e4 trigger without an explicit operator.
+func hasScientificNotation(query string) bool {
+	runes := []rune(query)
+	for i, r := range runes {
+		if r != 'e' && r != 'E' {
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		prev := runes[i-1]
+		hasDigitPrefix := (prev >= '0' && prev <= '9') ||
+			((prev == '.' || prev == ',') && i >= 2 && runes[i-2] >= '0' && runes[i-2] <= '9')
+		if !hasDigitPrefix {
+			continue
+		}
+
+		nextIdx := i + 1
+		if nextIdx < len(runes) && (runes[nextIdx] == '+' || runes[nextIdx] == '-') {
+			nextIdx++
+		}
+		if nextIdx < len(runes) && runes[nextIdx] >= '0' && runes[nextIdx] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *CalculatorPlugin) hasOperator(query string) bool {
-	if strings.ContainsAny(query, "+-*/(^") {
+	if strings.ContainsAny(query, "+-*/(^") || hasScientificNotation(query) {
 		return true
 	}
 

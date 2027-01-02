@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 const (
-	defaultFTSOptimizeInterval = 12 * time.Hour
+	defaultColumnMaintenanceInterval = 30 * time.Second
 	// Bug fix: small interactive edits should reconcile quickly. Burst
 	// backpressure below still protects generated-output storms.
 	defaultDirtyDebounceWindow        = 2 * time.Second
@@ -46,23 +48,30 @@ func cachedWoxFileSearchStoragePath() string {
 }
 
 type Scanner struct {
-	db                     *FileSearchDB
-	policy                 *policyState
-	onStateChange          func(ctx context.Context)
-	stopOnce               sync.Once
-	wg                     sync.WaitGroup
-	stopCh                 chan struct{}
-	requestCh              chan scanRequest
-	dirtyCh                chan struct{}
-	runningMu              sync.Mutex
-	scanRunning            bool
-	changeFeed             ChangeFeed
-	dirtyQueue             *DirtyQueue
-	dirtyQueueConfig       DirtyQueueConfig
-	dynamicRootConfig      DynamicRootConfig
-	dynamicHeat            *dynamicRootHeatTracker
-	dynamicFlushGeneration int
-	reconciler             *Reconciler
+	db            *FileSearchDB
+	policy        *policyState
+	onStateChange func(ctx context.Context)
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
+	stopCh        chan struct{}
+	// stopCtx is cancelled together with stopCh so in-flight scan-loop work
+	// (root reconciles, history recoveries) aborts instead of making
+	// StopAndWait block until it finishes on its own.
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
+	requestCh   chan scanRequest
+	wakeCh      chan struct{}
+	dirtyCh     chan struct{}
+	runningMu   sync.Mutex
+	scanRunning bool
+	// pendingRescan remembers RequestRescan calls that arrived while requestCh
+	// already held a request or a scan was running. The channel is size 1 and
+	// used to drop extras, which left newly added roots stuck in Preparing.
+	pendingRescan       atomic.Bool
+	changeFeed          ChangeFeed
+	startChangeFeedLoop func()
+	dirtyQueue          *DirtyQueue
+	dirtyQueueConfig    DirtyQueueConfig
 	// Optimization: watcher signals resolve root state through this Scanner-local
 	// cache once refreshChangeFeedWithRoots has installed a complete snapshot,
 	// avoiding SQLite lookups in the high-frequency change-signal path.
@@ -71,12 +80,15 @@ type Scanner struct {
 	rootCacheLoaded     bool
 	transientRunMu      sync.RWMutex
 	transientRunState   *StatusSnapshot
-	transientRootMu     sync.RWMutex
-	transientRootState  *TransientRootState
 	transientSyncMu     sync.RWMutex
 	transientSyncState  *TransientSyncState
 	dirtyBackpressureMu sync.Mutex
 	lastDirtyRunElapsed time.Duration
+	// historyRecovery schedules at most one directory relist per root and
+	// cooldown window after a change feed reports lost history. Bounded by root
+	// count.
+	historyRecoveryMu sync.Mutex
+	historyRecovery   map[string]historyRecoveryState
 	// Content index hook receives incremental file change notifications after
 	// the name index has been updated, so the content FTS index stays in sync
 	// without waiting for the next full crawl.
@@ -114,28 +126,51 @@ func newScannerWithPolicyState(db *FileSearchDB, policy *policyState) *Scanner {
 		MaxDebounceWindow:         defaultMaxDirtyDebounceWindow,
 		BackpressurePathThreshold: defaultDirtyBackpressurePathCount,
 		BackpressureRootThreshold: defaultDirtyBackpressureRootCount,
-		SiblingMergeThreshold:     8,
-		// Dirty bursts used to promote to a configured-root reconcile after a
-		// fixed count/ratio. With scoped planning in place that made noisy but
-		// localized changes under large roots scan far more than they touched, so
-		// default escalation is disabled and only explicit root signals stay broad.
-		RootEscalationPathThreshold:  0,
-		RootEscalationDirectoryRatio: 0,
 	}
 
-	return &Scanner{
-		db:                db,
-		policy:            policy,
-		stopCh:            make(chan struct{}),
-		requestCh:         make(chan scanRequest, 1),
-		dirtyCh:           make(chan struct{}, 1),
-		changeFeed:        newPlatformChangeFeed(),
-		dirtyQueueConfig:  dirtyQueueConfig,
-		dirtyQueue:        NewDirtyQueue(dirtyQueueConfig),
-		dynamicRootConfig: defaultDynamicRootConfig(),
-		dynamicHeat:       newDynamicRootHeatTracker(),
-		reconciler:        NewReconciler(db, policy),
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	scanner := &Scanner{
+		db:               db,
+		policy:           policy,
+		stopCh:           make(chan struct{}),
+		stopCtx:          stopCtx,
+		stopCancel:       stopCancel,
+		requestCh:        make(chan scanRequest, 1),
+		wakeCh:           make(chan struct{}, 1),
+		dirtyCh:          make(chan struct{}, 1),
+		dirtyQueueConfig: dirtyQueueConfig,
+		dirtyQueue:       NewDirtyQueue(dirtyQueueConfig),
 	}
+	return scanner
+}
+
+// Only the scanner worker creates the feed. Even an empty FSEvents replay
+// channel reserves over 1 MiB, so wait for a root or a pre-scan snapshot.
+func (s *Scanner) ensureChangeFeed() {
+	if s.changeFeed != nil {
+		return
+	}
+	s.changeFeed = newPlatformChangeFeed()
+	if setter, ok := s.changeFeed.(DirectoryWatchFilterSetter); ok {
+		setter.SetDirectoryWatchFilter(s.shouldWatchDirectory)
+	}
+}
+
+// shouldWatchDirectory keeps per-directory watch budgets for indexed trees.
+// It uses the change-event policy because it is built for hot-path calls,
+// unlike traversal contexts that may load ignore files for each directory.
+func (s *Scanner) shouldWatchDirectory(root RootRecord, directory string) bool {
+	if shouldSkipSystemPathForRoot(root, directory, true) {
+		return false
+	}
+	return s.shouldProcessChange(root, ChangeSignal{
+		Kind:          ChangeSignalKindDirtyPath,
+		SemanticKind:  ChangeSemanticKindCreate,
+		RootID:        root.ID,
+		Path:          directory,
+		PathIsDir:     true,
+		PathTypeKnown: true,
+	})
 }
 
 func (s *Scanner) SetStateChangeHandler(handler func(ctx context.Context)) {
@@ -157,24 +192,25 @@ func (s *Scanner) getContentHook() ContentHook {
 }
 
 func (s *Scanner) Start(ctx context.Context) {
-	s.wg.Add(1)
-	util.Go(ctx, "filesearch change feed loop", func() {
-		defer s.wg.Done()
-		s.changeFeedLoop(ctx)
+	// Start the consumer before the first Refresh can replay native events.
+	s.startChangeFeedLoop = sync.OnceFunc(func() {
+		s.wg.Add(1)
+		util.Go(ctx, "filesearch change feed loop", func() {
+			defer s.wg.Done()
+			s.changeFeedLoop(ctx)
+		})
 	})
 
 	s.wg.Add(1)
 	util.Go(ctx, "filesearch scan loop", func() {
 		defer s.wg.Done()
 		util.GetLogger().Info(ctx, "filesearch scanner started")
-		if err := s.db.EnsureForegroundEntryIndexes(ctx); err != nil {
-			util.GetLogger().Warn(ctx, "filesearch failed to recover foreground entry indexes: "+err.Error())
-		}
-		s.startupRestore(ctx)
-		s.buildMaintenanceEntryIndexesAsync(util.NewTraceContext(), false)
+		restoreCtx, cancelRestore := s.stopAwareContext(ctx)
+		s.startupRestore(restoreCtx)
+		cancelRestore()
 
-		ftsOptimizeTimer := time.NewTimer(defaultFTSOptimizeInterval)
-		defer ftsOptimizeTimer.Stop()
+		columnMaintenanceTimer := time.NewTimer(defaultColumnMaintenanceInterval)
+		defer columnMaintenanceTimer.Stop()
 
 		dirtyTimer := time.NewTimer(time.Hour)
 		if !dirtyTimer.Stop() {
@@ -184,18 +220,21 @@ func (s *Scanner) Start(ctx context.Context) {
 
 		for {
 			select {
-			case <-ftsOptimizeTimer.C:
-				// Optimization: FTS optimize is global table maintenance, not a
-				// correctness step for each file change. Running it on a fixed
-				// 12-hour cadence keeps segment compaction available without making
-				// every incremental root finalize pay for all four FTS tables.
-				optimizeCtx := util.NewTraceContext()
-				if err := s.db.OptimizeFTSTables(optimizeCtx); err != nil {
-					util.GetLogger().Warn(optimizeCtx, "filesearch scheduled FTS optimize failed: "+err.Error())
+			case <-columnMaintenanceTimer.C:
+				// Maintenance runs on the existing scanner worker. Small overlays
+				// are left alone; no helper or competing build goroutine is needed.
+				optimizeCtx, cancelOptimize := s.stopAwareContext(util.NewTraceContext())
+				if err := s.db.compactColumns(optimizeCtx); err != nil {
+					util.GetLogger().Warn(optimizeCtx, "filesearch column compaction failed: "+diagnostic.ErrorKind(err))
 				}
-				ftsOptimizeTimer.Reset(defaultFTSOptimizeInterval)
+				cancelOptimize()
+				columnMaintenanceTimer.Reset(defaultColumnMaintenanceInterval)
+			case <-s.wakeCh:
+				wakeCtx, cancelWake := s.stopAwareContext(util.NewTraceContext())
+				s.refreshChangeFeed(wakeCtx)
+				cancelWake()
 			case request := <-s.requestCh:
-				rescanCtx := contextWithTraceID(util.NewTraceContext(), request.TraceID)
+				rescanCtx, cancelRescan := s.stopAwareContext(contextWithTraceID(util.NewTraceContext(), request.TraceID))
 				util.GetLogger().Info(rescanCtx, fmt.Sprintf("filesearch full rescan triggered: reason=%s", request.Reason))
 				s.resetDirtyQueueWithReason(rescanCtx, "full_rescan")
 				if request.ResetIndex {
@@ -205,19 +244,25 @@ func (s *Scanner) Start(ctx context.Context) {
 					// scan and briefly repopulate rows that the user asked to drop.
 					if err := s.db.ResetIndex(rescanCtx); err != nil {
 						request.completeReset(err)
-						util.GetLogger().Warn(rescanCtx, "filesearch failed to reset index: "+err.Error())
+						util.GetLogger().Warn(rescanCtx, "filesearch failed to reset index: "+diagnostic.ErrorKind(err))
+						cancelRescan()
 						continue
 					}
 					request.completeReset(nil)
 				}
 				s.scanAllRootsWithReason(rescanCtx, request.Reason)
+				s.flushPendingRescan(rescanCtx)
+				cancelRescan()
 			case <-s.dirtyCh:
 				s.resetDirtyTimer(dirtyTimer)
 			case <-dirtyTimer.C:
-				if err := s.processDirtyQueue(util.NewTraceContext(), time.Now()); err != nil {
-					util.GetLogger().Warn(ctx, "filesearch failed to process dirty queue: "+err.Error())
+				dirtyCtx, cancelDirty := s.stopAwareContext(util.NewTraceContext())
+				err := s.processDirtyQueue(dirtyCtx, time.Now())
+				cancelDirty()
+				if err != nil {
+					util.GetLogger().Warn(ctx, "filesearch failed to process dirty queue: "+diagnostic.ErrorKind(err))
 				}
-				if pendingRootCount, pendingPathCount := s.pendingDirtyCounts(); pendingRootCount > 0 || pendingPathCount > 0 {
+				if pendingRootCount, pendingPathCount := s.pendingDirtyCounts(); pendingRootCount > 0 || pendingPathCount > 0 || !s.nextHistoryRecoveryAt().IsZero() {
 					s.resetDirtyTimer(dirtyTimer)
 				}
 			case <-s.stopCh:
@@ -238,7 +283,21 @@ func (request scanRequest) completeReset(err error) {
 func (s *Scanner) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
+		s.stopCancel()
 	})
+}
+
+// stopAwareContext derives a scan-loop work context that is cancelled when the
+// scanner stops. The loop only observes stopCh between work items, and a single
+// item on a large root (a "/" reconcile) could run for many minutes, leaving manual "Index Files" stuck
+// at "0 files" while RebuildIndex waited in StopAndWait.
+func (s *Scanner) stopAwareContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	workCtx, cancel := context.WithCancel(ctx)
+	stopWatch := context.AfterFunc(s.stopCtx, cancel)
+	return workCtx, func() {
+		stopWatch()
+		cancel()
+	}
 }
 
 func (s *Scanner) StopAndWait() {
@@ -263,6 +322,29 @@ func (s *Scanner) RequestRescan(ctx context.Context) {
 	case s.requestCh <- scanRequest{Reason: "request", TraceID: traceID}:
 		util.GetLogger().Debug(contextWithTraceID(ctx, traceID), "filesearch rescan requested")
 	default:
+		// Bug fix: requestCh holds one request. A root change that arrives while
+		// that slot is full or a scan is already running used to be dropped, so
+		// the new root stayed Preparing and never became searchable. Remember
+		// the coalesced request and run another pass after in-flight work.
+		s.pendingRescan.Store(true)
+		util.GetLogger().Debug(contextWithTraceID(ctx, traceID), "filesearch rescan request coalesced")
+	}
+}
+
+func (s *Scanner) flushPendingRescan(ctx context.Context) {
+	if s == nil || !s.pendingRescan.Swap(false) {
+		return
+	}
+
+	// Re-queue on the scanner loop instead of scanning inline. The request
+	// slot was just consumed, so this follow-up is serialized with dirty
+	// flushes and cannot start a nested full scan.
+	traceID := util.GetContextTraceId(ctx)
+	select {
+	case s.requestCh <- scanRequest{Reason: "pending_rescan", TraceID: traceID}:
+		util.GetLogger().Debug(contextWithTraceID(ctx, traceID), "filesearch coalesced rescan queued")
+	default:
+		s.pendingRescan.Store(true)
 	}
 }
 
@@ -295,14 +377,11 @@ func (s *Scanner) RequestResetRescan(ctx context.Context) error {
 	}
 }
 
-func (s *Scanner) scanAllRoots(ctx context.Context) {
-	s.scanAllRootsWithReason(ctx, "unspecified")
-}
-
 func (s *Scanner) scanAllRootsWithReason(ctx context.Context, reason string) {
 	s.runningMu.Lock()
 	if s.scanRunning {
 		s.runningMu.Unlock()
+		s.pendingRescan.Store(true)
 		util.GetLogger().Debug(ctx, fmt.Sprintf("filesearch scan cycle skipped: reason=%s active=true", reason))
 		return
 	}
@@ -315,9 +394,9 @@ func (s *Scanner) scanAllRootsWithReason(ctx context.Context, reason string) {
 		s.runningMu.Unlock()
 	}()
 
-	roots, err := s.listPolicyAllowedRoots(ctx)
+	roots, err := s.listRoots(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to load roots: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to load roots: "+diagnostic.ErrorKind(err))
 		return
 	}
 	util.GetLogger().Info(ctx, fmt.Sprintf("filesearch scan cycle started: reason=%s roots=%d", reason, len(roots)))
@@ -328,7 +407,7 @@ func (s *Scanner) scanAllRootsWithReason(ctx context.Context, reason string) {
 	}
 
 	if err := s.executePlannedRun(ctx, RunKindFull, reason, roots, nil); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch full run failed: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch full run failed: "+diagnostic.ErrorKind(err))
 		return
 	}
 
@@ -342,31 +421,39 @@ func (s *Scanner) scanAllRootsWithReason(ctx context.Context, reason string) {
 		util.Go(snapshotCtx, "filesearch full scan diagnostic snapshot", func() {
 			snapshot, err := s.db.SearchIndexSnapshot(snapshotCtx)
 			if err != nil {
-				util.GetLogger().Warn(snapshotCtx, "filesearch failed to capture sqlite snapshot after full scan: "+err.Error())
+				util.GetLogger().Warn(snapshotCtx, "filesearch failed to capture sqlite snapshot after full scan: "+diagnostic.ErrorKind(err))
 				return
 			}
-			logSQLiteIndexSnapshot(snapshotCtx, "full_scan_complete", snapshot, true)
+			logColumnIndexSnapshot(snapshotCtx, "full_scan_complete", snapshot, true)
 		})
 	}
 }
 
 func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason string, roots []RootRecord, batches []ReconcileBatch) error {
 	totalStartedAt := util.GetSystemTimestamp()
-	allRoots := roots
-	if s != nil && s.db != nil {
-		var err error
-		allRoots, err = s.listPolicyAllowedRoots(ctx)
-		if err != nil {
-			return err
+	stopHeartbeat := s.startRunHeartbeat(ctx, totalStartedAt)
+	defer stopHeartbeat()
+	roots = append([]RootRecord(nil), roots...)
+	for i := range roots {
+		if kind == RunKindFull {
+			// Capture before traversal: events arriving during the scan must
+			// remain replayable even if they have not reached the dirty queue.
+			roots[i] = s.captureRootFeedSnapshot(ctx, roots[i])
+		} else {
+			for _, batch := range batches {
+				if batch.RootID != roots[i].ID {
+					continue
+				}
+				if batch.Mode == ReconcileModeRoot {
+					roots[i] = s.captureRootFeedSnapshot(ctx, roots[i])
+				} else if roots[i].FeedState == RootFeedStateReady {
+					// A partial repair cannot acknowledge a previous history gap.
+					roots[i].FeedCursor = newerFSEventsCursor(roots[i].FeedCursor, batch.Cursor)
+				}
+			}
 		}
 	}
-	// Dynamic roots are hidden but still own entries under their promoted path.
-	// The production path must inject the same per-parent exclusions into both
-	// run preparation and snapshot execution; otherwise a parent reconcile can generate
-	// a batch that SQLite upserts back over the dynamic root's path ownership.
-	rootExclusions := buildDynamicRootExclusions(allRoots)
 	planner := NewRunPlanner(s.policy)
-	planner.SetRootExclusions(rootExclusions)
 	if s != nil && s.plannerBudgetOverride != nil {
 		planner.budget = *s.plannerBudgetOverride
 	}
@@ -404,7 +491,6 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 	logFilesearchRunPreparation(ctx, kind, util.GetSystemTimestamp()-preparationStartedAt, len(plan.RootPlans), len(plan.Jobs), plan.TotalWorkUnits)
 
 	snapshotBuilder := NewSnapshotBuilder(s.policy)
-	snapshotBuilder.SetRootExclusions(rootExclusions)
 	if s.plannerBudgetOverride != nil && s.plannerBudgetOverride.DirectFileBatchSize > 0 {
 		// Tests and local tuning already override the direct-files batch budget.
 		// Run preparation now keeps one direct-files job per directory, so this value
@@ -412,12 +498,7 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 		snapshotBuilder.SetDirectFileBatchSize(s.plannerBudgetOverride.DirectFileBatchSize)
 	}
 	executor := NewJobExecutor(snapshotBuilder)
-	executor.SetDirectFilesStreamFunc(func(runCtx context.Context, root RootRecord, job Job, snapshot *SnapshotBuilder, onProgress func(JobApplyStats)) (JobApplyStats, error) {
-		return s.db.ApplyDirectFilesJobStream(runCtx, root, job, snapshot, onProgress)
-	})
-	executor.SetSubtreeStreamFunc(func(runCtx context.Context, root RootRecord, job Job, snapshot *SnapshotBuilder, onProgress func(JobApplyStats)) (JobApplyStats, error) {
-		return s.db.ApplySubtreeJobStream(runCtx, root, job, snapshot, onProgress)
-	})
+	executor.SetJobStreamFunc(s.db.ApplyJobStream)
 	if kind == RunKindFull {
 		// Full runs are the only place where we deliberately coalesce multiple
 		// small subtree snapshots into one SQLite transaction. Incremental work
@@ -454,6 +535,7 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 			// "was this root empty?" answer across the whole run instead of issuing
 			// the same scope-level empty checks for every fresh subtree.
 			if err := s.db.prepareBulkSyncFullRunRoot(ctx, root.ID); err != nil {
+				_ = s.db.EndBulkSync(ctx)
 				return err
 			}
 		}
@@ -467,7 +549,7 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 		}
 		bulkFinalizeStartedAt := util.GetSystemTimestamp()
 		if err := s.db.EndBulkSync(ctx); err != nil {
-			util.GetLogger().Warn(ctx, "filesearch failed to finalize bulk sqlite search sync: "+err.Error())
+			util.GetLogger().Warn(ctx, "filesearch failed to finalize column build lifecycle: "+diagnostic.ErrorKind(err))
 			if runSucceeded {
 				// Bug fix: the saving-index snapshot is emitted before EndBulkSync
 				// starts. If SQLite finalization fails, clear that transient state so
@@ -478,12 +560,11 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 			}
 			return
 		}
-		// Full runs intentionally defer the global FTS rebuild until the facts
-		// settle, so log the boundary explicitly instead of hiding that cost in a
-		// generic "scan cycle completed" message.
-		logFilesearchSQLiteMaintenance(ctx, "bulk_finalize", string(kind), util.GetSystemTimestamp()-bulkFinalizeStartedAt, len(filesearchFTSTables))
+		// Root finalize jobs already published complete generations. Dropping any
+		// remaining builder here cannot expose a partially scanned root.
+
 		logFilesearchIndexPhase(ctx, "bulk_finalize", string(kind), util.GetSystemTimestamp()-bulkFinalizeStartedAt, map[string]any{
-			"fts_tables": len(filesearchFTSTables),
+			"roots": len(roots),
 		})
 		// Run preparation, execution, and deferred bulk finalize all belong to one
 		// user-visible full-index attempt. Record that outer elapsed time here,
@@ -493,7 +574,7 @@ func (s *Scanner) executePlannedRun(ctx context.Context, kind RunKind, reason st
 		logFilesearchFullIndexTotal(ctx, reason, elapsedMs, len(plan.RootPlans), len(plan.Jobs), plan.TotalWorkUnits)
 		if runSucceeded {
 			s.emitCompletedFullRunSummary(ctx, plan, elapsedMs)
-			s.buildMaintenanceEntryIndexesAsync(util.NewTraceContext(), true)
+			s.refreshChangeFeed(ctx)
 		}
 	}()
 
@@ -584,7 +665,7 @@ func (s *Scanner) emitCompletedFullRunSummary(ctx context.Context, plan RunPlan,
 			fileCount = countedFiles
 			entryCount = countedEntries
 		} else {
-			util.GetLogger().Warn(ctx, "filesearch failed to count completed full index: "+err.Error())
+			util.GetLogger().Warn(ctx, "filesearch failed to count completed full index: "+diagnostic.ErrorKind(err))
 		}
 		if fileCount <= 0 && entryCount <= 0 {
 			if snapshot, err := s.db.SearchIndexSnapshot(ctx); err == nil && snapshot.EntryCount > 0 {
@@ -597,7 +678,7 @@ func (s *Scanner) emitCompletedFullRunSummary(ctx context.Context, plan RunPlan,
 				fileCount = snapshot.FileCount
 				entryCount = snapshot.EntryCount
 			} else if err != nil {
-				util.GetLogger().Warn(ctx, "filesearch failed to snapshot completed full index count: "+err.Error())
+				util.GetLogger().Warn(ctx, "filesearch failed to snapshot completed full index count: "+diagnostic.ErrorKind(err))
 			}
 		}
 	}
@@ -606,7 +687,7 @@ func (s *Scanner) emitCompletedFullRunSummary(ctx context.Context, plan RunPlan,
 		// Persist the completed duration before the transient run snapshot is
 		// cleared. Settings reads this after GetStatus goes idle.
 		if err := s.db.SetLastFullIndexElapsedMs(ctx, elapsedMs); err != nil {
-			util.GetLogger().Warn(ctx, "filesearch failed to persist last full index duration: "+err.Error())
+			util.GetLogger().Warn(ctx, "filesearch failed to persist last full index duration: "+diagnostic.ErrorKind(err))
 		}
 	}
 
@@ -630,6 +711,15 @@ func (s *Scanner) emitCompletedFullRunSummary(ctx context.Context, plan RunPlan,
 	})
 	s.emitStateChange(ctx)
 	s.clearTransientRunState()
+}
+
+// nextFeedStateAfterSuccessfulReconcile keeps an unavailable feed unavailable;
+// any other root is caught up once its run is finalized.
+func nextFeedStateAfterSuccessfulReconcile(root RootRecord) RootFeedState {
+	if root.FeedState == RootFeedStateUnavailable {
+		return RootFeedStateUnavailable
+	}
+	return RootFeedStateReady
 }
 
 func (s *Scanner) applyRunJob(ctx context.Context, kind RunKind, root RootRecord, job Job, batch *SubtreeSnapshotBatch) error {
@@ -660,12 +750,15 @@ func (s *Scanner) applyRunJobInternal(ctx context.Context, kind RunKind, root Ro
 		if kind == RunKindFull {
 			root.LastFullScanAt = now
 		}
-		root.FeedState = nextFeedStateAfterSuccessfulReconcile(root)
+		// Scoped success does not close a known history gap. The root stays
+		// degraded until its history recovery relist has been applied.
+		if kind != RunKindIncremental || root.FeedState != RootFeedStateDegraded || !s.historyRecoveryOutstanding(root.ID) {
+			root.FeedState = nextFeedStateAfterSuccessfulReconcile(root)
+		}
 		root.LastError = nil
 		root.ProgressCurrent = RootProgressScale
 		root.ProgressTotal = RootProgressScale
 		root.Status = RootStatusIdle
-		root = s.captureRootFeedSnapshot(ctx, root)
 		root.UpdatedAt = util.GetSystemTimestamp()
 		if err := s.db.FinalizeRootRun(ctx, root); err != nil {
 			return err
@@ -675,6 +768,9 @@ func (s *Scanner) applyRunJobInternal(ctx context.Context, kind RunKind, root Ro
 		// complete root cache here so the next watcher signal does not fall back to
 		// SQLite after every successful incremental dirty flush.
 		s.upsertRootCache(root)
+		if feed, ok := s.changeFeed.(RootFeedAcknowledger); ok {
+			feed.AcknowledgeRoot(root)
+		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported run job kind %q", job.Kind)
@@ -833,7 +929,7 @@ func (s *Scanner) markRootPlanningError(ctx context.Context, root RootRecord, ca
 	}
 	root.UpdatedAt = util.GetSystemTimestamp()
 	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to persist root planning error: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to persist root planning error: "+diagnostic.ErrorKind(err))
 		return
 	}
 	s.emitStateChange(ctx)
@@ -895,118 +991,41 @@ func (s *Scanner) refreshChangeFeed(ctx context.Context) {
 	s.refreshChangeFeedWithRoots(ctx, nil)
 }
 
-// buildMaintenanceEntryIndexesAsync keeps maintenance-only SQLite indexes off
-// the user-visible full-index critical path.
-func (s *Scanner) buildMaintenanceEntryIndexesAsync(ctx context.Context, refreshChangeFeedAfter bool) {
-	if s == nil || s.db == nil {
-		return
-	}
-	util.Go(ctx, "filesearch build maintenance entry indexes", func() {
-		if err := s.db.BuildMaintenanceEntryIndexes(ctx); err != nil {
-			util.GetLogger().Warn(ctx, "filesearch failed to build maintenance entry indexes: "+err.Error())
-			return
-		}
-		if refreshChangeFeedAfter {
-			s.refreshChangeFeed(ctx)
-		}
-		select {
-		case s.dirtyCh <- struct{}{}:
-		default:
-		}
-	})
-}
-
 func (s *Scanner) refreshChangeFeedWithRoots(ctx context.Context, roots []RootRecord) {
 	if roots == nil {
 		var err error
-		roots, err = s.listPolicyAllowedRoots(ctx)
+		roots, err = s.listRoots(ctx)
 		if err != nil {
-			util.GetLogger().Warn(ctx, "filesearch failed to refresh change feed roots: "+err.Error())
+			util.GetLogger().Warn(ctx, "filesearch failed to refresh change feed roots: "+diagnostic.ErrorKind(err))
 			return
 		}
 	}
 
 	// Optimization: refresh is the one boundary where the scanner has a complete
-	// policy-pruned root snapshot. Replace the hot-path cache here rather than in
-	// listPolicyAllowedRoots, which is also used by planner/query paths.
+	// root snapshot. Replace the hot-path cache here rather than in listRoots,
+	// which is also used by planner/query paths.
 	s.replaceRootCache(roots)
-	if s.changeFeed == nil {
+	if len(roots) == 0 && s.changeFeed == nil {
 		return
+	}
+	s.ensureChangeFeed()
+	if s.startChangeFeedLoop != nil {
+		s.startChangeFeedLoop()
 	}
 
 	if err := s.changeFeed.Refresh(ctx, roots); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to refresh change feed: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to refresh change feed: "+diagnostic.ErrorKind(err))
 		return
 	}
 
 	util.GetLogger().Info(ctx, fmt.Sprintf("filesearch change feed refreshed: roots=%d mode=%s", len(roots), s.changeFeed.Mode()))
 }
 
-func (s *Scanner) listPolicyAllowedRoots(ctx context.Context) ([]RootRecord, error) {
+func (s *Scanner) listRoots(ctx context.Context) ([]RootRecord, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	roots, err := s.db.ListRoots(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s.prunePolicyRejectedDynamicRoots(ctx, roots)
-}
-
-func (s *Scanner) prunePolicyRejectedDynamicRoots(ctx context.Context, roots []RootRecord) ([]RootRecord, error) {
-	if len(roots) == 0 {
-		return roots, nil
-	}
-
-	rootsByID := make(map[string]RootRecord, len(roots))
-	for _, root := range roots {
-		rootsByID[root.ID] = root
-	}
-
-	kept := make([]RootRecord, 0, len(roots))
-	prunedPaths := make([]string, 0)
-	for _, root := range roots {
-		if root.Kind != RootKindDynamic {
-			kept = append(kept, root)
-			continue
-		}
-		parentRoot, ok := rootsByID[root.DynamicParentRootID]
-		if !ok {
-			kept = append(kept, root)
-			continue
-		}
-		allowedByPolicy := !shouldSkipSystemPathForRoot(parentRoot, root.Path, true)
-		if allowedByPolicy {
-			allowedByPolicy = s.shouldProcessChange(parentRoot, ChangeSignal{
-				Kind:          ChangeSignalKindDirtyPath,
-				RootID:        parentRoot.ID,
-				Path:          root.Path,
-				PathIsDir:     true,
-				PathTypeKnown: true,
-			})
-		}
-		if allowedByPolicy {
-			kept = append(kept, root)
-			continue
-		}
-
-		// Bug fix: system pruning and ignore-rule changes must also retire dynamic
-		// roots persisted before the policy existed. Deleting the dynamic root drops
-		// its indexed rows instead of moving them back to a parent that now excludes it.
-		if err := s.db.DeleteRoot(ctx, root.ID); err != nil {
-			return nil, err
-		}
-		prunedPaths = append(prunedPaths, root.Path)
-	}
-
-	if len(prunedPaths) > 0 {
-		util.GetLogger().Info(ctx, fmt.Sprintf(
-			"filesearch pruned policy-rejected dynamic roots: count=%d paths=%s",
-			len(prunedPaths),
-			summarizeLogPaths(prunedPaths),
-		))
-	}
-	return kept, nil
+	return s.db.ListRoots(ctx)
 }
 
 func (s *Scanner) changeFeedLoop(ctx context.Context) {
@@ -1032,18 +1051,8 @@ func (s *Scanner) closeChangeFeed() {
 		return
 	}
 	if err := s.changeFeed.Close(); err != nil {
-		util.GetLogger().Warn(context.Background(), "filesearch failed to close change feed: "+err.Error())
+		util.GetLogger().Warn(context.Background(), "filesearch failed to close change feed: "+diagnostic.ErrorKind(err))
 	}
-}
-
-func (s *Scanner) GetTransientRootState() (TransientRootState, bool) {
-	s.transientRootMu.RLock()
-	defer s.transientRootMu.RUnlock()
-	if s.transientRootState == nil {
-		return TransientRootState{}, false
-	}
-
-	return *s.transientRootState, true
 }
 
 func (s *Scanner) GetTransientRunState() (StatusSnapshot, bool) {
@@ -1079,482 +1088,10 @@ func (s *Scanner) clearTransientRunState() {
 	s.transientRunMu.Unlock()
 }
 
-func (s *Scanner) setTransientRootState(state TransientRootState) {
-	stateCopy := state
-	s.transientRootMu.Lock()
-	s.transientRootState = &stateCopy
-	s.transientRootMu.Unlock()
-}
-
-func (s *Scanner) clearTransientRootState(rootID string) {
-	s.transientRootMu.Lock()
-	defer s.transientRootMu.Unlock()
-	if s.transientRootState == nil {
-		return
-	}
-	if rootID == "" || s.transientRootState.Root.ID == rootID {
-		s.transientRootState = nil
-	}
-}
-
-func (s *Scanner) setTransientSyncState(state TransientSyncState) {
-	stateCopy := state
+func (s *Scanner) clearTransientSyncState() {
 	s.transientSyncMu.Lock()
-	s.transientSyncState = &stateCopy
+	s.transientSyncState = nil
 	s.transientSyncMu.Unlock()
-}
-
-func (s *Scanner) updateTransientSyncProgress(rootID string, progress ReconcileProgress) bool {
-	s.transientSyncMu.Lock()
-	defer s.transientSyncMu.Unlock()
-
-	if s.transientSyncState == nil || s.transientSyncState.Root.ID != rootID {
-		return false
-	}
-
-	// Reconcile used to leave the active root in "syncing" until the whole batch
-	// finished, even after SQLite had started the expensive write phase. Mirror
-	// the DB progress into the transient root state so toolbar/status consumers can
-	// show actual write progress instead of a misleading pending-roots counter.
-	switch progress.Stage {
-	case ReplaceEntriesStageWriting:
-		s.transientSyncState.Root.Status = RootStatusWriting
-		s.transientSyncState.Root.ProgressCurrent = progress.Current
-		s.transientSyncState.Root.ProgressTotal = progress.Total
-	case ReplaceEntriesStageFinalizing:
-		s.transientSyncState.Root.Status = RootStatusFinalizing
-		s.transientSyncState.Root.ProgressCurrent = progress.Current
-		s.transientSyncState.Root.ProgressTotal = progress.Total
-	default:
-		s.transientSyncState.Root.Status = RootStatusSyncing
-		if progress.Total > 0 {
-			s.transientSyncState.Root.ProgressTotal = progress.Total
-		}
-	}
-	s.transientSyncState.Root.UpdatedAt = util.GetSystemTimestamp()
-	return true
-}
-
-func (s *Scanner) clearTransientSyncState(rootID string) {
-	s.transientSyncMu.Lock()
-	defer s.transientSyncMu.Unlock()
-	if s.transientSyncState == nil {
-		return
-	}
-	if rootID == "" || s.transientSyncState.Root.ID == rootID {
-		s.transientSyncState = nil
-	}
-}
-
-func (s *Scanner) scanRoot(ctx context.Context, root RootRecord, rootIndex int, rootTotal int) {
-	startTime := util.GetSystemTimestamp()
-	util.GetLogger().Info(ctx, fmt.Sprintf(
-		"filesearch scanning root: index=%d/%d path=%s kind=%s feed_type=%s feed_state=%s",
-		rootIndex,
-		rootTotal,
-		root.Path,
-		root.Kind,
-		root.FeedType,
-		root.FeedState,
-	))
-	s.clearTransientRootState(root.ID)
-	if root.FeedType == "" {
-		root.FeedType = RootFeedTypeFallback
-	}
-	if root.FeedState == "" {
-		root.FeedState = RootFeedStateReady
-	}
-	root.Status = RootStatusPreparing
-	root.ProgressCurrent = 0
-	root.ProgressTotal = 0
-	root.LastError = nil
-	root.UpdatedAt = util.GetSystemTimestamp()
-	_ = s.db.UpdateRootState(ctx, root)
-	s.setTransientRootState(TransientRootState{
-		Root:            root,
-		RootIndex:       rootIndex,
-		RootTotal:       rootTotal,
-		DiscoveredCount: 1,
-		DirectoryIndex:  0,
-		DirectoryTotal:  1,
-		ItemCurrent:     0,
-		ItemTotal:       0,
-	})
-	s.emitStateChange(ctx)
-
-	plan, err := s.buildScanPlan(ctx, root, rootIndex, rootTotal)
-	if err != nil {
-		root.Status = RootStatusError
-		errMessage := err.Error()
-		root.LastError = &errMessage
-		root.UpdatedAt = util.GetSystemTimestamp()
-		_ = s.db.UpdateRootState(ctx, root)
-		s.emitStateChange(ctx)
-		util.GetLogger().Warn(ctx, "filesearch failed to scan root "+root.Path+": "+err.Error())
-		return
-	}
-
-	root.Status = RootStatusScanning
-	root.ProgressCurrent = 0
-	root.ProgressTotal = plan.TotalItems
-	root.UpdatedAt = util.GetSystemTimestamp()
-	_ = s.db.UpdateRootState(ctx, root)
-	s.setTransientRootState(TransientRootState{
-		Root:            root,
-		RootIndex:       rootIndex,
-		RootTotal:       rootTotal,
-		DiscoveredCount: 1,
-		DirectoryIndex:  0,
-		DirectoryTotal:  plan.DirectoryTotal,
-		ItemCurrent:     0,
-		ItemTotal:       plan.TotalItems,
-	})
-	s.emitStateChange(ctx)
-
-	entries, err := s.collectEntries(ctx, root, plan, rootIndex, rootTotal)
-	if err != nil {
-		root.Status = RootStatusError
-		errMessage := err.Error()
-		root.LastError = &errMessage
-		root.UpdatedAt = util.GetSystemTimestamp()
-		_ = s.db.UpdateRootState(ctx, root)
-		s.clearTransientRootState(root.ID)
-		s.emitStateChange(ctx)
-		util.GetLogger().Warn(ctx, "filesearch failed to collect entries for root "+root.Path+": "+err.Error())
-		return
-	}
-
-	s.setTransientRootState(TransientRootState{
-		Root: RootRecord{
-			ID:              root.ID,
-			Path:            root.Path,
-			Kind:            root.Kind,
-			Status:          RootStatusFinalizing,
-			FeedType:        root.FeedType,
-			FeedCursor:      root.FeedCursor,
-			FeedState:       root.FeedState,
-			LastReconcileAt: root.LastReconcileAt,
-			LastFullScanAt:  root.LastFullScanAt,
-			ProgressCurrent: 0,
-			ProgressTotal:   0,
-			LastError:       nil,
-			CreatedAt:       root.CreatedAt,
-			UpdatedAt:       util.GetSystemTimestamp(),
-		},
-		RootIndex:       rootIndex,
-		RootTotal:       rootTotal,
-		DiscoveredCount: int64(len(entries)),
-		DirectoryIndex:  plan.DirectoryTotal,
-		DirectoryTotal:  plan.DirectoryTotal,
-		ItemCurrent:     plan.TotalItems,
-		ItemTotal:       plan.TotalItems,
-	})
-	s.emitStateChange(ctx)
-
-	scanTimestamp := util.GetSystemTimestamp()
-	directories := buildDirectorySnapshotRecords(root, plan, scanTimestamp)
-	if err := s.db.ReplaceRootSnapshot(ctx, root, directories, entries, func(progress ReplaceEntriesProgress) {
-		nextRoot := RootRecord{
-			ID:              root.ID,
-			Path:            root.Path,
-			Kind:            root.Kind,
-			Status:          RootStatusFinalizing,
-			FeedType:        root.FeedType,
-			FeedCursor:      root.FeedCursor,
-			FeedState:       root.FeedState,
-			LastReconcileAt: root.LastReconcileAt,
-			LastFullScanAt:  root.LastFullScanAt,
-			ProgressCurrent: 0,
-			ProgressTotal:   0,
-			LastError:       nil,
-			CreatedAt:       root.CreatedAt,
-			UpdatedAt:       util.GetSystemTimestamp(),
-		}
-
-		if progress.Stage == ReplaceEntriesStageWriting {
-			nextRoot.Status = RootStatusWriting
-			nextRoot.ProgressCurrent = progress.Current
-			nextRoot.ProgressTotal = progress.Total
-		}
-
-		s.setTransientRootState(TransientRootState{
-			Root:            nextRoot,
-			RootIndex:       rootIndex,
-			RootTotal:       rootTotal,
-			DiscoveredCount: int64(len(entries)),
-			DirectoryIndex:  plan.DirectoryTotal,
-			DirectoryTotal:  plan.DirectoryTotal,
-			ItemCurrent:     plan.TotalItems,
-			ItemTotal:       plan.TotalItems,
-		})
-		s.emitStateChange(ctx)
-	}); err != nil {
-		root.Status = RootStatusError
-		errMessage := err.Error()
-		root.LastError = &errMessage
-		root.UpdatedAt = util.GetSystemTimestamp()
-		_ = s.db.UpdateRootState(ctx, root)
-		s.clearTransientRootState(root.ID)
-		s.emitStateChange(ctx)
-		util.GetLogger().Warn(ctx, "filesearch failed to replace entries for root "+root.Path+": "+err.Error())
-		return
-	}
-
-	root.LastReconcileAt = scanTimestamp
-	root.LastFullScanAt = scanTimestamp
-	root.Status = RootStatusFinalizing
-	root.ProgressCurrent = RootProgressScale
-	root.ProgressTotal = RootProgressScale
-	root.LastError = nil
-	root.FeedState = RootFeedStateReady
-	root = s.captureRootFeedSnapshot(ctx, root)
-	root.UpdatedAt = util.GetSystemTimestamp()
-	_ = s.db.UpdateRootState(ctx, root)
-	s.refreshChangeFeed(ctx)
-	root.Status = RootStatusIdle
-	root.UpdatedAt = util.GetSystemTimestamp()
-	_ = s.db.UpdateRootState(ctx, root)
-	s.clearTransientRootState(root.ID)
-	s.emitStateChange(ctx)
-	util.GetLogger().Info(ctx, fmt.Sprintf(
-		"filesearch scanned root: index=%d/%d path=%s entries=%d cost=%dms",
-		rootIndex,
-		rootTotal,
-		root.Path,
-		len(entries),
-		util.GetSystemTimestamp()-startTime,
-	))
-}
-
-func (s *Scanner) buildScanPlan(ctx context.Context, root RootRecord, rootIndex int, rootTotal int) (scanPlan, error) {
-	rootPath := filepath.Clean(root.Path)
-	if _, err := os.Stat(rootPath); err != nil {
-		return scanPlan{}, err
-	}
-
-	queue := []scanState{{
-		path:   rootPath,
-		policy: s.policy.newTraversalContext(root, rootPath),
-	}}
-	plannedDirectories := make([]plannedDirectory, 0, 64)
-	discoveredDirectories := 1
-	processedDirectories := 0
-	totalItems := int64(1)
-	lastProgressUpdateAt := time.Now()
-
-	for len(queue) > 0 {
-		select {
-		case <-ctx.Done():
-			return scanPlan{}, ctx.Err()
-		default:
-		}
-
-		state := queue[0]
-		queue = queue[1:]
-
-		dirEntries, readErr := os.ReadDir(state.path)
-		if readErr != nil {
-			processedDirectories++
-			s.updatePlanningProgress(ctx, root, rootIndex, rootTotal, processedDirectories, discoveredDirectories)
-			if state.path == rootPath {
-				return scanPlan{}, fmt.Errorf("failed to read root directory %s: %w", state.path, readErr)
-			}
-			util.GetLogger().Warn(ctx, "filesearch skipped unreadable directory "+state.path+": "+readErr.Error())
-			continue
-		}
-
-		plannedDirectories = append(plannedDirectories, plannedDirectory{
-			path:       state.path,
-			childCount: len(dirEntries),
-			policy:     state.policy,
-		})
-		totalItems += int64(len(dirEntries))
-		processedDirectories++
-
-		for _, dirEntry := range dirEntries {
-			fullPath := filepath.Join(state.path, dirEntry.Name())
-			isDir := dirEntry.IsDir()
-			if shouldSkipSystemPathForRoot(root, fullPath, isDir) {
-				continue
-			}
-			if !state.policy.ShouldIndexPath(fullPath, isDir) {
-				continue
-			}
-
-			if isDir {
-				// Optimization: the legacy scanner path now carries traversal policy
-				// state like the run planner. The older per-path policy callback kept
-				// this fallback path on the expensive ancestor-rebuild matcher.
-				queue = append(queue, scanState{
-					path:   fullPath,
-					policy: state.policy.Descend(fullPath),
-				})
-				discoveredDirectories++
-			}
-		}
-
-		if processedDirectories%progressBatchSize == 0 || time.Since(lastProgressUpdateAt) >= progressUpdateGap {
-			s.updatePlanningProgress(ctx, root, rootIndex, rootTotal, processedDirectories, discoveredDirectories)
-			lastProgressUpdateAt = time.Now()
-		}
-	}
-
-	s.updatePlanningProgress(ctx, root, rootIndex, rootTotal, processedDirectories, discoveredDirectories)
-
-	return scanPlan{
-		directories:    plannedDirectories,
-		DirectoryTotal: len(plannedDirectories),
-		TotalItems:     totalItems,
-	}, nil
-}
-
-func (s *Scanner) collectEntries(ctx context.Context, root RootRecord, plan scanPlan, rootIndex int, rootTotal int) ([]EntryRecord, error) {
-	rootPath := filepath.Clean(root.Path)
-	rootInfo, err := os.Stat(rootPath)
-	if err != nil {
-		return nil, err
-	}
-
-	entries := []EntryRecord{newEntryRecord(root, rootPath, rootInfo)}
-	processedItems := int64(1)
-	lastReportedItems := int64(0)
-	lastProgressUpdateAt := time.Now()
-
-	if len(plan.directories) == 0 {
-		s.updateScanProgress(ctx, root, rootIndex, rootTotal, 0, 0, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, true)
-		return entries, nil
-	}
-
-	for directoryIndex, plannedDirectory := range plan.directories {
-		select {
-		case <-ctx.Done():
-			return entries, ctx.Err()
-		default:
-		}
-
-		dirEntries, readErr := os.ReadDir(plannedDirectory.path)
-		if readErr != nil {
-			processedItems += int64(plannedDirectory.childCount)
-			s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, true)
-			if plannedDirectory.path == rootPath {
-				return nil, fmt.Errorf("failed to read root directory %s: %w", plannedDirectory.path, readErr)
-			}
-			util.GetLogger().Warn(ctx, "filesearch skipped unreadable directory "+plannedDirectory.path+": "+readErr.Error())
-			continue
-		}
-
-		count := 0
-		for _, dirEntry := range dirEntries {
-			fullPath := filepath.Join(plannedDirectory.path, dirEntry.Name())
-			info, infoErr := dirEntry.Info()
-			if infoErr != nil {
-				processedItems++
-				count++
-				if count%progressBatchSize == 0 || time.Since(lastProgressUpdateAt) >= progressUpdateGap {
-					s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, false)
-					lastProgressUpdateAt = time.Now()
-				}
-				continue
-			}
-
-			isDir := info.IsDir()
-			if shouldSkipSystemPathForRoot(root, fullPath, isDir) {
-				processedItems++
-				count++
-				if count%progressBatchSize == 0 || time.Since(lastProgressUpdateAt) >= progressUpdateGap {
-					s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, false)
-					lastProgressUpdateAt = time.Now()
-				}
-				continue
-			}
-			if !plannedDirectory.policy.ShouldIndexPath(fullPath, isDir) {
-				processedItems++
-				count++
-				if count%progressBatchSize == 0 || time.Since(lastProgressUpdateAt) >= progressUpdateGap {
-					s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, false)
-					lastProgressUpdateAt = time.Now()
-				}
-				continue
-			}
-
-			entries = append(entries, newEntryRecord(root, fullPath, info))
-			count++
-			processedItems++
-			if count%progressBatchSize == 0 || time.Since(lastProgressUpdateAt) >= progressUpdateGap {
-				s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, false)
-				lastProgressUpdateAt = time.Now()
-				time.Sleep(2 * time.Millisecond)
-			}
-		}
-
-		s.updateScanProgress(ctx, root, rootIndex, rootTotal, directoryIndex+1, plan.DirectoryTotal, int64(len(entries)), processedItems, plan.TotalItems, &lastReportedItems, true)
-	}
-
-	return entries, nil
-}
-
-func (s *Scanner) updatePlanningProgress(
-	ctx context.Context,
-	root RootRecord,
-	rootIndex int,
-	rootTotal int,
-	processedDirectories int,
-	discoveredDirectories int,
-) {
-	s.setTransientRootState(TransientRootState{
-		Root:            root,
-		RootIndex:       rootIndex,
-		RootTotal:       rootTotal,
-		DiscoveredCount: int64(discoveredDirectories),
-		DirectoryIndex:  processedDirectories,
-		DirectoryTotal:  discoveredDirectories,
-		ItemCurrent:     0,
-		ItemTotal:       0,
-	})
-	s.emitStateChange(ctx)
-}
-
-func (s *Scanner) updateScanProgress(
-	ctx context.Context,
-	root RootRecord,
-	rootIndex int,
-	rootTotal int,
-	directoryIndex int,
-	directoryTotal int,
-	discoveredCount int64,
-	currentItems int64,
-	totalItems int64,
-	lastReportedProgress *int64,
-	force bool,
-) {
-	if totalItems <= 0 {
-		totalItems = 1
-	}
-	if currentItems < 0 {
-		currentItems = 0
-	}
-	if currentItems > totalItems {
-		currentItems = totalItems
-	}
-	if !force && currentItems <= *lastReportedProgress {
-		return
-	}
-
-	*lastReportedProgress = currentItems
-	root.ProgressCurrent = currentItems
-	root.ProgressTotal = totalItems
-	root.UpdatedAt = util.GetSystemTimestamp()
-	s.setTransientRootState(TransientRootState{
-		Root:            root,
-		RootIndex:       rootIndex,
-		RootTotal:       rootTotal,
-		DiscoveredCount: discoveredCount,
-		DirectoryIndex:  directoryIndex,
-		DirectoryTotal:  directoryTotal,
-		ItemCurrent:     currentItems,
-		ItemTotal:       totalItems,
-	})
-	s.emitStateChange(ctx)
 }
 
 func (s *Scanner) emitStateChange(ctx context.Context) {
@@ -1564,7 +1101,7 @@ func (s *Scanner) emitStateChange(ctx context.Context) {
 }
 
 func (s *Scanner) shouldProcessChange(root RootRecord, signal ChangeSignal) bool {
-	if signal.Kind == ChangeSignalKindRequiresRootReconcile || signal.Kind == ChangeSignalKindFeedUnavailable {
+	if signal.Kind == ChangeSignalKindHistoryLost || signal.Kind == ChangeSignalKindFeedUnavailable {
 		return true
 	}
 	if s.policy != nil && !s.policy.shouldProcessChange(root, signal) {
@@ -1582,10 +1119,6 @@ func (s *Scanner) shouldProcessChange(root RootRecord, signal ChangeSignal) bool
 		return true
 	}
 	return true
-}
-
-func (s *Scanner) enqueueDirty(signal DirtySignal) {
-	s.enqueueDirtyWithContext(context.Background(), signal)
 }
 
 func (s *Scanner) enqueueDirtyWithContext(ctx context.Context, signal DirtySignal) {
@@ -1619,106 +1152,26 @@ func (s *Scanner) enqueueDirtyWithContext(ctx context.Context, signal DirtySigna
 	}
 }
 
-func (s *Scanner) enqueueAllRootsDirty(ctx context.Context) {
-	s.enqueueAllRootsDirtyWithReason(ctx, "unspecified")
-}
-
-func (s *Scanner) enqueueAllRootsDirtyWithReason(ctx context.Context, reason string) {
-	roots, err := s.listPolicyAllowedRoots(ctx)
-	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to enqueue dirty roots: "+err.Error())
-		return
-	}
-
-	rootPaths := make([]string, 0, len(roots))
-	for _, root := range roots {
-		rootPaths = append(rootPaths, root.Path)
-	}
-	util.GetLogger().Info(ctx, fmt.Sprintf(
-		"filesearch queued full root reconcile: reason=%s roots=%d",
-		reason,
-		len(roots),
-	))
-	if len(rootPaths) > 0 {
-		util.GetLogger().Debug(ctx, fmt.Sprintf(
-			"filesearch queued full root reconcile roots: reason=%s paths=%s",
-			reason,
-			summarizeLogPaths(rootPaths),
-		))
-	}
-
-	for _, root := range roots {
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        root.ID,
-			Path:          root.Path,
-			PathIsDir:     true,
-			PathTypeKnown: true,
-		})
-	}
-}
-
-func (s *Scanner) enqueueDirtyForPath(ctx context.Context, path string) bool {
-	root, ok := s.findRootForPath(ctx, path)
-	if !ok {
-		return false
-	}
-
-	cleanPath := filepath.Clean(path)
-	cleanRootPath := filepath.Clean(root.Path)
-	// Bug fix: manual dirty routing must not be the one path that follows a
-	// symlink-to-directory into a subtree scan. Use the same Lstat-first type
-	// helper as watcher feeds so symlink entries stay direct file-like deltas.
-	pathIsDir, pathTypeKnown := statPathType(cleanPath)
-
-	kind := DirtySignalKindPath
-	if cleanPath == cleanRootPath {
-		kind = DirtySignalKindRoot
-	} else if filepath.Dir(cleanPath) == cleanRootPath && !pathTypeKnown {
-		// Manual dirty-path routing has no create/remove semantic attached. If a
-		// missing direct child might have been a deleted directory, root scope is
-		// the smallest safe boundary that can prune unknown recursive rows.
-		kind = DirtySignalKindRoot
-	}
-
-	s.enqueueDirtyWithContext(ctx, DirtySignal{
-		Kind:          kind,
-		SemanticKind:  ChangeSemanticKindUnknown,
-		RootID:        root.ID,
-		Path:          cleanPath,
-		PathIsDir:     pathIsDir,
-		PathTypeKnown: pathTypeKnown,
-	})
-	return true
-}
-
 func (s *Scanner) processDirtyQueue(ctx context.Context, now time.Time) error {
 	if s.dirtyQueue == nil {
 		return nil
 	}
-	if s.db != nil {
-		ready, err := s.db.EntryMaintenanceIndexesReady(ctx)
-		if err != nil {
-			return err
-		}
-		if !ready {
-			// Fresh full scans publish foreground search before maintenance indexes
-			// are rebuilt. Keep watcher signals queued until dirty diffs can use
-			// their scoped lookup indexes again.
-			return nil
-		}
-	}
 
-	rootDirectoryCounts, rootsByID, _, err := s.loadDirtyQueueContext(ctx)
+	rootsByID, err := s.loadRootsByID(ctx)
 	if err != nil {
 		return err
 	}
+
+	// Due history recoveries relist changed directories and queue their repair
+	// signals before the flush, so lost history is repaired by the same scoped
+	// incremental machinery as live events.
+	s.runDueHistoryRecoveries(ctx, now)
 
 	queuedRootCount, queuedPathCount := 0, 0
 	if fileSearchDiagnosticLoggingEnabled {
 		queuedRootCount, queuedPathCount = s.pendingDirtyCounts()
 	}
-	batches := s.dirtyQueue.FlushReadyWithDebounce(now, rootDirectoryCounts, s.currentDirtyDebounceWindow())
+	batches := s.dirtyQueue.FlushReadyWithDebounce(now, s.currentDirtyDebounceWindow())
 	if len(batches) == 0 {
 		return nil
 	}
@@ -1739,12 +1192,18 @@ func (s *Scanner) processDirtyQueue(ctx context.Context, now time.Time) error {
 	}
 
 	runRoots := make([]RootRecord, 0, len(batches))
+	runBatches := make([]ReconcileBatch, 0, len(batches))
 	for _, batch := range batches {
 		root, ok := rootsByID[batch.RootID]
 		if !ok {
+			// Bug fix: a deleted root's stale batch failed the whole flush with
+			// "root not found" and was requeued forever. Its indexed rows are gone,
+			// so the batch is obsolete and dropped.
+			util.GetLogger().Warn(ctx, "filesearch dropped dirty batch for unknown root")
 			continue
 		}
 		runRoots = append(runRoots, root)
+		runBatches = append(runBatches, batch)
 	}
 	if len(runRoots) == 0 {
 		s.refreshTransientSyncPendingCounts()
@@ -1752,23 +1211,17 @@ func (s *Scanner) processDirtyQueue(ctx context.Context, now time.Time) error {
 	}
 
 	runStartedAt := time.Now()
-	if err := s.executePlannedRun(ctx, RunKindIncremental, "dirty_queue", runRoots, batches); err != nil {
+	if err := s.executePlannedRun(ctx, RunKindIncremental, "dirty_queue", runRoots, runBatches); err != nil {
 		s.recordDirtyRunElapsed(time.Since(runStartedAt))
-		s.handleIncrementalRunFailure(ctx, runRoots, batches, err)
+		s.handleIncrementalRunFailure(ctx, runRoots, runBatches, err)
 		return err
 	}
 	s.recordDirtyRunElapsed(time.Since(runStartedAt))
+	s.completeHistoryRecoveries(ctx, runRoots)
 
 	s.logRootReloadIndexSnapshot(ctx)
-	if err := s.handleSuccessfulDirtyFlush(ctx, batches, now); err != nil {
-		// Dynamic-root lifecycle work is opportunistic after the real reconcile
-		// has succeeded. A promotion/demotion failure should not turn an already
-		// applied dirty batch into a user-visible indexing failure or force a broad
-		// retry; the next hot flush can try the lifecycle step again.
-		util.GetLogger().Warn(ctx, "filesearch dynamic root lifecycle failed: "+err.Error())
-	}
 
-	s.clearTransientSyncState("")
+	s.clearTransientSyncState()
 	s.refreshTransientSyncPendingCounts()
 	s.emitStateChange(ctx)
 	return nil
@@ -1789,208 +1242,91 @@ func (s *Scanner) handleChangeSignal(ctx context.Context, signal ChangeSignal) {
 		// 	signal.Kind,
 		// 	signal.SemanticKind,
 		// 	signal.RootID,
-		// 	summarizeLogPath(signal.Path),
+		// 	diagnostic.PathKind(signal.Path),
 		// ))
 		return
 	}
 	s.updateRootFeedMetadata(ctx, root, rootFound, signal.FeedType, signal.Cursor)
-	if rootFound {
-		s.recordDynamicRootHeat(root, signal)
-	}
 
 	switch signal.Kind {
-	case ChangeSignalKindDirtyRoot:
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        signal.RootID,
-			Path:          cleanDirtyQueuePath(signal.Path),
-			PathIsDir:     true,
-			PathTypeKnown: true,
-			At:            signal.At,
-		})
 	case ChangeSignalKindDirtyPath:
-		if !rootFound || root.FeedState == RootFeedStateReady || root.FeedType == RootFeedTypeFallback || root.FeedType == "" || shouldKeepKnownFileDeltaScoped(signal) {
-			// Fallback feeds cannot replay a journal, so degraded state only tells us
-			// a previous reconcile failed. Keeping later concrete dirty paths scoped
-			// avoids converting one transient temp-directory miss into repeated full
-			// root reconciles while explicit root-reconcile signals still stay broad.
-			//
-			// Bug fix: known file-level watcher events remain useful even when the
-			// root is degraded because they describe one exact file mutation. Keeping
-			// create/modify/metadata/rename/remove scoped lets visible desktop edits
-			// update immediately while the separate degraded root reconcile can still
-			// repair any missed history in the background.
-			s.enqueueDirtyWithContext(ctx, DirtySignal{
-				Kind:          DirtySignalKindPath,
-				SemanticKind:  signal.SemanticKind,
-				RootID:        signal.RootID,
-				Path:          signal.Path,
-				PathIsDir:     signal.PathIsDir,
-				PathTypeKnown: signal.PathTypeKnown,
-				At:            signal.At,
-			})
+		// Path events always stay scoped, including on degraded roots. Degraded
+		// roots used to escalate directory events to whole-root reconciles, so a
+		// single lost event turned every later burst into a full re-crawl; lost
+		// history is now repaired separately by the history recovery relist.
+		s.enqueueDirtyWithContext(ctx, DirtySignal{
+			Kind:          DirtySignalKindPath,
+			SemanticKind:  signal.SemanticKind,
+			RootID:        signal.RootID,
+			Path:          signal.Path,
+			PathIsDir:     signal.PathIsDir,
+			PathTypeKnown: signal.PathTypeKnown,
+			At:            signal.At,
+			Cursor:        signal.Cursor,
+		})
+	case ChangeSignalKindHistoryLost:
+		if !rootFound {
 			return
 		}
 		util.GetLogger().Info(ctx, fmt.Sprintf(
-			"filesearch dirty path escalated to root reconcile: root=%s path=%s feed_state=%s",
+			"filesearch change feed lost history: root=%s path=%s feed_type=%s reason=%s",
 			signal.RootID,
-			summarizeLogPath(signal.Path),
-			root.FeedState,
-		))
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        signal.RootID,
-			Path:          root.Path,
-			PathIsDir:     true,
-			PathTypeKnown: true,
-			At:            signal.At,
-		})
-	case ChangeSignalKindRequiresRootReconcile:
-		util.GetLogger().Info(ctx, fmt.Sprintf(
-			"filesearch change feed requested root reconcile: root=%s path=%s feed_type=%s reason=%q",
-			signal.RootID,
-			summarizeLogPath(signal.Path),
+			diagnostic.PathKind(signal.Path),
 			signal.FeedType,
-			strings.TrimSpace(signal.Reason),
+			sanitizeChangeFeedReason(signal.Reason),
 		))
-		s.updateRootFeedState(ctx, signal.RootID, RootFeedStateDegraded)
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        signal.RootID,
-			Path:          signal.Path,
-			PathIsDir:     true,
-			PathTypeKnown: true,
-			At:            signal.At,
-		})
+		if root.FeedState != RootFeedStateUnavailable {
+			s.updateRootFeedState(ctx, signal.RootID, RootFeedStateDegraded)
+		}
+		s.requestHistoryRecovery(ctx, signal.RootID, signal.Reason, signal.At)
 	case ChangeSignalKindFeedUnavailable:
+		if !rootFound {
+			return
+		}
 		util.GetLogger().Info(ctx, fmt.Sprintf(
-			"filesearch change feed unavailable: root=%s path=%s feed_type=%s reason=%q",
+			"filesearch change feed unavailable: root=%s path=%s feed_type=%s reason=%s",
 			signal.RootID,
-			summarizeLogPath(signal.Path),
+			diagnostic.PathKind(signal.Path),
 			signal.FeedType,
-			strings.TrimSpace(signal.Reason),
+			sanitizeChangeFeedReason(signal.Reason),
 		))
 		s.updateRootFeedState(ctx, signal.RootID, RootFeedStateUnavailable)
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        signal.RootID,
-			Path:          signal.Path,
-			PathIsDir:     true,
-			PathTypeKnown: true,
-			At:            signal.At,
-		})
+		s.requestHistoryRecovery(ctx, signal.RootID, signal.Reason, signal.At)
 	}
 }
 
-func shouldKeepKnownFileDeltaScoped(signal ChangeSignal) bool {
-	if signal.Kind != ChangeSignalKindDirtyPath || !signal.PathTypeKnown || signal.PathIsDir {
-		return false
+// sanitizeChangeFeedReason ensures feed error strings never leak file paths or
+// raw OS error payloads into application logs.
+func sanitizeChangeFeedReason(reason string) string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return "unknown"
 	}
-	switch signal.SemanticKind {
-	case ChangeSemanticKindCreate, ChangeSemanticKindModify, ChangeSemanticKindMetadata, ChangeSemanticKindRemove, ChangeSemanticKindRename:
-		return true
-	default:
-		return false
+	if strings.ContainsAny(trimmed, `/\:`) {
+		return "redacted"
 	}
-}
-
-func (s *Scanner) handleDirtyQueueFailure(ctx context.Context, root RootRecord, batch ReconcileBatch, remaining []ReconcileBatch, cause error) {
-	util.GetLogger().Warn(ctx, fmt.Sprintf(
-		"filesearch reconcile batch failed: root=%s path=%s mode=%s dirty_paths=%d scopes=%d remaining_batches=%d err=%s",
-		batch.RootID,
-		root.Path,
-		batch.Mode,
-		batch.DirtyPathCount,
-		len(batch.Paths),
-		len(remaining),
-		cause.Error(),
-	))
-	if len(batch.Paths) > 0 {
-		util.GetLogger().Debug(ctx, fmt.Sprintf(
-			"filesearch reconcile batch failed scopes: root=%s paths=%s",
-			batch.RootID,
-			summarizeLogPaths(batch.Paths),
-		))
-	}
-	if isIncrementalMissingPathFailure(cause) {
-		// Missing-path failures are normal churn for temp/build directories. The
-		// old recovery path marked the configured root degraded, which surfaced a
-		// "needs attention" banner even though there is no user action to take.
-		s.clearRootTransientIncrementalFailure(ctx, root.ID, cause)
-		s.requeueDirtyBatches(ctx, remaining)
-		s.refreshTransientSyncPendingCounts()
-		s.emitStateChange(ctx)
-		return
-	}
-	s.updateRootFeedState(ctx, root.ID, RootFeedStateDegraded)
-	if shouldRetryIncrementalRootFailure(cause) && !s.enqueueDirtyRetryForFailedBatch(ctx, root, batch, time.Now()) {
-		util.GetLogger().Warn(ctx, fmt.Sprintf(
-			"filesearch reconcile batch stopped retrying failed scope: root=%s mode=%s paths=%s err=%s",
-			root.ID,
-			batch.Mode,
-			summarizeLogPaths(batch.Paths),
-			cause.Error(),
-		))
-	}
-	s.requeueDirtyBatches(ctx, remaining)
-	s.refreshTransientSyncPendingCounts()
-	s.emitStateChange(ctx)
+	return trimmed
 }
 
 func (s *Scanner) enqueueDirtyRetryForFailedBatch(ctx context.Context, root RootRecord, batch ReconcileBatch, at time.Time) bool {
-	switch batch.Mode {
-	case ReconcileModeDirectDelta:
+	if batch.Mode != ReconcileModeRoot {
+		// Retry the exact scopes and file paths that failed. Widening them to the
+		// configured root made one bad child under a large home directory
+		// trigger another full recursive crawl.
 		requeued := false
-		for _, delta := range batch.DirectDeltas {
-			cleanPath := cleanDirtyQueuePath(delta.Path)
-			if cleanPath == "" || !pathWithinScope(root.Path, cleanPath) {
+		for _, signal := range dirtySignalsForBatch(batch, at) {
+			if signal.Path == "" || !pathWithinScope(root.Path, signal.Path) {
 				continue
 			}
-			// Feature addition: direct-delta failures retry the same exact file
-			// paths. Widening them to the parent directory would reintroduce the
-			// slow incremental behavior this path is designed to avoid.
-			s.enqueueDirtyWithContext(ctx, DirtySignal{
-				Kind:          DirtySignalKindPath,
-				SemanticKind:  delta.SemanticKind,
-				RootID:        batch.RootID,
-				Path:          cleanPath,
-				PathIsDir:     delta.PathIsDir,
-				PathTypeKnown: delta.PathTypeKnown,
-				At:            at,
-			})
+			s.enqueueDirtyWithContext(ctx, signal)
 			requeued = true
 		}
 		if requeued {
 			return true
 		}
-	case ReconcileModeSubtree:
-		requeued := false
-		for _, path := range batch.Paths {
-			cleanPath := cleanDirtyQueuePath(path)
-			if cleanPath == "" || !pathWithinScope(root.Path, cleanPath) {
-				continue
-			}
-			// Retry the exact subtree scope that failed. The previous recovery path
-			// always enqueued the configured root, which made one bad child under a
-			// large home directory trigger another full recursive count.
-			s.enqueueDirtyWithContext(ctx, DirtySignal{
-				Kind:          DirtySignalKindPath,
-				RootID:        batch.RootID,
-				Path:          cleanPath,
-				PathIsDir:     true,
-				PathTypeKnown: true,
-				At:            at,
-			})
-			requeued = true
+		if len(batch.Paths) > 0 || len(batch.DirectoryPaths) > 0 {
+			return false
 		}
-		if requeued {
-			return true
-		}
-	case ReconcileModeRoot:
-	}
-
-	if batch.Mode != ReconcileModeRoot && len(batch.Paths) > 0 {
-		return false
 	}
 	s.enqueueDirtyWithContext(ctx, DirtySignal{
 		Kind:          DirtySignalKindRoot,
@@ -2004,12 +1340,7 @@ func (s *Scanner) enqueueDirtyRetryForFailedBatch(ctx context.Context, root Root
 }
 
 func (s *Scanner) handleIncrementalRunFailure(ctx context.Context, roots []RootRecord, batches []ReconcileBatch, cause error) {
-	util.GetLogger().Warn(ctx, fmt.Sprintf(
-		"filesearch incremental run failed: roots=%d batches=%d err=%s",
-		len(roots),
-		len(batches),
-		cause.Error(),
-	))
+	util.GetLogger().Warn(ctx, fmt.Sprintf("filesearch incremental run failed: roots=%d batches=%d err=%s", len(roots), len(batches), diagnostic.ErrorKind(cause)))
 
 	// Incremental job boundaries are preparation-owned execution metadata, not
 	// durable state. After a failure we retry the failed batch at its original
@@ -2068,21 +1399,11 @@ func (s *Scanner) handleIncrementalRunFailure(ctx context.Context, roots []RootR
 				}
 			}
 			if !requeued {
-				util.GetLogger().Warn(ctx, fmt.Sprintf(
-					"filesearch incremental run stopped retrying failed scope: root=%s path=%s err=%s",
-					root.ID,
-					root.Path,
-					cause.Error(),
-				))
+				util.GetLogger().Warn(ctx, fmt.Sprintf("filesearch incremental run stopped retrying failed scope: root=%s pathKind=%s err=%s", root.ID, diagnostic.PathKind(root.Path), diagnostic.ErrorKind(cause)))
 			}
 			continue
 		}
-		util.GetLogger().Warn(ctx, fmt.Sprintf(
-			"filesearch incremental run stopped retrying failed root: root=%s path=%s err=%s",
-			root.ID,
-			root.Path,
-			cause.Error(),
-		))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("filesearch incremental run stopped retrying failed root: root=%s pathKind=%s err=%s", root.ID, diagnostic.PathKind(root.Path), diagnostic.ErrorKind(cause)))
 	}
 	remaining := make([]ReconcileBatch, 0, len(batches))
 	for _, batch := range batches {
@@ -2116,7 +1437,7 @@ func (s *Scanner) markRootIncrementalFailure(ctx context.Context, rootID string,
 	}
 	root.UpdatedAt = util.GetSystemTimestamp()
 	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to persist incremental root failure: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to persist incremental root failure: "+diagnostic.ErrorKind(err))
 		return
 	}
 }
@@ -2164,15 +1485,10 @@ func (s *Scanner) clearRootTransientIncrementalFailure(ctx context.Context, root
 	}
 	root.UpdatedAt = util.GetSystemTimestamp()
 	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to clear transient incremental failure: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to clear transient incremental failure: "+diagnostic.ErrorKind(err))
 		return
 	}
-	util.GetLogger().Info(ctx, fmt.Sprintf(
-		"filesearch ignored transient missing dirty scope: root=%s path=%s err=%s",
-		root.ID,
-		root.Path,
-		cause.Error(),
-	))
+	util.GetLogger().Info(ctx, fmt.Sprintf("filesearch ignored transient missing dirty scope: root=%s pathKind=%s err=%s", root.ID, diagnostic.PathKind(root.Path), diagnostic.ErrorKind(cause)))
 }
 
 func isIncrementalPermissionFailure(cause error) bool {
@@ -2207,7 +1523,7 @@ func (s *Scanner) updateRootFeedMetadata(ctx context.Context, root RootRecord, r
 	root.FeedType = feedType
 	root.UpdatedAt = util.GetSystemTimestamp()
 	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to update root feed metadata: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to update root feed metadata: "+diagnostic.ErrorKind(err))
 		return
 	}
 	// util.GetLogger().Debug(ctx, fmt.Sprintf(
@@ -2220,6 +1536,7 @@ func (s *Scanner) updateRootFeedMetadata(ctx context.Context, root RootRecord, r
 }
 
 func (s *Scanner) captureRootFeedSnapshot(ctx context.Context, root RootRecord) RootRecord {
+	s.ensureChangeFeed()
 	snapshotter, ok := s.changeFeed.(RootFeedSnapshotter)
 	if !ok {
 		if root.FeedType == "" {
@@ -2233,7 +1550,7 @@ func (s *Scanner) captureRootFeedSnapshot(ctx context.Context, root RootRecord) 
 
 	snapshot, err := snapshotter.SnapshotRootFeed(ctx, root)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to capture root feed snapshot: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to capture root feed snapshot: "+diagnostic.ErrorKind(err))
 		if root.FeedType == "" {
 			root.FeedType = RootFeedTypeFallback
 		}
@@ -2254,28 +1571,6 @@ func (s *Scanner) captureRootFeedSnapshot(ctx context.Context, root RootRecord) 
 	return root
 }
 
-func (s *Scanner) refreshRootFeedSnapshot(ctx context.Context, rootID string) {
-	root, ok := s.findRootByID(ctx, rootID)
-	if !ok {
-		return
-	}
-
-	root = s.captureRootFeedSnapshot(ctx, root)
-	root.UpdatedAt = util.GetSystemTimestamp()
-	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to persist refreshed root feed snapshot: "+err.Error())
-		return
-	}
-	util.GetLogger().Debug(ctx, fmt.Sprintf(
-		"filesearch root feed snapshot refreshed: root=%s path=%s feed_type=%s feed_state=%s",
-		root.ID,
-		root.Path,
-		root.FeedType,
-		root.FeedState,
-	))
-	s.emitStateChange(ctx)
-}
-
 func (s *Scanner) resetDirtyTimer(timer *time.Timer) {
 	if timer == nil {
 		return
@@ -2290,6 +1585,15 @@ func (s *Scanner) resetDirtyTimer(timer *time.Timer) {
 	window := s.dirtyDebounceWindow()
 	if window <= 0 {
 		window = defaultDirtyDebounceWindow
+	}
+	// Wake up at the earliest scheduled history recovery so a cooled-down
+	// request runs on schedule without any further watcher event.
+	if releaseAt := s.nextHistoryRecoveryAt(); !releaseAt.IsZero() {
+		releaseRemaining := time.Until(releaseAt)
+		if releaseRemaining < 0 {
+			releaseRemaining = 0
+		}
+		window = minDuration(window, releaseRemaining+time.Millisecond)
 	}
 	timer.Reset(window)
 }
@@ -2422,10 +1726,6 @@ func minDuration(left time.Duration, right time.Duration) time.Duration {
 	return right
 }
 
-func (s *Scanner) resetDirtyQueue() {
-	s.resetDirtyQueueWithReason(context.Background(), "unspecified")
-}
-
 func (s *Scanner) resetDirtyQueueWithReason(ctx context.Context, reason string) {
 	pendingRootCount, pendingPathCount := s.pendingDirtyCounts()
 	util.GetLogger().Info(ctx, fmt.Sprintf(
@@ -2434,33 +1734,22 @@ func (s *Scanner) resetDirtyQueueWithReason(ctx context.Context, reason string) 
 		pendingRootCount,
 		pendingPathCount,
 	))
-	s.clearTransientSyncState("")
+	s.clearTransientSyncState()
 	s.dirtyQueue = NewDirtyQueue(s.dirtyQueueConfig)
 	s.refreshTransientSyncPendingCounts()
 	s.emitStateChange(ctx)
 }
 
-func (s *Scanner) loadDirtyQueueContext(ctx context.Context) (map[string]int, map[string]RootRecord, map[string]int, error) {
+func (s *Scanner) loadRootsByID(ctx context.Context) (map[string]RootRecord, error) {
 	roots, err := s.db.ListRoots(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-
-	rootDirectoryCounts := make(map[string]int, len(roots))
 	rootsByID := make(map[string]RootRecord, len(roots))
-	rootIndexByID := make(map[string]int, len(roots))
-	for index, root := range roots {
+	for _, root := range roots {
 		rootsByID[root.ID] = root
-		rootIndexByID[root.ID] = index + 1
-
-		directoryCount, err := s.db.CountDirectoriesByRoot(ctx, root.ID)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		rootDirectoryCounts[root.ID] = directoryCount
 	}
-
-	return rootDirectoryCounts, rootsByID, rootIndexByID, nil
+	return rootsByID, nil
 }
 
 func (s *Scanner) logRootReloadIndexSnapshot(ctx context.Context) {
@@ -2473,10 +1762,10 @@ func (s *Scanner) logRootReloadIndexSnapshot(ctx context.Context) {
 
 	snapshot, err := s.db.SearchIndexSnapshot(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to capture sqlite snapshot after root reload: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to capture sqlite snapshot after root reload: "+diagnostic.ErrorKind(err))
 		return
 	}
-	logSQLiteIndexSnapshot(ctx, "root_reload_complete", snapshot, false)
+	logColumnIndexSnapshot(ctx, "root_reload_complete", snapshot, false)
 }
 
 func (s *Scanner) findRootByID(ctx context.Context, rootID string) (RootRecord, bool) {
@@ -2498,7 +1787,7 @@ func (s *Scanner) findRootByID(ctx context.Context, rootID string) (RootRecord, 
 
 	root, err := s.db.FindRootByID(ctx, rootID)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to resolve root by id: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to resolve root by id: "+diagnostic.ErrorKind(err))
 		return RootRecord{}, false
 	}
 	if root == nil {
@@ -2523,32 +1812,11 @@ func (s *Scanner) updateRootFeedState(ctx context.Context, rootID string, state 
 	root.FeedState = state
 	root.UpdatedAt = util.GetSystemTimestamp()
 	if err := s.updateRootStateAndCache(ctx, root); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to update root feed state: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch failed to update root feed state: "+diagnostic.ErrorKind(err))
 		return
 	}
-	util.GetLogger().Info(ctx, fmt.Sprintf(
-		"filesearch root feed state updated: root=%s path=%s from=%s to=%s feed_type=%s",
-		root.ID,
-		root.Path,
-		previousState,
-		root.FeedState,
-		root.FeedType,
-	))
+	util.GetLogger().Info(ctx, fmt.Sprintf("filesearch root feed state updated: root=%s pathKind=%s from=%s to=%s feed_type=%s", root.ID, diagnostic.PathKind(root.Path), previousState, root.FeedState, root.FeedType))
 	s.emitStateChange(ctx)
-}
-
-func forceReconcileBatchForFeedState(root RootRecord, batch ReconcileBatch) ReconcileBatch {
-	if batch.Mode == ReconcileModeRoot {
-		return batch
-	}
-	if root.FeedState != RootFeedStateDegraded && root.FeedState != RootFeedStateUnavailable {
-		return batch
-	}
-
-	batch.Mode = ReconcileModeRoot
-	batch.Paths = nil
-	batch.DirectDeltas = nil
-	return batch
 }
 
 func (s *Scanner) pendingDirtyCounts() (int, int) {
@@ -2613,10 +1881,8 @@ func (s *Scanner) updateTransientSyncPendingCounts(pendingRootCount int, pending
 	}
 	isPending := pendingRootCount > 0 || pendingPathCount > 0
 
-	if pendingRootCount == 0 && pendingPathCount == 0 {
-		if s.transientSyncState == nil || s.transientSyncState.Root.ID == "" {
-			s.transientSyncState = nil
-		}
+	if !isPending {
+		s.transientSyncState = nil
 		return false
 	}
 
@@ -2637,136 +1903,52 @@ func (s *Scanner) requeueDirtyBatches(ctx context.Context, batches []ReconcileBa
 	for _, batch := range batches {
 		batchCtx := contextWithTraceID(ctx, batch.TraceID)
 		util.GetLogger().Debug(batchCtx, fmt.Sprintf(
-			"filesearch requeue dirty batch: root=%s mode=%s paths=%s direct_deltas=%d",
+			"filesearch requeue dirty batch: root=%s mode=%s paths=%d direct_deltas=%d",
 			batch.RootID,
 			batch.Mode,
-			summarizeLogPaths(batch.Paths),
+			len(batch.Paths),
 			len(batch.DirectDeltas),
 		))
-		switch batch.Mode {
-		case ReconcileModeRoot:
-			s.enqueueDirtyWithContext(batchCtx, DirtySignal{
-				Kind:          DirtySignalKindRoot,
-				RootID:        batch.RootID,
-				PathIsDir:     true,
-				PathTypeKnown: true,
-				At:            requeuedAt,
-			})
-		case ReconcileModeSubtree:
-			for _, path := range batch.Paths {
-				s.enqueueDirtyWithContext(batchCtx, DirtySignal{
-					Kind:          DirtySignalKindPath,
-					RootID:        batch.RootID,
-					Path:          path,
-					PathIsDir:     true,
-					PathTypeKnown: true,
-					At:            requeuedAt,
-				})
-			}
-		case ReconcileModeDirectDelta:
-			for _, delta := range batch.DirectDeltas {
-				s.enqueueDirtyWithContext(batchCtx, DirtySignal{
-					Kind:          DirtySignalKindPath,
-					SemanticKind:  delta.SemanticKind,
-					RootID:        batch.RootID,
-					Path:          delta.Path,
-					PathIsDir:     delta.PathIsDir,
-					PathTypeKnown: delta.PathTypeKnown,
-					At:            requeuedAt,
-				})
-			}
+		for _, signal := range dirtySignalsForBatch(batch, requeuedAt) {
+			s.enqueueDirtyWithContext(batchCtx, signal)
 		}
 	}
 }
 
-func (s *Scanner) findRootForPath(ctx context.Context, path string) (RootRecord, bool) {
-	roots, err := s.db.ListRoots(ctx)
-	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch failed to resolve dirty root: "+err.Error())
-		return RootRecord{}, false
+// dirtySignalsForBatch turns a sealed batch back into the signals that
+// reproduce it: recursive scopes, one-level directory relists, and exact file
+// deltas. Subtree batches used to requeue only their recursive scopes, which
+// silently dropped file deltas sealed in the same batch.
+func dirtySignalsForBatch(batch ReconcileBatch, at time.Time) []DirtySignal {
+	if batch.Mode == ReconcileModeRoot {
+		return []DirtySignal{{Kind: DirtySignalKindRoot, RootID: batch.RootID, PathIsDir: true, PathTypeKnown: true, At: at}}
 	}
-
-	return findRootForPathInRoots(roots, path)
-}
-
-func newTransientSyncState(root RootRecord, rootIndex int, rootTotal int, batch ReconcileBatch, pendingRootCount int, pendingPathCount int) TransientSyncState {
-	progressTotal := int64(batch.DirtyPathCount)
-	if progressTotal <= 0 {
-		progressTotal = int64(len(batch.Paths))
+	signals := make([]DirtySignal, 0, len(batch.Paths)+len(batch.DirectoryPaths)+len(batch.DirectDeltas))
+	for _, path := range batch.Paths {
+		signals = append(signals, DirtySignal{Kind: DirtySignalKindPath, RootID: batch.RootID, Path: cleanDirtyQueuePath(path), PathIsDir: true, PathTypeKnown: true, At: at})
 	}
-	if progressTotal <= 0 {
-		progressTotal = 1
+	for _, path := range batch.DirectoryPaths {
+		signals = append(signals, DirtySignal{Kind: DirtySignalKindPath, SemanticKind: ChangeSemanticKindMetadata, RootID: batch.RootID, Path: cleanDirtyQueuePath(path), PathIsDir: true, PathTypeKnown: true, At: at})
 	}
-
-	root.Status = RootStatusSyncing
-	root.ProgressCurrent = 0
-	root.ProgressTotal = progressTotal
-	root.LastError = nil
-	root.UpdatedAt = util.GetSystemTimestamp()
-
-	return TransientSyncState{
-		Root:             root,
-		RootIndex:        rootIndex,
-		RootTotal:        rootTotal,
-		Mode:             batch.Mode,
-		ScopeCount:       len(batch.Paths),
-		DirtyPathCount:   batch.DirtyPathCount,
-		PendingRootCount: pendingRootCount,
-		PendingPathCount: pendingPathCount,
+	for _, delta := range batch.DirectDeltas {
+		signals = append(signals, DirtySignal{Kind: DirtySignalKindPath, SemanticKind: delta.SemanticKind, RootID: batch.RootID, Path: cleanDirtyQueuePath(delta.Path), PathIsDir: delta.PathIsDir, PathTypeKnown: delta.PathTypeKnown, At: at})
 	}
+	return signals
 }
 
-type scanState struct {
-	path   string
-	policy TraversalPolicyContext
-}
-
-type plannedDirectory struct {
-	path       string
-	childCount int
-	policy     TraversalPolicyContext
-}
-
-type scanPlan struct {
-	directories    []plannedDirectory
-	DirectoryTotal int
-	TotalItems     int64
-}
-
+// newEntryRecord records filesystem facts only; name accelerators belong to the
+// interned dictionary rather than every scan observation.
 func newEntryRecord(root RootRecord, fullPath string, info os.FileInfo) EntryRecord {
-	return newEntryRecordWithUpdatedAt(root, fullPath, info, util.GetSystemTimestamp())
-}
-
-func newEntryRecordWithUpdatedAt(root RootRecord, fullPath string, info os.FileInfo, updatedAt int64) EntryRecord {
-	pinyinFull, pinyinInitials := buildPinyinFields(info.Name())
 	return EntryRecord{
-		Path:           fullPath,
-		RootID:         root.ID,
-		ParentPath:     filepath.Dir(fullPath),
-		Name:           info.Name(),
-		NormalizedName: strings.ToLower(info.Name()),
-		NormalizedPath: normalizePath(fullPath),
-		PinyinFull:     pinyinFull,
-		PinyinInitials: pinyinInitials,
-		IsDir:          info.IsDir(),
-		Mtime:          info.ModTime().UnixMilli(),
-		Size:           info.Size(),
-		UpdatedAt:      updatedAt,
+		Path:       fullPath,
+		RootID:     root.ID,
+		ParentPath: filepath.Dir(fullPath),
+		Name:       info.Name(),
+		IsDir:      info.IsDir(),
+		Mtime:      info.ModTime().UnixMilli(),
+		Size:       info.Size(),
+		UpdatedAt:  util.GetSystemTimestamp(),
 	}
-}
-
-func buildDirectorySnapshotRecords(root RootRecord, plan scanPlan, scanTimestamp int64) []DirectoryRecord {
-	directories := make([]DirectoryRecord, 0, len(plan.directories))
-	for _, plannedDirectory := range plan.directories {
-		directories = append(directories, DirectoryRecord{
-			Path:         plannedDirectory.path,
-			RootID:       root.ID,
-			ParentPath:   filepath.Dir(plannedDirectory.path),
-			LastScanTime: scanTimestamp,
-			Exists:       true,
-		})
-	}
-	return directories
 }
 
 func shouldSkipSystemPath(fullPath string, isDir bool) bool {
@@ -2789,4 +1971,46 @@ func isWoxFileSearchStoragePath(fullPath string) bool {
 	// Treat that subtree as an engine-level internal path so full scans and change
 	// feeds both skip the storage before it can enqueue work against itself.
 	return pathWithinScope(cleanStoragePath, cleanPath)
+}
+
+// startRunHeartbeat keeps elapsed status live while a scan, diff, or journal
+// commit has no new file-count progress. Its lifetime is bounded by the run.
+func (s *Scanner) startRunHeartbeat(ctx context.Context, startedAt int64) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if s.refreshRunElapsed(util.GetSystemTimestamp() - startedAt) {
+					s.emitStateChange(ctx)
+				}
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// refreshRunElapsed changes only the clock under the same lock as progress
+// snapshots, so a heartbeat cannot restore stale counts or completed state.
+func (s *Scanner) refreshRunElapsed(elapsedMs int64) bool {
+	s.transientRunMu.Lock()
+	defer s.transientRunMu.Unlock()
+	state := s.transientRunState
+	if state == nil {
+		return false
+	}
+	switch state.ActiveRunStatus {
+	case RunStatusPlanning, RunStatusExecuting, RunStatusFinalizing:
+		if elapsedMs > state.ActiveRunElapsedMs {
+			state.ActiveRunElapsedMs = elapsedMs
+			return true
+		}
+	}
+	return false
 }

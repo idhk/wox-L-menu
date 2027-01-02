@@ -11,28 +11,31 @@ import (
 	"sync"
 	"time"
 	"wox/common"
+	"wox/common/icons"
+	"wox/network"
 	"wox/plugin"
-	"wox/plugin/system"
+	"wox/plugin/system/browser_bookmark/indexstats"
 	"wox/setting/definition"
 	"wox/util"
 	"wox/util/browser"
 	"wox/util/imagecache"
 	"wox/util/shell"
+	"wox/util/websiteicon"
 )
 
 func init() {
 	plugin.AllSystemPlugin = append(plugin.AllSystemPlugin, &BrowserBookmarkPlugin{})
 }
 
-var browserBookmarkIcon = common.PluginBookmarkIcon
+var browserBookmarkIcon = icons.Get(icons.PluginBookmark)
 
 const (
 	browserBookmarkIndexBrowsersSettingKey = "indexBrowsers"
 )
 
-var browserBookmarkLoaders = map[string]func(*BrowserBookmarkPlugin, context.Context) []Bookmark{}
+var browserBookmarkLoaders = map[string]func(*bookmarkScan, context.Context) []Bookmark{}
 
-func registerBrowserBookmarkLoader(browserID string, loader func(*BrowserBookmarkPlugin, context.Context) []Bookmark) {
+func registerBrowserBookmarkLoader(browserID string, loader func(*bookmarkScan, context.Context) []Bookmark) {
 	if browserID == "" || loader == nil {
 		return
 	}
@@ -45,18 +48,25 @@ type Bookmark struct {
 	Icon common.WoxImage
 }
 
+// Each reload gathers its diagnostics alongside the bookmarks it will publish.
+type bookmarkScan struct {
+	api   plugin.API
+	stats indexstats.Summary
+}
+
 type BrowserBookmarkPlugin struct {
-	api         plugin.API
-	bookmarks   []Bookmark
-	bookmarksMu sync.RWMutex
+	indexSummary *indexstats.Summary
+	api          plugin.API
+	bookmarks    []Bookmark
+	bookmarksMu  sync.RWMutex
 }
 
 func (c *BrowserBookmarkPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "95d041d3-be7e-4b20-8517-88dda2db280b",
+		Id:            common.BrowserBookmarkPluginID,
 		Name:          "i18n:plugin_browser_bookmark_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/browser-bookmark.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -65,17 +75,13 @@ func (c *BrowserBookmarkPlugin) GetMetadata() plugin.Metadata {
 		Entry:         "",
 		TriggerKeywords: []string{
 			"*",
+			"b",
 		},
 		Commands: []plugin.MetadataCommand{},
 		SupportedOS: []string{
 			"Windows",
 			"Macos",
 			"Linux",
-		},
-		Features: []plugin.MetadataFeature{
-			{
-				Name: plugin.MetadataFeatureMRU,
-			},
 		},
 		SettingDefinitions: c.getBrowserBookmarkSettingDefinitions(),
 	}
@@ -91,56 +97,40 @@ func (c *BrowserBookmarkPlugin) Init(ctx context.Context, initParams plugin.Init
 			c.reloadBookmarks(callbackCtx)
 		}
 	})
-
-	c.api.OnMRURestore(ctx, c.handleMRURestore)
 }
 
 func (c *BrowserBookmarkPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
 	var results []plugin.QueryResult
 	bookmarks := c.getBookmarksSnapshot()
+	loose := !query.IsGlobalQuery()
+	if loose && len(bookmarks) == 0 && strings.TrimSpace(query.Search) == "" {
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{
+			Title:    "i18n:plugin_browser_bookmark_empty",
+			SubTitle: "i18n:plugin_browser_bookmark_empty_hint",
+		}}
+	}
 	for _, b := range bookmarks {
 		var bookmark = b
-		var isMatch bool
-		var matchScore int64
-
-		var minMatchScore int64 = 50 // bookmark plugin has strict match score to avoid too many unrelated results
-
-		isNameMatch, nameScore := plugin.IsStringMatchScore(ctx, bookmark.Name, query.Search)
-
-		if isNameMatch && nameScore >= minMatchScore {
-			isMatch = true
-			matchScore = nameScore
-		} else {
-			//url match must be exact part match
-			contains := strings.Contains(bookmark.Url, query.Search)
-			if contains {
-				isUrlMatch, urlScore := plugin.IsStringMatchScoreNoPinYin(ctx, bookmark.Url, query.Search)
-				if isUrlMatch && urlScore >= minMatchScore {
-					isMatch = true
-					matchScore = urlScore
-				}
-			}
-		}
-
+		isMatch, matchScore := matchBookmark(ctx, bookmark, query.Search, loose)
 		if isMatch {
-			// default icon, use cached favicon if exists (no network)
-			icon := browserBookmarkIcon
-			cachedIcon, ok := system.GetWebsiteIconFromCacheOnly(ctx, bookmark.Url)
-			if ok {
-				icon = cachedIcon
-			}
+			icon := bookmarkResultIcon(ctx, bookmark.Url, bookmark.Icon)
 			results = append(results, plugin.QueryResult{
-				Title:    bookmark.Name,
-				SubTitle: bookmark.Url,
-				Score:    matchScore,
-				Icon:     icon,
+				Title:       bookmark.Name,
+				SubTitle:    bookmark.Url,
+				Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadURL, URL: bookmark.Url, Title: bookmark.Name}},
+				IdentityKey: bookmark.Url,
+				Score:       matchScore,
+				Icon:        icon,
+				Restore: &plugin.QueryResultRestore{
+					Data: common.ContextData{
+						"name": bookmark.Name,
+						"url":  bookmark.Url,
+					},
+				},
 				Actions: []plugin.QueryResultAction{
 					{
 						Name: "i18n:plugin_browser_bookmark_open_in_browser",
-						ContextData: common.ContextData{
-							"name": bookmark.Name,
-							"url":  bookmark.Url,
-						},
+						Icon: icons.Get(icons.ActionOpen),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							shell.Open(bookmark.Url)
 						},
@@ -153,13 +143,48 @@ func (c *BrowserBookmarkPlugin) Query(ctx context.Context, query plugin.Query) p
 	return plugin.NewQueryResponse(results)
 }
 
-func (c *BrowserBookmarkPlugin) reloadBookmarks(ctx context.Context) {
-	bookmarks := c.loadBookmarks(ctx)
-	bookmarks = c.removeDuplicateBookmarks(bookmarks)
+// matchBookmark keeps global search strict so bookmarks do not flood every query.
+// Command search drops the score floor and matches each query word against title or URL.
+func matchBookmark(ctx context.Context, bookmark Bookmark, search string, loose bool) (bool, int64) {
+	search = strings.TrimSpace(search)
+	if search == "" {
+		return loose, 5
+	}
 
-	c.bookmarksMu.Lock()
-	c.bookmarks = bookmarks
-	c.bookmarksMu.Unlock()
+	minMatchScore := int64(50)
+	if loose {
+		minMatchScore = 0
+	}
+
+	isNameMatch, nameScore := plugin.IsStringMatchScore(ctx, bookmark.Name, search)
+	if isNameMatch && nameScore >= minMatchScore {
+		return true, nameScore
+	}
+
+	if !loose {
+		if !strings.Contains(bookmark.Url, search) {
+			return false, 0
+		}
+		isUrlMatch, urlScore := plugin.IsStringMatchScoreNoPinYin(ctx, bookmark.Url, search)
+		if isUrlMatch && urlScore >= minMatchScore {
+			return true, urlScore
+		}
+		return false, 0
+	}
+
+	var urlScore int64
+	for _, token := range strings.Fields(search) {
+		isUrlMatch, tokenScore := plugin.IsStringMatchScoreNoPinYin(ctx, bookmark.Url, token)
+		if !isUrlMatch {
+			return false, 0
+		}
+		urlScore += tokenScore
+	}
+	return true, urlScore
+}
+
+func (c *BrowserBookmarkPlugin) reloadBookmarks(ctx context.Context) {
+	bookmarks := c.indexBookmarks(ctx, c.getSelectedBookmarkBrowsers(ctx))
 
 	c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("loaded %d bookmarks", len(bookmarks)))
 
@@ -176,6 +201,9 @@ func (c *BrowserBookmarkPlugin) reloadBookmarks(ctx context.Context) {
 // - Skips if cache already exists
 // - Uses short timeout per request
 func (c *BrowserBookmarkPlugin) prefetchWebsiteIcons(ctx context.Context, urls []string) {
+	if network.IsOffline() {
+		return
+	}
 	// build unique hostnames
 	domainSet := map[string]struct{}{}
 	for _, raw := range urls {
@@ -209,6 +237,9 @@ func (c *BrowserBookmarkPlugin) prefetchWebsiteIcons(ctx context.Context, urls [
 					continue
 				}
 
+				if network.IsOffline() {
+					return
+				}
 				googleFaviconURL := fmt.Sprintf("https://www.google.com/s2/favicons?sz=96&domain_url=%s", url.QueryEscape(domain))
 				// ensure https cache
 				if os.IsNotExist(httpsErr) {
@@ -244,8 +275,9 @@ func (c *BrowserBookmarkPlugin) getBookmarksSnapshot() []Bookmark {
 	return append([]Bookmark(nil), c.bookmarks...)
 }
 
-func (c *BrowserBookmarkPlugin) loadBookmarks(ctx context.Context) []Bookmark {
-	selectedBrowsers := c.getSelectedBookmarkBrowsers(ctx)
+// Index and publish one completed scan so feedback always describes the searchable snapshot.
+func (c *BrowserBookmarkPlugin) indexBookmarks(ctx context.Context, selectedBrowsers []string) []Bookmark {
+	scan := bookmarkScan{api: c.api}
 	var bookmarks []Bookmark
 
 	for _, browserID := range selectedBrowsers {
@@ -253,10 +285,27 @@ func (c *BrowserBookmarkPlugin) loadBookmarks(ctx context.Context) []Bookmark {
 		if !ok {
 			continue
 		}
-		bookmarks = append(bookmarks, loader(c, ctx)...)
+		bookmarks = append(bookmarks, loader(&scan, ctx)...)
 	}
 
+	bookmarks = c.removeDuplicateBookmarks(bookmarks)
+	c.bookmarksMu.Lock()
+	c.bookmarks = bookmarks
+	summary := scan.stats
+	c.indexSummary = &summary
+	c.bookmarksMu.Unlock()
 	return bookmarks
+}
+
+// BookmarkIndexSummary returns a detached copy; nil means no scan has completed.
+func (c *BrowserBookmarkPlugin) BookmarkIndexSummary() *indexstats.Summary {
+	c.bookmarksMu.RLock()
+	defer c.bookmarksMu.RUnlock()
+	if c.indexSummary == nil {
+		return nil
+	}
+	summary := *c.indexSummary
+	return &summary
 }
 
 func (c *BrowserBookmarkPlugin) getSelectedBookmarkBrowsers(ctx context.Context) []string {
@@ -294,7 +343,7 @@ func (c *BrowserBookmarkPlugin) getBookmarkIndexBrowserOptions(installedBrowsers
 		{
 			Label:       "i18n:plugin_browser_bookmark_index_browsers_all",
 			Value:       definition.PluginSettingValueSelectOptionValueSelectAll,
-			Icon:        common.PluginBrowserIcon,
+			Icon:        icons.Get(icons.PluginBrowser),
 			IsSelectAll: true,
 		},
 	}
@@ -311,13 +360,44 @@ func (c *BrowserBookmarkPlugin) getBookmarkIndexBrowserOptions(installedBrowsers
 }
 
 func (c *BrowserBookmarkPlugin) getBookmarkIndexableInstalledBrowsers() []browser.BrowserOption {
-	var browsers []browser.BrowserOption
-
-	for _, localBrowser := range browser.GetInstalledBrowsers() {
-		if !c.isBookmarkIndexableBrowser(localBrowser.ID) {
-			continue
+	installed := browser.GetInstalledBrowsers()
+	if util.IsLinux() {
+		// Flatpak browsers need not expose an executable on the host PATH.
+		for _, option := range browser.SupportedBrowsers {
+			for _, root := range getLinuxBookmarkRootDirs(option.ID) {
+				resolvedRoot, err := util.ExpandHomeDir(root)
+				if err == nil && util.IsDirExists(resolvedRoot) {
+					installed = append(installed, option)
+					break
+				}
+			}
 		}
-		browsers = append(browsers, localBrowser)
+	}
+	return c.bookmarkBrowserOptions(installed)
+}
+
+// Preserve the canonical order and expose only browsers with a bookmark reader.
+func (c *BrowserBookmarkPlugin) bookmarkBrowserOptions(installed []browser.BrowserOption) []browser.BrowserOption {
+	available := make(map[string]browser.BrowserOption)
+	for _, option := range installed {
+		if isFirefoxNightlyBrowser(option) {
+			// Multiple installations share one profile registry. Keep the setting
+			// independent of the installation-specific Windows registry key.
+			option.ID = firefoxNightlyBookmarkID
+		}
+		available[option.ID] = option
+	}
+
+	var browsers []browser.BrowserOption
+	for _, localBrowser := range browser.SupportedBrowsers {
+		if _, ok := available[localBrowser.ID]; ok && c.isBookmarkIndexableBrowser(localBrowser.ID) {
+			browsers = append(browsers, localBrowser)
+		}
+		if localBrowser.ID == browser.BrowserIDFirefox {
+			if nightly, ok := available[firefoxNightlyBookmarkID]; ok {
+				browsers = append(browsers, nightly)
+			}
+		}
 	}
 
 	return browsers
@@ -389,17 +469,33 @@ func (c *BrowserBookmarkPlugin) removeDuplicateBookmarks(bookmarks []Bookmark) [
 	return result
 }
 
-func (c *BrowserBookmarkPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData) (*plugin.QueryResult, error) {
-	name := mruData.ContextData["name"]
-	url := mruData.ContextData["url"]
+// Saved bindings can refer to another device. Never stat their icon paths.
+func bookmarkResultIcon(ctx context.Context, url string, fallback common.WoxImage) common.WoxImage {
+	if icon, ok := websiteicon.Cached(ctx, url); ok {
+		return icon
+	}
+	if !fallback.IsDeviceLocal() && !fallback.IsEmpty() {
+		return fallback
+	}
+	return browserBookmarkIcon
+}
+
+// RestoreQueryResult rebuilds a bookmark result when the bookmark still exists.
+func (c *BrowserBookmarkPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	name := request.Data["name"]
+	url := request.Data["url"]
 	if url == "" {
-		return nil, fmt.Errorf("empty url in context data")
+		url = request.IdentityKey
+	}
+	if url == "" {
+		return nil, fmt.Errorf("empty url in restore data")
 	}
 
 	// Check if bookmark still exists in current bookmarks
 	found := false
 	for _, bookmark := range c.getBookmarksSnapshot() {
-		if bookmark.Name == name && bookmark.Url == url {
+		if bookmark.Url == url && (name == "" || bookmark.Name == name) {
+			name = bookmark.Name
 			found = true
 			break
 		}
@@ -409,23 +505,19 @@ func (c *BrowserBookmarkPlugin) handleMRURestore(ctx context.Context, mruData pl
 		return nil, fmt.Errorf("bookmark no longer exists: %s", name)
 	}
 
-	if !mruData.Icon.IsValid() {
-		// default icon, use cached favicon if exists (no network)
-		icon := browserBookmarkIcon
-		if cachedIcon, ok := system.GetWebsiteIconFromCacheOnly(context.Background(), url); ok {
-			icon = cachedIcon
-		}
-		mruData.Icon = icon
-	}
+	icon := bookmarkResultIcon(ctx, url, request.Icon)
 
 	result := &plugin.QueryResult{
-		Title:    name,
-		SubTitle: url,
-		Icon:     mruData.Icon,
+		Title:       name,
+		SubTitle:    url,
+		Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadURL, URL: url, Title: name}},
+		IdentityKey: url,
+		Icon:        icon,
+		Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"name": name, "url": url}},
 		Actions: []plugin.QueryResultAction{
 			{
-				Name:        "i18n:plugin_browser_bookmark_open_in_browser",
-				ContextData: mruData.ContextData,
+				Name: "i18n:plugin_browser_bookmark_open_in_browser",
+				Icon: icons.Get(icons.ActionOpen),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					shell.Open(url)
 				},

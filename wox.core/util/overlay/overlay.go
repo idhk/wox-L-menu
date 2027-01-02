@@ -27,6 +27,7 @@ const (
 
 // WindowOptions defines the window-level behavior shared by runtime overlays.
 type WindowOptions struct {
+	Popup         *woxui.PopupPlacement
 	ID            string
 	CloseOnEscape bool
 	TakeFocus     bool
@@ -37,14 +38,20 @@ type WindowOptions struct {
 	PreservePosition bool
 	StickyWindowPid  int
 	StickyWindowId   string
-	Anchor           int
-	OffsetX          float64
-	OffsetY          float64
+	// CloseWhenStickyLost hides an already-shown overlay when its tracked
+	// window disappears. Used by dialog hints so a PID fallback cannot leave
+	// the hint stranded on Settings after the picker closes.
+	CloseWhenStickyLost bool
+	Anchor              int
+	OffsetX             float64
+	OffsetY             float64
 	// WorkArea overrides display discovery when a platform tracker already resolved
 	// the target window and visible frame in one coordinate space.
 	WorkArea  *woxui.Rect
 	Movable   bool
 	Resizable bool
+	// TitleBarControls enables platform-owned captions for image preview overlays.
+	TitleBarControls woxui.TitleBarControls
 	// LightAppearance requests the light window appearance instead of the
 	// default dark one, letting themed overlays match the active theme.
 	LightAppearance bool
@@ -80,9 +87,13 @@ type runtimeOverlay struct {
 	managed *woxui.ManagedWindow
 	window  *woxui.Window
 	host    *woxwidget.Host
+	shown   bool
 
-	stickyStop   chan struct{}
-	stickyDetach func()
+	stickyStop chan struct{}
+	// stickyDetach and stickyPublish are set only by the platform sticky implementation.
+	stickyDetach     func()
+	stickyPublish    func()
+	stickyLostMisses int
 }
 
 var runtimeOverlays = struct {
@@ -208,15 +219,15 @@ func showWindowOnUI(options WindowOptions, view View) bool {
 	appearanceChanged := !created && instance.options.LightAppearance != options.LightAppearance
 	instance.options = options
 	instance.view = view
+	if !created {
+		_ = instance.window.SetTitleBarControls(options.TitleBarControls)
+	}
 	if appearanceChanged {
 		_ = instance.window.SetAppearance(!options.LightAppearance)
 	}
 	instance.applyLayout(false)
-	if created {
-		if _, err := instance.managed.Show(); err != nil {
-			_ = instance.managed.Close()
-			return false
-		}
+	if runtimeOverlayByID(instance.id) != instance {
+		return false
 	}
 	if stickyChanged || created {
 		instance.restartStickyTracking()
@@ -308,6 +319,7 @@ func NotifyThemeChanged(isDark bool) {
 			}
 			_ = instance.window.Invalidate()
 		}
+		notifyThemeSubscribers()
 	})
 }
 
@@ -384,13 +396,15 @@ func (instance *runtimeOverlay) dispose() {
 // Other Linux sessions paint an opaque SurfaceFill.
 func overlayNativeWindowOptions(options WindowOptions, size woxui.Size) woxui.WindowOptions {
 	return woxui.WindowOptions{
-		Title:         "Wox Overlay",
-		Size:          size,
-		Role:          woxui.WindowRoleUtility,
-		Resizable:     options.Resizable,
-		AspectRatio:   float32(options.AspectRatio),
-		Nonactivating: !(options.TakeFocus || options.CloseOnEscape),
-		Topmost:       options.Topmost,
+		Title:            "Wox Overlay",
+		Popup:            options.Popup,
+		Size:             size,
+		Role:             woxui.WindowRoleUtility,
+		Resizable:        options.Resizable,
+		TitleBarControls: options.TitleBarControls,
+		AspectRatio:      float32(options.AspectRatio),
+		Nonactivating:    !(options.TakeFocus || options.CloseOnEscape),
+		Topmost:          options.Topmost,
 	}
 }
 
@@ -431,7 +445,7 @@ func surfaceFill(goos string, color woxui.Color, lightAppearance bool, nativeMat
 }
 
 // HUDSurface is the overlay panel used by compact HUD windows.
-// It paints the same AppBackgroundColor wash as launcher, Notes, and WebView.
+// It paints OverlayBackgroundColor, falling back to AppBackgroundColor.
 func HUDSurface(width, height, radius float32, lightAppearance bool, child woxwidget.Widget) woxwidget.Container {
 	fill := SurfaceFill(runtime.GOOS, CurrentThemeChrome().Background, lightAppearance)
 	return woxwidget.Container{
@@ -450,6 +464,25 @@ func windowCreationOptionsChanged(current, next WindowOptions) bool {
 
 // applyLayout resolves content size and clamps the native window to its logical work area.
 func (instance *runtimeOverlay) applyLayout(preserveOrigin bool) {
+	// Activation can arrive before the dialog is visible. Do not display a
+	// screen-anchored fallback or publish its offset as the dialog's sticky offset.
+	var sticky woxui.Rect
+	if instance.options.StickyWindowPid > 0 {
+		var ok bool
+		if sticky, ok = stickyBounds(instance.options, nil); !ok {
+			// IFileDialog can miss one poll while its HWND is replaced. Require
+			// a few consecutive misses so the hint is not closed on open.
+			if instance.options.CloseWhenStickyLost && instance.shown {
+				instance.stickyLostMisses++
+				if instance.stickyLostMisses >= 3 {
+					instance.stopStickyTracking()
+					_ = instance.managed.Close()
+				}
+			}
+			return
+		}
+		instance.stickyLostMisses = 0
+	}
 	current, _ := instance.window.Bounds()
 	workArea := WorkArea(instance.options, current)
 	size := woxui.Size{Width: float32(instance.options.Width), Height: float32(instance.options.Height)}
@@ -481,9 +514,27 @@ func (instance *runtimeOverlay) applyLayout(preserveOrigin bool) {
 	size.Height = min(size.Height, workArea.Height)
 	options := instance.options
 	options.PreservePosition = options.PreservePosition || preserveOrigin
-	target := Bounds(options, current, workArea, size)
+	var target woxui.Rect
+	if options.StickyWindowPid > 0 && !options.PreservePosition {
+		// Use the same validated snapshot for the first frame and its offset.
+		target = boundsForTarget(options, sticky, workArea, size)
+	} else {
+		target = Bounds(options, current, workArea, size)
+	}
 	if !sameBounds(current, target) {
 		_ = instance.window.SetBounds(target)
+	}
+	if !instance.shown {
+		instance.shown = true
+		if _, err := instance.managed.Show(); err != nil {
+			_ = instance.managed.Close()
+			return
+		}
+	}
+	// Republish the sticky offset so an injected tracker keeps translating from the
+	// layout Wox just committed rather than a stale base.
+	if instance.stickyPublish != nil {
+		instance.stickyPublish()
 	}
 	_ = instance.window.Invalidate()
 }
@@ -493,12 +544,20 @@ func (instance *runtimeOverlay) restartStickyTracking() {
 	if instance.options.StickyWindowPid <= 0 {
 		return
 	}
-	if instance.startNativeStickyTracking() {
-		return
-	}
 	stop := make(chan struct{})
 	instance.stickyStop = stop
-	// Polling is the cross-platform fallback when the native Windows hook is unavailable.
+	if instance.startNativeStickyTracking() {
+		// The target can finish initializing while attachment waits. Re-anchor
+		// before publishing so the hook does not preserve a provisional position.
+		instance.applyLayout(false)
+		if instance.shown {
+			close(stop)
+			instance.stickyStop = nil
+			return
+		}
+	}
+	// Poll until the target becomes visible, even if injection succeeded before
+	// its show event. Afterwards polling is only needed without a native hook.
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
@@ -506,8 +565,12 @@ func (instance *runtimeOverlay) restartStickyTracking() {
 			select {
 			case <-ticker.C:
 				_ = woxui.Call(func() {
-					if runtimeOverlayByID(instance.id) == instance {
+					if runtimeOverlayByID(instance.id) == instance && instance.stickyStop == stop {
 						instance.applyLayout(false)
+						if instance.shown && instance.stickyDetach != nil {
+							close(stop)
+							instance.stickyStop = nil
+						}
 					}
 				})
 			case <-stop:
@@ -523,6 +586,7 @@ func (instance *runtimeOverlay) stopStickyTracking() {
 		close(instance.stickyStop)
 		instance.stickyStop = nil
 	}
+	instance.stickyPublish = nil
 	if instance.stickyDetach != nil {
 		instance.stickyDetach()
 		instance.stickyDetach = nil
@@ -545,6 +609,8 @@ func WorkArea(options WindowOptions, current woxui.Rect) woxui.Rect {
 	}
 	if sticky, ok := stickyBounds(options, displays); ok {
 		pointX, pointY = sticky.X+sticky.Width/2, sticky.Y+sticky.Height/2
+	} else if options.StickyWindowPid > 0 && current.Width > 0 {
+		pointX, pointY = current.X+current.Width/2, current.Y+current.Height/2
 	}
 	if !options.AbsolutePosition && options.StickyWindowPid <= 0 && !(options.PreservePosition && current.Width > 0) {
 		for _, display := range displays {
@@ -571,6 +637,12 @@ func Bounds(options WindowOptions, current, workArea woxui.Rect, size woxui.Size
 	target := workArea
 	if sticky, ok := stickyBounds(options, nil); ok {
 		target = sticky
+	} else if options.StickyWindowPid > 0 && current.Width > 0 {
+		// The window this overlay follows can no longer be resolved, which normally means
+		// the dialog has just been dismissed and the overlay is about to hide. Falling
+		// through to the work-area anchor would fling it across the screen for the frames
+		// it is still visible, so hold the last known position instead.
+		return woxui.Rect{X: current.X, Y: current.Y, Width: size.Width, Height: size.Height}
 	} else if options.AbsolutePosition {
 		target = woxui.Rect{}
 	}
@@ -610,7 +682,20 @@ func stickyBounds(options WindowOptions, displays []screen.Display) (woxui.Rect,
 		return woxui.Rect{}, false
 	}
 	target, err := window.GetManagedWindow(options.StickyWindowId, options.StickyWindowPid, "")
-	if err != nil || target.Bounds.Width <= 0 || target.Bounds.Height <= 0 {
+	if err != nil {
+		return woxui.Rect{}, false
+	}
+	return stickyWindowBounds(options, target, displays)
+}
+
+// stickyWindowBounds validates the tracked identity before converting native coordinates.
+func stickyWindowBounds(options WindowOptions, target window.ManagedWindow, displays []screen.Display) (woxui.Rect, bool) {
+	// Window management can fall back to another window in the same process after
+	// a dialog closes. An attached overlay must never follow that replacement.
+	if options.StickyWindowId != "" && target.Id != options.StickyWindowId {
+		return woxui.Rect{}, false
+	}
+	if target.Bounds.Width <= 0 || target.Bounds.Height <= 0 {
 		return woxui.Rect{}, false
 	}
 	bounds := woxui.Rect{X: float32(target.Bounds.X), Y: float32(target.Bounds.Y), Width: float32(target.Bounds.Width), Height: float32(target.Bounds.Height)}

@@ -2,372 +2,423 @@ package launcher
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"log"
+	"maps"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	woxcomponent "wox/ui/launcher/component"
+	launcherview "wox/ui/launcher/view"
 	previewview "wox/ui/launcher/view/preview"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 type triggerConflictPreviewPlugin struct {
 	PluginID        string   `json:"PluginId"`
 	PluginName      string   `json:"PluginName"`
+	Icon            woxImage `json:"Icon"`
 	TriggerKeywords []string `json:"TriggerKeywords"`
+	ReadOnly        bool     `json:"ReadOnly"`
 }
 
 type triggerConflictPreviewData struct {
-	Keyword string                         `json:"Keyword"`
-	Title   string                         `json:"Title"`
-	Message string                         `json:"Message"`
-	Plugins []triggerConflictPreviewPlugin `json:"Plugins"`
+	Keyword          string                         `json:"Keyword"`
+	Title            string                         `json:"Title"`
+	Message          string                         `json:"Message"`
+	Plugins          []triggerConflictPreviewPlugin `json:"Plugins"`
+	ReservedKeywords map[string]string              `json:"ReservedKeywords"`
 }
 
 type triggerConflictPreviewState struct {
 	formFieldsState
-	key       string
-	keyword   string
-	title     string
-	message   string
-	pluginIDs []string
-	initial   map[string]string
-	saving    bool
-	error     string
-	revision  uint64
+	key         string
+	title       string
+	message     string
+	pluginIcons []woxImage
+	initial     map[string]string
+	reserved    map[string]string
+	validation  triggerKeywordValidation
+	saving      bool
+	saveErrors  map[string]string
+	revision    uint64
 }
 
 type triggerConflictPreviewSnapshot struct {
 	formFieldsSnapshot
-	key     string
-	keyword string
-	title   string
-	message string
-	initial map[string]string
-	saving  bool
-	error   string
+	title       string
+	message     string
+	pluginIcons []woxImage
+	saving      bool
+	canSave     bool
+	duplicates  map[string]bool
+	fieldErrors map[string]string
 }
 
-// buildTriggerConflictPreview adapts conflict state and form rows to the pure preview view.
-func (a *App) buildTriggerConflictPreview(result queryResult, preview queryPreview, palette uiPalette, width, height float32) woxwidget.Widget {
-	state, err := a.triggerConflictPreviewSnapshotFor(result, preview)
-	if err != nil {
-		return previewview.TriggerConflictPreviewView(previewview.TriggerConflictPreviewProps{Width: width, Height: height, Theme: palette.componentTheme(), FatalError: err.Error()})
-	}
-	callbacks := formFieldCallbacks{idPrefix: "trigger-conflict", focus: a.focusTriggerConflictField, setText: a.setTriggerConflictText, onKey: a.onTriggerConflictPreviewKey}
-	rows := make([]woxwidget.Widget, 0, len(state.definitions))
-	for index, definition := range state.definitions {
-		rows = append(rows, woxwidget.Keyed{Key: formFieldRowKey("trigger-conflict", index), Child: a.buildFormField(state.formFieldsSnapshot, callbacks, palette, index, definition, width-36, 0)})
-	}
-	dirty := false
-	for key, value := range state.values {
-		if strings.Join(parseTriggerKeywords(value), ",") != strings.Join(parseTriggerKeywords(state.initial[key]), ",") {
-			dirty = true
-			break
+// Validation is replaced as a unit on each edit. The toolbar, inline button and
+// submitted settings must agree on the same normalized values.
+type triggerKeywordValidation struct {
+	changes    map[string]string
+	duplicates map[string]bool
+	errors     map[string]string
+}
+
+func (v triggerKeywordValidation) canSave() bool {
+	return len(v.changes) > 0 && len(v.errors) == 0
+}
+
+// validate checks every editable list against the draft, including read-only runtime owners.
+func (state *triggerConflictPreviewState) validate(language *languageCatalog) {
+	v := triggerKeywordValidation{changes: map[string]string{}, duplicates: map[string]bool{}, errors: map[string]string{}}
+	owners := make(map[string]int)
+	for i, field := range state.definitions {
+		key := field.Value.Key
+		keywords := splitPluginTriggerKeywords(state.values[key])
+		value := strings.Join(keywords, ",")
+		if !field.readOnly && value != state.initial[key] {
+			v.changes[key] = value
 		}
-	}
-	return previewview.TriggerConflictPreviewView(previewview.TriggerConflictPreviewProps{
-		Width: width, Height: height, Theme: palette.componentTheme(), Keyword: state.keyword, Title: state.title, Message: state.message,
-		Error: state.error, SaveLabel: a.translate("i18n:ui_save"), Dirty: dirty, Saving: state.saving,
-		Rows: rows, KeepVisibleKey: formFieldsKeepVisibleKey("trigger-conflict", state.formFieldsSnapshot),
-		OnSubmit: a.submitTriggerConflictPreview,
-	})
-}
-
-// triggerConflictPreviewDataAndKey validates the payload and derives its stable controller identity.
-func triggerConflictPreviewDataAndKey(result queryResult, preview queryPreview) (triggerConflictPreviewData, string, error) {
-	var data triggerConflictPreviewData
-	if err := json.Unmarshal([]byte(preview.PreviewData), &data); err != nil {
-		return triggerConflictPreviewData{}, "", fmt.Errorf("decode trigger keyword conflict: %w", err)
-	}
-	if len(data.Plugins) == 0 {
-		return triggerConflictPreviewData{}, "", fmt.Errorf("trigger keyword conflict has no plugins")
-	}
-	hash := sha256.Sum256([]byte(preview.PreviewData))
-	return data, fmt.Sprintf("%s|%s|%x", result.QueryID, result.ID, hash), nil
-}
-
-// activateTriggerConflictPreview prepares the conflict form before rendering.
-func (a *App) activateTriggerConflictPreview(result queryResult, preview queryPreview) error {
-	data, key, err := triggerConflictPreviewDataAndKey(result, preview)
-	if err != nil {
-		return err
-	}
-	changed := a.triggerConflict != nil && a.triggerConflict.key != key
-	if changed {
-		a.deactivateTriggerConflictPreview()
-	}
-
-	if a.triggerConflict == nil || a.triggerConflict.key != key {
-		definitions := make([]formDefinition, 0, len(data.Plugins))
-		values := make(map[string]string, len(data.Plugins))
-		initial := make(map[string]string, len(data.Plugins))
-		pluginIDs := make([]string, 0, len(data.Plugins))
-		for _, plugin := range data.Plugins {
-			if plugin.PluginID == "" {
+		if len(keywords) == 0 {
+			v.errors[key] = language.translate("i18n:plugin_manager_trigger_keyword_conflict_empty")
+		}
+		for _, keyword := range keywords {
+			if keyword == "*" {
 				continue
 			}
-			label := plugin.PluginName
-			if label == "" {
-				label = plugin.PluginID
+			owner, seen := owners[keyword]
+			name, reserved := state.reserved[keyword]
+			if !seen && !reserved {
+				owners[keyword] = i
+				continue
 			}
-			value := strings.Join(plugin.TriggerKeywords, ", ")
-			definitions = append(definitions, formDefinition{Type: "textbox", Value: formDefinitionValue{Key: plugin.PluginID, Label: label, Tooltip: "Comma-separated trigger keywords"}})
-			pluginIDs = append(pluginIDs, plugin.PluginID)
-			values[plugin.PluginID] = value
-			initial[plugin.PluginID] = value
-		}
-		if len(definitions) == 0 {
-			return fmt.Errorf("trigger keyword conflict has no valid plugin ids")
-		}
-		fields := newFormFieldsState(definitions, values, false)
-		a.triggerConflict = &triggerConflictPreviewState{
-			formFieldsState: fields,
-			key:             key,
-			keyword:         data.Keyword,
-			title:           data.Title,
-			message:         data.Message,
-			pluginIDs:       pluginIDs,
-			initial:         initial,
+			v.duplicates[keyword] = true
+			if seen && owner == i {
+				v.errors[key] = language.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_plugin")
+				continue
+			}
+			invalid := key
+			if seen {
+				other := state.definitions[owner]
+				name = other.Value.Label
+				// Point to the field that introduced a collision, never to a fixed owner.
+				if field.readOnly || (v.changes[other.Value.Key] != "" && v.changes[key] == "") {
+					invalid, name = other.Value.Key, field.Value.Label
+				}
+			}
+			if v.errors[invalid] == "" {
+				v.errors[invalid] = fmt.Sprintf(language.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_other_plugin"), name)
+			}
 		}
 	}
+	state.validation = v
+}
+
+func (a *App) buildTriggerConflictPreview(result queryResult, preview queryPreview, palette uiPalette, width, height, imageScale float32) woxwidget.Widget {
+	props := a.triggerConflictPreviewProps(result, preview, palette, width, height, imageScale)
+	return previewview.QueryFormPreviewView(props)
+}
+
+// triggerConflictPreviewProps adds plugin identity and inline keyword emphasis to the shared query form.
+func (a *App) triggerConflictPreviewProps(result queryResult, preview queryPreview, palette uiPalette, width, height, imageScale float32) previewview.QueryFormPreviewProps {
+	props := a.queryFormProps(triggerConflictFormID, palette, width, height)
+	state, err := a.conflicts.triggerConflictPreviewSnapshotFor(result, preview)
+	if err != nil {
+		props.FatalError = a.language.translate("i18n:ui_preview_unavailable")
+		return props
+	}
+	props.Title, props.Message = state.title, state.message
+	props.SaveDisabled = !state.canSave
+	theme := props.Theme.Controls
+	callbacks := formFieldCallbacks{
+		focus:       a.conflicts.focusTriggerConflictField,
+		setText:     a.conflicts.setTriggerConflictText,
+		onKey:       a.conflicts.onTriggerConflictPreviewKey,
+		fieldErrors: state.fieldErrors,
+		richRuns: func(value string) []woxcomponent.TextFieldRichRun {
+			return triggerKeywordHighlights(value, state.duplicates, theme)
+		},
+	}
+	for _, icon := range state.pluginIcons {
+		if icon.ImageType == "" || icon.ImageData == "" {
+			continue
+		}
+		callbacks.labelIcon = func(index int) (*woxui.Image, bool) {
+			if imageScale <= 0 || a.conflicts.imageForSurface == nil {
+				return nil, true
+			}
+			pixels := physicalImageSize(int(theme.Scaled(launcherview.FormFieldLabelIconSize)), imageScale)
+			return a.conflicts.imageForSurface(state.pluginIcons[index], pixels, theme.Background), true
+		}
+		break
+	}
+	a.populateQueryForm(&props, state.formFieldsSnapshot, callbacks, state.saving, a.conflicts.submitTriggerConflictPreview)
+	return props
+}
+
+// triggerKeywordHighlights maps exact comma-delimited tokens to editor rune offsets,
+// keeping punctuation, whitespace, selection and IME composition intact.
+func triggerKeywordHighlights(value string, duplicates map[string]bool, theme woxcomponent.ControlTheme) []woxcomponent.TextFieldRichRun {
+	if len(duplicates) == 0 {
+		return nil
+	}
+	var runs []woxcomponent.TextFieldRichRun
+	offset := 0
+	for part := range strings.SplitSeq(value, ",") {
+		keyword := strings.TrimSpace(part)
+		if duplicates[keyword] {
+			prefix, _, _ := strings.Cut(part, keyword)
+			start := offset + utf8.RuneCountInString(prefix)
+			background := theme.Warning
+			background.A = 44
+			runs = append(runs, woxcomponent.TextFieldRichRun{Start: start, End: start + utf8.RuneCountInString(keyword), Color: theme.Text, Background: background, BackgroundRadius: theme.Scaled(3), Underline: true})
+		}
+		offset += utf8.RuneCountInString(part) + 1
+	}
+	return runs
+}
+
+// activateTriggerConflictPreview decodes the plugin and keyword snapshots only once per result.
+func (a *triggerConflictController) activateTriggerConflictPreview(result queryResult, preview queryPreview) error {
+	key := queryFormPreviewKey(result, preview)
+	if a.triggerConflict != nil && a.triggerConflict.key == key {
+		return nil
+	}
+	a.deactivateTriggerConflictPreview()
+	a.triggerConflict = nil
+	var data triggerConflictPreviewData
+	if err := json.Unmarshal([]byte(preview.PreviewData), &data); err != nil {
+		return fmt.Errorf("decode trigger keyword conflict: %w", err)
+	}
+	definitions := make([]formDefinition, 0, len(data.Plugins))
+	values := make(map[string]string, len(data.Plugins))
+	initial := make(map[string]string, len(data.Plugins))
+	pluginIcons := make([]woxImage, 0, len(data.Plugins))
+	for _, item := range data.Plugins {
+		if item.PluginID == "" {
+			continue
+		}
+		label := item.PluginName
+		if label == "" {
+			label = item.PluginID
+		}
+		field := formDefinition{Type: "textbox", readOnly: item.ReadOnly, Value: formDefinitionValue{Key: item.PluginID, Label: label}}
+		if item.ReadOnly {
+			field.Value.Tooltip = "i18n:ui_plugin_trigger_keyword_dynamic_tooltip"
+		}
+		definitions = append(definitions, field)
+		pluginIcons = append(pluginIcons, item.Icon)
+		values[item.PluginID] = strings.Join(item.TriggerKeywords, ", ")
+		initial[item.PluginID] = strings.Join(splitPluginTriggerKeywords(values[item.PluginID]), ",")
+	}
+	if len(definitions) == 0 {
+		return fmt.Errorf("trigger keyword conflict has no valid plugin ids")
+	}
+	if data.Title == "" {
+		data.Title = fmt.Sprintf(a.language.translate("i18n:plugin_manager_trigger_keyword_conflict_title"), data.Keyword)
+	}
+	if data.Message == "" {
+		data.Message = fmt.Sprintf(a.language.translate("i18n:plugin_manager_trigger_keyword_conflict_resolution_message"), data.Keyword)
+	}
+	a.triggerConflict = &triggerConflictPreviewState{
+		formFieldsState: newFormFieldsState(definitions, values, false),
+		key:             key,
+		title:           data.Title,
+		message:         data.Message,
+		pluginIcons:     pluginIcons,
+		initial:         initial,
+		reserved:        data.ReservedKeywords,
+	}
+	a.triggerConflict.validate(a.language)
 	return nil
 }
 
-// triggerConflictPreviewSnapshotFor returns prepared conflict form state.
-func (a *App) triggerConflictPreviewSnapshotFor(result queryResult, preview queryPreview) (*triggerConflictPreviewSnapshot, error) {
-	_, key, err := triggerConflictPreviewDataAndKey(result, preview)
-	if err != nil {
-		return nil, err
-	}
-	if a.triggerConflict == nil || a.triggerConflict.key != key {
+// triggerConflictPreviewSnapshotFor returns only the draft belonging to this result.
+func (a *triggerConflictController) triggerConflictPreviewSnapshotFor(result queryResult, preview queryPreview) (*triggerConflictPreviewSnapshot, error) {
+	if a.triggerConflict == nil || a.triggerConflict.key != queryFormPreviewKey(result, preview) {
 		return nil, fmt.Errorf("trigger keyword conflict is not ready")
 	}
 	return snapshotTriggerConflictPreviewLocked(a.triggerConflict), nil
 }
 
+// Initial conflicts are already described by the header and highlights. Report
+// field errors once the user has changed the normalized draft.
 func snapshotTriggerConflictPreviewLocked(state *triggerConflictPreviewState) *triggerConflictPreviewSnapshot {
-	if state == nil {
-		return nil
-	}
-	initial := make(map[string]string, len(state.initial))
-	for key, value := range state.initial {
-		initial[key] = value
+	errors := state.saveErrors
+	if len(state.validation.changes) > 0 && len(state.validation.errors) > 0 {
+		errors = state.validation.errors
 	}
 	return &triggerConflictPreviewSnapshot{
 		formFieldsSnapshot: snapshotFormFieldsLocked(&state.formFieldsState),
-		key:                state.key,
-		keyword:            state.keyword,
 		title:              state.title,
 		message:            state.message,
-		initial:            initial,
+		pluginIcons:        slices.Clone(state.pluginIcons),
 		saving:             state.saving,
-		error:              state.error,
+		canSave:            state.validation.canSave(),
+		duplicates:         maps.Clone(state.validation.duplicates),
+		fieldErrors:        maps.Clone(errors),
 	}
 }
 
-func parseTriggerKeywords(value string) []string {
-	parts := strings.Split(value, ",")
-	keywords := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if keyword := strings.TrimSpace(part); keyword != "" {
-			keywords = append(keywords, keyword)
-		}
-	}
-	return keywords
-}
-
-// onTriggerConflictPreviewKey keeps editing portable and leaves query focus on Escape.
-func (a *App) onTriggerConflictPreviewKey(event woxui.KeyEvent) bool {
+// focusFirstConflictField starts editing at the first configurable plugin.
+func (a *triggerConflictController) focusFirstConflictField() {
 	state := a.triggerConflict
-	active := state != nil && state.active
-	if !active {
+	if state == nil || state.saving || state.active {
+		return
+	}
+	if index := nextQueryFormField(state.definitions, -1, 1); index >= 0 {
+		a.requestConflictFieldFocus(index)
+	}
+}
+
+func (a *triggerConflictController) requestConflictFieldFocus(index int) {
+	requestQueryFormFocus(a.host(), triggerConflictFormID, a.focusTriggerConflictField, index)
+}
+
+// onTriggerConflictPreviewKey mirrors the single-line query requirement editor.
+func (a *triggerConflictController) onTriggerConflictPreviewKey(event woxui.KeyEvent) bool {
+	state := a.triggerConflict
+	if !event.Down || event.Composing || state == nil {
+		return false
+	}
+	if event.Key == woxui.KeyEnter && (event.Modifiers.HasPrimary() || event.Modifiers == 0 && state.active) {
+		if !event.Repeat {
+			a.submitTriggerConflictPreview()
+		}
+		return true
+	}
+	if !state.active {
 		return false
 	}
 	if event.Key == woxui.KeyEscape {
 		a.deactivateTriggerConflictPreview()
 		return true
 	}
-	if event.Key == woxui.KeyEnter && event.Modifiers.HasPrimary() {
-		a.submitTriggerConflictPreview()
-		return true
-	}
-	switch event.Key {
-	case woxui.KeyTab, woxui.KeyArrowDown:
-		delta := 1
-		if event.Key == woxui.KeyTab && event.Modifiers&woxui.KeyModifierShift != 0 {
-			delta = -1
-		}
-		a.moveTriggerConflictFocus(delta)
-	case woxui.KeyArrowUp:
-		a.moveTriggerConflictFocus(-1)
-	case woxui.KeyEnter:
-		return true
-	default:
-		return false
-	}
-	return true
+	return queryFormTextKey(event, false, a.moveTriggerConflictFocus)
 }
 
-func (a *App) onTriggerConflictPreviewTextInput(_ woxui.TextInputEvent) bool {
+func (a *triggerConflictController) onTriggerConflictPreviewTextInput(_ woxui.TextInputEvent) bool {
+	return a.triggerConflict != nil && a.triggerConflict.active
+}
+
+// moveTriggerConflictFocus skips any plugin whose trigger is owned by a runtime registration.
+func (a *triggerConflictController) moveTriggerConflictFocus(delta int) {
 	state := a.triggerConflict
-	active := state != nil && state.active
-	return active
-}
-
-func (a *App) editTriggerConflictKey(event woxui.KeyEvent) {
-	if state := a.triggerConflict; state != nil && state.active && state.editor != nil && state.focused >= 0 && state.focused < len(state.definitions) {
-		_, changed := handleFormEditorKey(state.editor, state.definitions[state.focused], event)
-		if changed {
-			syncFormFieldsEditorLocked(&state.formFieldsState)
-			state.error = ""
-		}
+	if index := nextQueryFormField(state.definitions, state.focused, delta); index >= 0 {
+		a.requestConflictFieldFocus(index)
 	}
-	_ = a.window.Invalidate()
 }
 
-func (a *App) moveTriggerConflictFocus(delta int) {
+// focusTriggerConflictField preserves the current editor when the host confirms a focus request.
+func (a *triggerConflictController) focusTriggerConflictField(index int) {
 	state := a.triggerConflict
-	if state == nil || len(state.definitions) == 0 {
-		return
-	}
-	syncFormFieldsEditorLocked(&state.formFieldsState)
-	index := state.focused
-	for step := 0; step < len(state.definitions); step++ {
-		index = (index + delta + len(state.definitions)) % len(state.definitions)
-		if formDefinitionFocusable(state.definitions[index]) {
-			setFormFieldsFocusLocked(&state.formFieldsState, index)
-			break
-		}
-	}
-	textInput := state.editor != nil
-	a.updateFormTextInput(textInput)
-	_ = a.window.Invalidate()
-}
-
-func (a *App) focusTriggerConflictField(index int) {
-	state := a.triggerConflict
-	if state == nil || state.saving || index < 0 || index >= len(state.definitions) {
+	if state == nil || state.saving || index < 0 || index >= len(state.definitions) || !formDefinitionFocusable(state.definitions[index]) || state.active && state.focused == index {
 		return
 	}
 	syncFormFieldsEditorLocked(&state.formFieldsState)
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
-	state.error = ""
-	textInput := state.editor != nil
-	a.updateFormTextInput(textInput)
-	_ = a.window.Invalidate()
+	a.updateFormTextInput(true)
+	_ = a.window().Invalidate()
 }
 
-func (a *App) setTriggerConflictText(index int, value string) {
-	changed := a.triggerConflict != nil && !a.triggerConflict.saving && setFormFieldsTextLocked(&a.triggerConflict.formFieldsState, index, value)
-	if changed {
-		a.triggerConflict.error = ""
-	}
-	if changed {
-		_ = a.window.Invalidate()
-	}
-}
-
-func (a *App) deactivateTriggerConflictPreview() {
-	wasActive := a.triggerConflict != nil && a.triggerConflict.active
-	if wasActive {
-		syncFormFieldsEditorLocked(&a.triggerConflict.formFieldsState)
-		a.triggerConflict.active = false
-	}
-	if !wasActive {
+// setTriggerConflictText revalidates all owners because editing one plugin can resolve another row.
+func (a *triggerConflictController) setTriggerConflictText(index int, value string) {
+	state := a.triggerConflict
+	if state == nil || state.saving || index < 0 || index >= len(state.definitions) || state.definitions[index].readOnly {
 		return
 	}
-	a.restoreQueryTextInput()
-	_ = a.window.Invalidate()
+	if setFormFieldsTextLocked(&state.formFieldsState, index, value) {
+		state.saveErrors = nil
+		state.validate(a.language)
+		_ = a.window().Invalidate()
+	}
 }
 
-// submitTriggerConflictPreview persists only changed plugins through the existing settings endpoint.
-func (a *App) submitTriggerConflictPreview() {
+// deactivateTriggerConflictPreview leaves edits intact when focus returns to the query.
+func (a *triggerConflictController) deactivateTriggerConflictPreview() {
+	state := a.triggerConflict
+	if state == nil || !state.active {
+		return
+	}
+	syncFormFieldsEditorLocked(&state.formFieldsState)
+	state.active = false
+	a.restoreQueryTextInput()
+	_ = a.window().Invalidate()
+}
+
+// submitTriggerConflictPreview writes only valid changes. Capture the write order
+// before leaving the UI thread so a replaced draft cannot affect the pending save.
+func (a *triggerConflictController) submitTriggerConflictPreview() {
 	state := a.triggerConflict
 	if state == nil || state.saving {
 		return
 	}
 	syncFormFieldsEditorLocked(&state.formFieldsState)
-	changes := make(map[string]string)
-	for _, pluginID := range state.pluginIDs {
-		value := state.values[pluginID]
-		keywords := parseTriggerKeywords(value)
-		if len(keywords) == 0 {
-			state.error = "Trigger keywords cannot be empty."
-			_ = a.window.Invalidate()
-			return
+	state.validate(a.language)
+	if !state.validation.canSave() {
+		if len(state.validation.changes) > 0 {
+			if index := firstFormFieldErrorIndex(state.definitions, state.validation.errors); index >= 0 {
+				a.requestConflictFieldFocus(index)
+			}
 		}
-		normalized := strings.Join(keywords, ",")
-		if normalized != strings.Join(parseTriggerKeywords(state.initial[pluginID]), ",") {
-			changes[pluginID] = normalized
-		}
-	}
-	if len(changes) == 0 {
-		state.active = false
-		a.restoreQueryTextInput()
-		_ = a.window.Invalidate()
+		_ = a.window().Invalidate()
 		return
+	}
+	changes := state.validation.changes
+	var ids []string
+	for _, field := range state.definitions {
+		if _, changed := changes[field.Value.Key]; changed {
+			ids = append(ids, field.Value.Key)
+		}
 	}
 	state.saving = true
 	state.active = false
-	state.error = ""
+	state.saveErrors = nil
 	state.revision++
 	revision := state.revision
-	key := state.key
-	pluginIDs := append([]string(nil), state.pluginIDs...)
 	a.restoreQueryTextInput()
-	_ = a.window.Invalidate()
-
+	_ = a.window().Invalidate()
 	util.Go(a.lifecycleCtx, "save trigger keyword conflict", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		var saveErr error
-		for _, pluginID := range pluginIDs {
-			value, changed := changes[pluginID]
-			if !changed {
-				continue
-			}
-			if err := a.services.UpdatePluginSettings(ctx, a.sessionID, pluginID, map[string]string{"TriggerKeywords": value}); err != nil {
-				saveErr = fmt.Errorf("save %s: %w", pluginID, err)
+		saved := 0
+		for _, id := range ids {
+			saveErr = a.services.UpdatePluginSettings(ctx, a.sessionID, id, map[string]string{"TriggerKeywords": changes[id]})
+			if saveErr != nil {
 				break
 			}
+			saved++
 		}
-		refreshQuery := false
 		if dispatchErr := a.runOnUI("apply trigger keyword conflict", func() {
-			current := a.triggerConflict != nil && a.triggerConflict.key == key && a.triggerConflict.revision == revision
-			if current {
-				a.triggerConflict.saving = false
-				if saveErr != nil {
-					a.triggerConflict.error = saveErr.Error()
-				}
-			}
-			if saveErr == nil {
-				query := a.query
-				query.QueryID = newID()
-				a.setQuery(query)
-				if err := a.applyWindowBounds(); err != nil {
-					log.Printf("resize launcher after trigger keyword conflict: %v", err)
-				}
-				refreshQuery = true
+			if a.triggerConflict != state || state.revision != revision {
 				return
 			}
-			_ = a.window.Invalidate()
+			state.saving = false
+			if saveErr == nil {
+				a.restartQueryOnUI()
+				return
+			}
+			// Each settings write commits separately. A retry must compare against
+			// the values already persisted, including when the user undoes an edit.
+			for _, id := range ids[:saved] {
+				state.initial[id] = changes[id]
+			}
+			state.validate(a.language)
+			state.saveErrors = map[string]string{ids[saved]: fmt.Sprintf(a.language.translate("i18n:plugin_manager_trigger_keyword_conflict_save_failed"), saveErr.Error())}
+			if index := firstFormFieldErrorIndex(state.definitions, state.saveErrors); index >= 0 {
+				a.requestConflictFieldFocus(index)
+			}
+			_ = a.window().Invalidate()
 		}); dispatchErr != nil {
-			log.Printf("dispatch trigger keyword conflict: %v", dispatchErr)
-			return
+			util.GetLogger().Warn(a.lifecycleCtx, "dispatch trigger keyword conflict failed: "+diagnostic.ErrorKind(dispatchErr))
 		}
 		if saveErr != nil {
-			log.Printf("save trigger keyword conflict: %v", saveErr)
-			return
-		}
-		if refreshQuery {
-			if err := a.sendCurrentQuery(); err != nil {
-				log.Printf("refresh query after trigger keyword conflict: %v", err)
-			}
+			util.GetLogger().Warn(a.lifecycleCtx, "save trigger keyword conflict failed: "+diagnostic.ErrorKind(saveErr))
 		}
 	})
 }

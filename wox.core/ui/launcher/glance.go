@@ -2,7 +2,6 @@ package launcher
 
 import (
 	"context"
-	"log"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +11,7 @@ import (
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 type glanceRef struct {
@@ -57,13 +57,12 @@ type glanceCatalogItem struct {
 func (a *App) buildGlance(item glanceItem, hideIcon bool, palette uiPalette, width, imageScale float32, densityMetrics launcherDensityMetrics) woxwidget.Widget {
 	var icon *woxui.Image
 	if !hideIcon && item.Icon.ImageData != "" {
-		iconTint := palette.queryText
-		iconTint.A = uint8(float32(iconTint.A) * 0.8 * 0.72)
-		icon = a.imageForTint(item.Icon, &iconTint, physicalImageSize(int(densityMetrics.scaled(16)), imageScale))
+		iconTint := palette.componentTheme().GlanceIconTint()
+		icon = a.imageForTint(item.Icon, &iconTint, physicalImageSize(int(densityMetrics.scaled(launcherview.GlanceIconSize)), imageScale))
 	}
 	return launcherview.GlanceBoundary(launcherview.GlanceProps{
 		Text: item.Text, Tooltip: item.Tooltip, Width: width, Icon: icon, Theme: palette.componentTheme(), DensityScale: densityMetrics.scale,
-		OnTap: a.activateGlance, OnHover: a.setGlanceHover,
+		OnTap: a.glance.activateGlance, OnHover: a.glance.setGlanceHover,
 	})
 }
 
@@ -72,23 +71,15 @@ func (a *App) glanceEligibleLocked() bool {
 	if !a.visible || !a.generalSettings.Data().EnableGlance || primary.PluginID == "" || primary.GlanceID == "" {
 		return false
 	}
-	if a.query.QueryType != "input" || a.layout.Icon.ImageData != "" || len(a.layout.ScopeIcons) > 0 {
-		return false
-	}
-	if len(a.query.QueryScope.Plugins) > 0 {
-		return false
-	}
-	if a.query.QueryText == "" {
-		return true
-	}
-	return a.queryContextKnown && a.queryContext.IsGlobalQuery
+	// A retained Glance stays on screen during typing, but a new provider request waits for classification.
+	return a.querySession.globalAccessoryEligible(false)
 }
 
 // refreshGlance loads the selected global accessory and rejects replies for superseded query sessions.
-func (a *App) refreshGlance(reason, pluginID string, ids []string) {
+func (a *glanceController) refreshGlance(reason, pluginID string, ids []string) {
 	var request *glanceRefreshRequest
 	if err := a.runOnUI("prepare glance refresh", func() {
-		ref := a.generalSettings.Data().PrimaryGlance
+		ref := a.primaryGlance()
 		if pluginID != "" && (ref.PluginID != pluginID || (len(ids) > 0 && !slices.Contains(ids, ref.GlanceID))) {
 			return
 		}
@@ -100,18 +91,27 @@ func (a *App) refreshGlance(reason, pluginID string, ids []string) {
 		if a.glanceLoading && pluginID == "" && reason != "settingsChanged" {
 			return
 		}
-		a.cancelGlanceTimerLocked()
-		a.glanceRevision++
-		a.glanceLoading = true
-		request = &glanceRefreshRequest{ref: ref, reason: reason, revision: a.glanceRevision, queryID: a.query.QueryID}
+		request = a.beginGlanceRefreshOnUI(ref, reason)
 	}); err != nil {
-		log.Printf("dispatch glance refresh preparation: %v", err)
+		util.GetLogger().Warn(a.lifecycleCtx, "dispatch glance refresh preparation failed: "+diagnostic.ErrorKind(err))
 		return
 	}
-	if request == nil {
-		return
+	if request != nil {
+		a.loadGlance(request)
 	}
+}
 
+// beginGlanceRefreshOnUI reserves the generation before handing work to a
+// goroutine. A delayed worker must never supersede a later settings change.
+func (a *glanceController) beginGlanceRefreshOnUI(ref glanceRef, reason string) *glanceRefreshRequest {
+	a.cancelGlanceTimerLocked()
+	a.glanceRevision++
+	a.glanceLoading = true
+	return &glanceRefreshRequest{ref: ref, reason: reason, revision: a.glanceRevision, queryID: a.queryID()}
+}
+
+// loadGlance publishes provider output only while the request is current.
+func (a *glanceController) loadGlance(request *glanceRefreshRequest) {
 	util.Go(a.lifecycleCtx, "load glance catalog", a.loadGlanceCatalog)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	loaded, err := a.services.GlanceItems(ctx, a.sessionID, []plugin.GlanceKey{{PluginId: request.ref.PluginID, GlanceId: request.ref.GlanceID}}, plugin.GlanceRefreshReason(request.reason))
@@ -132,12 +132,12 @@ func (a *App) refreshGlance(reason, pluginID string, ids []string) {
 		}
 	}
 	if dispatchErr := a.runOnUI("apply glance refresh", func() {
-		if request.revision != a.glanceRevision || request.queryID != a.query.QueryID || request.ref != a.generalSettings.Data().PrimaryGlance || !a.glanceEligibleLocked() {
+		if request.revision != a.glanceRevision || request.queryID != a.queryID() || request.ref != a.primaryGlance() || !a.glanceEligibleLocked() {
 			return
 		}
 		a.glanceLoading = false
 		if err != nil {
-			log.Printf("refresh glance: %v", err)
+			util.GetLogger().Warn(a.lifecycleCtx, "refresh glance failed: "+diagnostic.ErrorKind(err))
 			a.glanceItem = nil
 		} else {
 			a.glanceItem = selected
@@ -145,7 +145,7 @@ func (a *App) refreshGlance(reason, pluginID string, ids []string) {
 		}
 		a.invalidateLauncherBoundary(launcherview.GlanceBoundaryKey)
 	}); dispatchErr != nil {
-		log.Printf("dispatch glance refresh result: %v", dispatchErr)
+		util.GetLogger().Warn(a.lifecycleCtx, "dispatch glance refresh result failed: "+diagnostic.ErrorKind(dispatchErr))
 	}
 }
 
@@ -165,14 +165,14 @@ func glanceItemFromUI(item plugin.GlanceItemUI) glanceItem {
 	}
 }
 
-func (a *App) cancelGlanceTimerLocked() {
+func (a *glanceController) cancelGlanceTimerLocked() {
 	if a.glanceTimer != nil {
 		a.glanceTimer.Stop()
 		a.glanceTimer = nil
 	}
 }
 
-func (a *App) stopGlanceLocked(clear bool) {
+func (a *glanceController) stopGlanceLocked(clear bool) {
 	a.glanceRevision++
 	a.glanceLoading = false
 	a.cancelGlanceTimerLocked()
@@ -181,13 +181,13 @@ func (a *App) stopGlanceLocked(clear bool) {
 	}
 }
 
-func (a *App) setGlanceHover(inside bool, text string, anchor woxui.Rect) {
-	a.setNativeHoverTooltip(&a.glanceTooltipRevision, "go-ui-glance", "update glance tooltip", inside, text, anchor, "top", func() *woxui.Window { return a.window })
+func (a *glanceController) setGlanceHover(inside bool, text string, anchor woxui.Rect) {
+	a.tooltips.setNativeHoverTooltip(&a.glanceTooltipRevision, "go-ui-glance", "update glance tooltip", inside, text, anchor, "top", func() *woxui.Window { return a.window() })
 }
 
-func (a *App) scheduleGlanceRefreshLocked(ref glanceRef) {
+func (a *glanceController) scheduleGlanceRefreshLocked(ref glanceRef) {
 	interval := 60 * time.Second
-	for _, item := range a.appearanceSettings.Snapshot().GlanceCatalog {
+	for _, item := range a.catalog() {
 		if item.Ref == ref && item.RefreshIntervalMs > 0 {
 			interval = time.Duration(item.RefreshIntervalMs) * time.Millisecond
 			break
@@ -207,10 +207,10 @@ func (a *App) scheduleGlanceRefreshLocked(ref glanceRef) {
 // glance refresh against the newly cached catalog without giving the controller a back-reference to *App.
 func (a *App) loadGlanceCatalog() {
 	a.appearanceSettings.ReloadGlanceCatalog(context.Background(), a.services, a.sessionID, func() {
-		if a.glanceItem != nil {
-			a.scheduleGlanceRefreshLocked(a.generalSettings.Data().PrimaryGlance)
+		if a.glance.glanceItem != nil {
+			a.glance.scheduleGlanceRefreshLocked(a.generalSettings.Data().PrimaryGlance)
 		}
-		if a.settingsOpen || a.onboardingOpen {
+		if a.settingsWindow.open || a.onboarding.isOpen() {
 			util.Go(a.lifecycleCtx, "load glance picker previews", a.loadGlancePickerPreviews)
 		}
 	})
@@ -221,7 +221,7 @@ func (a *App) loadGlancePickerPreviews() {
 }
 
 // activateGlance preserves plugin actions and refreshes informational items on demand.
-func (a *App) activateGlance() {
+func (a *glanceController) activateGlance() {
 	if a.glanceItem == nil {
 		return
 	}
@@ -234,7 +234,7 @@ func (a *App) activateGlance() {
 	})
 }
 
-func (a *App) executeGlanceAction() {
+func (a *glanceController) executeGlanceAction() {
 	item := a.glanceItem
 	if item == nil || item.Action == nil {
 		return
@@ -247,12 +247,12 @@ func (a *App) executeGlanceAction() {
 		err := a.services.ExecuteGlanceAction(ctx, a.sessionID, pluginID, glanceID, action.ID)
 		cancel()
 		if err != nil {
-			log.Printf("execute glance action: %v", err)
+			util.GetLogger().Warn(a.lifecycleCtx, "execute glance action failed: "+diagnostic.ErrorKind(err))
 			return
 		}
 		if !action.PreventHideAfterAction {
 			if err := a.hideWindow(true); err != nil {
-				log.Printf("hide after glance action: %v", err)
+				util.GetLogger().Warn(a.lifecycleCtx, "hide after glance action failed: "+diagnostic.ErrorKind(err))
 			}
 		}
 	})
@@ -261,5 +261,5 @@ func (a *App) executeGlanceAction() {
 func (a *App) reloadGlanceCatalogFromCore() {
 	a.appearanceSettings.ResetGlanceCatalog()
 	a.loadGlanceCatalog()
-	a.refreshGlance("settingsChanged", "", nil)
+	a.glance.refreshGlance("settingsChanged", "", nil)
 }

@@ -54,7 +54,7 @@ func FormatAvailableToolsPrompt(tools []common.Tool) string {
 	})
 
 	var builder strings.Builder
-	builder.WriteString("Tool catalog: builtin tools are already enabled and callable now. MCP and other catalog tools are discoverable but must be loaded with load_tools before they can be called. Use load_tools with exact names from the tool_catalog. Loaded tools become callable in the next model step.\n")
+	builder.WriteString("Tool catalog: builtin tools and mentioned plugin tools are already enabled and callable now. MCP and other catalog tools are discoverable but must be loaded with load_tools before they can be called. Use load_tools with exact names from the tool_catalog. Loaded tools become callable in the next model step.\n")
 	builder.WriteString("<tool_catalog>\n")
 
 	count := 0
@@ -154,7 +154,7 @@ func appendToolsByName(current []common.Tool, names []string) []common.Tool {
 	}
 
 	for _, name := range names {
-		if seen[name] || IsRuntimeOnlyTool(name) {
+		if seen[name] || IsRuntimeOnlyTool(name) || IsBuiltinToolDisabled(name, DisabledBuiltinTools()) {
 			continue
 		}
 		tool, ok := GetToolRegistry().Get(name)
@@ -190,10 +190,52 @@ func formatAvailableToolEntry(tool common.Tool) string {
 }
 
 func toolServerName(tool common.Tool) string {
+	if tool.Source == common.ToolSourcePlugin {
+		return strings.TrimSpace(tool.PluginName)
+	}
 	if tool.ServerConfig == nil {
 		return ""
 	}
 	return tool.ServerConfig.Name
+}
+
+// AnnotateToolCalls fills source and MCP server metadata on streamed tool calls.
+func AnnotateToolCalls(toolCalls []common.ToolCallInfo, tools []common.Tool) {
+	for i := range toolCalls {
+		AnnotateToolCall(&toolCalls[i], tools)
+	}
+}
+
+// AnnotateToolCall fills source and MCP server metadata for one tool call.
+func AnnotateToolCall(toolCall *common.ToolCallInfo, tools []common.Tool) {
+	if toolCall == nil || strings.TrimSpace(toolCall.Name) == "" {
+		return
+	}
+	if tool, ok := findToolByName(tools, toolCall.Name); ok {
+		ApplyToolOrigin(toolCall, tool)
+		return
+	}
+	if tool, ok := GetToolRegistry().Get(toolCall.Name); ok {
+		ApplyToolOrigin(toolCall, tool)
+	}
+}
+
+// ApplyToolOrigin copies the registered tool's source identity onto a call.
+func ApplyToolOrigin(toolCall *common.ToolCallInfo, tool common.Tool) {
+	if toolCall == nil {
+		return
+	}
+	toolCall.Source = tool.Source
+	toolCall.Server = toolServerName(tool)
+}
+
+func findToolByName(tools []common.Tool, name string) (common.Tool, bool) {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return tool, true
+		}
+	}
+	return common.Tool{}, false
 }
 
 func compactDescription(value string, maxLen int) string {

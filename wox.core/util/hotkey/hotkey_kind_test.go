@@ -1,9 +1,24 @@
 package hotkey
 
 import (
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// TestWindowsKeyRegistersWithoutOpeningOtherModifierOnlyShortcuts keeps the
+// launcher exception limited to one Windows key and leaves dictation intact.
+func TestWindowsKeyRegistersWithoutOpeningOtherModifierOnlyShortcuts(t *testing.T) {
+	for _, key := range []string{"left_win", "right_win", "left_alt", "left_ctrl", "left_win+left_shift"} {
+		spec := mustParseHotkeySpec(t, key)
+		kind, err := resolveHotkeyKind(spec, false, registerOptions{})
+		allowed := runtime.GOOS == "windows" && (key == "left_win" || key == "right_win")
+		if allowed && (err != nil || kind != hotkeyKindPressModifier) || !allowed && err == nil {
+			t.Fatalf("ordinary registration of %s: kind=%s err=%v", key, kind, err)
+		}
+	}
+}
 
 func TestResolveHotkeyKindForModifierChordByRegistrationIntent(t *testing.T) {
 	spec := mustParseHotkeySpec(t, "left_alt")
@@ -32,6 +47,8 @@ func TestResolveHotkeyKindForModifierChordByRegistrationIntent(t *testing.T) {
 func TestResolveHotkeyKindRejectsReleaseForNonModifierChord(t *testing.T) {
 	cases := []string{
 		"ctrl+space",
+		"ctrl+,",
+		"ctrl+.",
 		"ctrl+ctrl",
 		"capslock+e",
 	}
@@ -47,6 +64,20 @@ func TestResolveHotkeyKindRejectsReleaseForNonModifierChord(t *testing.T) {
 				t.Fatalf("expected release error, got: %v", err)
 			}
 		})
+	}
+}
+
+// TestStandaloneHoldKinds keeps supported keys distinct from modifier holds.
+func TestStandaloneHoldKinds(t *testing.T) {
+	values := []string{"delete", "insert"}
+	for i := 1; i <= 24; i++ {
+		values = append(values, fmt.Sprintf("f%d", i))
+	}
+	for _, value := range values {
+		kind, err := resolveHotkeyKind(mustParseHotkeySpec(t, value), true, registerOptions{})
+		if err != nil || kind != hotkeyKindHoldKey {
+			t.Fatalf("%s: kind=%s err=%v", value, kind, err)
+		}
 	}
 }
 

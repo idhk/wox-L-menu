@@ -2,16 +2,44 @@ package common
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/tmc/langchaingo/jsonschema"
+	"wox/common/jsonschema"
 )
 
 type ConversationRole string
 type ProviderName string
+
+// AIProtocol is a per-connection preference. Existing settings omit it and use Auto.
+type AIProtocol string
+
+const (
+	AIProtocolAuto            AIProtocol = ""
+	AIProtocolResponses       AIProtocol = "responses"
+	AIProtocolChatCompletions AIProtocol = "chat-completions"
+)
+
+const ProviderNameLMStudio ProviderName = "lmstudio"
+
+// IsInstalledCLI identifies providers that reuse a locally authenticated command.
+func (p ProviderName) IsInstalledCLI() bool {
+	switch p {
+	case "antigravity-cli", "claude-cli", "codex-cli", "opencode-cli", "grok-cli":
+		return true
+	}
+	return false
+}
+
+// SupportsThinkingMode identifies adapters with a separate on/off request field.
+// A list of effort levels alone does not imply that reasoning can be disabled.
+func (p ProviderName) SupportsThinkingMode() bool {
+	return p == "deepseek" || p == "siliconflow"
+}
+
 type ChatStreamDataStatus string
 type ChatThinkingMode string
 
@@ -54,12 +82,18 @@ const (
 type ChatStreamFunc func(result ChatStreamData)
 
 type ChatStreamData struct {
-	Status ChatStreamDataStatus
+	ProviderOutput []json.RawMessage `json:"-"`
+	Status         ChatStreamDataStatus
 	// Aggregated data, E.g. Data is streamed by 3 chunks, then Data1 = chunk1, Data2 = chunk1 + chunk2, Data3 = chunk1 + chunk2 + chunk3
 	Data string
 	// Reasoning content from models that support reasoning (e.g., DeepSeek, OpenAI o1). Separate from Data for clean processing.
 	Reasoning string
 	ToolCalls []ToolCallInfo
+	// Conversations preserves interleaved assistant/tool output from agent providers.
+	// When absent, consumers use the legacy aggregated fields above.
+	Conversations []Conversation
+	// IterationLimitReached identifies a terminal limit error for internal chat consumers.
+	IterationLimitReached bool `json:"-"`
 }
 
 func (c *ChatStreamData) IsNotFinished() bool {
@@ -104,6 +138,8 @@ func (c *ChatStreamData) ToMarkdown() string {
 type ToolCallInfo struct {
 	Id        string
 	Name      string
+	Source    ToolSource
+	Server    string
 	Arguments map[string]any
 	Status    ToolCallStatus
 
@@ -111,6 +147,36 @@ type ToolCallInfo struct {
 	Response       string
 	StartTimestamp int64
 	EndTimestamp   int64
+}
+
+// OriginLabel returns a source-qualified tool name for UI and logs.
+// MCP tools use "server/name"; builtin tools use "builtin/name".
+func (t ToolCallInfo) OriginLabel() string {
+	return FormatToolOrigin(t.Source, t.Server, t.Name)
+}
+
+// FormatToolOrigin qualifies a tool name with builtin or MCP server identity.
+func FormatToolOrigin(source ToolSource, server, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	switch source {
+	case ToolSourceMCP:
+		if server = strings.TrimSpace(server); server != "" {
+			return server + "/" + name
+		}
+		return string(ToolSourceMCP) + "/" + name
+	case ToolSourceBuiltin:
+		return string(ToolSourceBuiltin) + "/" + name
+	case ToolSourcePlugin:
+		if server = strings.TrimSpace(server); server != "" {
+			return string(ToolSourcePlugin) + "/" + server + "/" + name
+		}
+		return string(ToolSourcePlugin) + "/" + name
+	default:
+		return name
+	}
 }
 
 type ToolCallStatus string
@@ -123,21 +189,108 @@ type AISkillRef struct {
 	Source string
 }
 
+// AIMentionKind identifies one @mention family in AI Chat. Plugins are the first kind.
+// To add another family: define a kind, register it in IsAIMentionKind, supply a catalog
+// source, choose the {kind:payload} tag body, and handle that kind at runtime.
+type AIMentionKind string
+
+const (
+	AIMentionKindPlugin AIMentionKind = "plugin"
+)
+
+// IsAIMentionKind reports whether kind is a chat @mention family. {skill:...} is not.
+func IsAIMentionKind(kind string) bool {
+	switch AIMentionKind(kind) {
+	case AIMentionKindPlugin:
+		return true
+	default:
+		return false
+	}
+}
+
+// AIMentionRef is the stable message-level pointer to one @mention.
+type AIMentionRef struct {
+	Kind AIMentionKind
+	Id   string
+	Name string
+}
+
+// AIPluginMention is one plugin the chat composer can @mention.
+type AIPluginMention struct {
+	Id     string
+	Name   string
+	NameEn string
+	Icon   WoxImage
+}
+
+// AIChatAttachment preserves user-provided material separately from instructions.
+// URL holds a managed image reference or an original file path; quotes keep their Text.
+type AIChatAttachment struct {
+	ID       string
+	Kind     string
+	Name     string `json:",omitempty"`
+	Text     string `json:",omitempty"`
+	MimeType string `json:",omitempty"`
+	URL      string `json:",omitempty"`
+}
+
+const (
+	AIChatAttachmentQuote  = "quote"
+	AIChatAttachmentImage  = "image"
+	AIChatAttachmentFile   = "file"
+	AIChatAttachmentFolder = "folder"
+)
+
 type Conversation struct {
-	Id           string
-	Role         ConversationRole
-	Text         string
-	Reasoning    string // Reasoning content from models that support reasoning (e.g., DeepSeek, OpenAI o1, qwen3)
-	Images       []WoxImage
-	SkillRefs    []AISkillRef
-	ToolCallInfo ToolCallInfo
-	Timestamp    int64
+	// ProviderOutput carries opaque items between tool rounds only. They must
+	// never be persisted, forwarded over IPC or replayed to a different provider.
+	ProviderOutput []json.RawMessage `json:"-"`
+	Id             string
+	Role           ConversationRole
+	Text           string
+	Reasoning      string             // Reasoning content from models that support reasoning (e.g., DeepSeek, OpenAI o1, qwen3)
+	Attachments    []AIChatAttachment `json:",omitempty"`
+	Images         []WoxImage
+	SkillRefs      []AISkillRef
+	Mentions       []AIMentionRef
+	ToolCallInfo   ToolCallInfo
+	Timestamp      int64
 }
 
 type AIProviderInfo struct {
 	Name        ProviderName
 	Icon        WoxImage
 	DefaultHost string
+}
+
+// Capability leaves unreported features unknown for custom and offline providers.
+type Capability uint8
+
+const (
+	UnknownCapability Capability = iota
+	Supported
+	Unsupported
+)
+
+func Supports(value bool) Capability {
+	if value {
+		return Supported
+	}
+	return Unsupported
+}
+
+// ModelCapabilities describes the current transport, never the saved model identity.
+type ModelCapabilities struct {
+	DisplayName                                    string
+	Deprecated                                     bool
+	Chat, Images, Tools, Reasoning, ThinkingToggle Capability
+	ContextLimit, InputLimit, OutputLimit          int
+}
+
+// ChatReasoning applies only to main turns in this conversation.
+type ChatReasoning struct {
+	ThinkingMode    ChatThinkingMode `json:",omitempty"`
+	ReasoningEffort string           `json:",omitempty"`
 }
 
 type Model struct {
@@ -155,7 +308,10 @@ func (m *Model) ProviderName() string {
 }
 
 type AIChatData struct {
+	ChatReasoning
+	ContextTokens     int `json:",omitempty"`
 	Id                string
+	ProjectId         string `json:",omitempty"`
 	Title             string
 	Conversations     []Conversation
 	CompactionEntries []AIChatCompactionEntry
@@ -323,8 +479,10 @@ func cloneDebugConversations(conversations []Conversation) []Conversation {
 	cloned := make([]Conversation, len(conversations))
 	for i, conversation := range conversations {
 		cloned[i] = conversation
+		cloned[i].Attachments = append([]AIChatAttachment(nil), conversation.Attachments...)
 		cloned[i].Images = append([]WoxImage(nil), conversation.Images...)
 		cloned[i].SkillRefs = append([]AISkillRef(nil), conversation.SkillRefs...)
+		cloned[i].Mentions = append([]AIMentionRef(nil), conversation.Mentions...)
 		cloned[i].ToolCallInfo = cloneDebugToolCallInfo(conversation.ToolCallInfo)
 	}
 	return cloned
@@ -347,6 +505,14 @@ type AIChatPreviewData struct {
 	ActiveChat   AIChatData
 	ActiveChatId string
 	Chats        []AIChatData
+	SidebarOpen  bool
+	// InitialAttachments seeds the composer without adding a conversation.
+	InitialAttachments []AIChatAttachment `json:",omitempty"`
+}
+
+// AIChatSidebarSettings is an internal capability for the shared chat sidebar preference.
+type AIChatSidebarSettings interface {
+	SetChatSidebarOpen(context.Context, bool) error
 }
 
 type AIChater interface {
@@ -357,6 +523,7 @@ type AIChater interface {
 	SummarizeChat(ctx context.Context, chatId string) bool
 	GetAllTools(ctx context.Context) []MCPTool
 	GetAllSkills(ctx context.Context) []Skill
+	ListMentionablePlugins(ctx context.Context) []AIPluginMention
 	ReloadMCPServers(ctx context.Context, notifyUI bool)
 	ReloadSkills(ctx context.Context) error
 	GetDefaultModel(ctx context.Context) Model
@@ -368,11 +535,28 @@ type AIChater interface {
 var EmptyChatOptions = ChatOptions{}
 
 type ChatOptions struct {
-	Tools          []Tool
-	ThinkingMode   ChatThinkingMode
-	LoopPolicy     LoopPolicy
-	DebugTrace     *AIChatDebugTrace
-	DebugTraceName string
+	Tools        []Tool
+	ThinkingMode ChatThinkingMode
+	// Per-command overrides stay within core. Raw request fields are never accepted from the plugin wire.
+	ReasoningEffort string `json:"-"`
+	ExtraBody       string `json:"-"`
+	LoopPolicy      LoopPolicy
+	DebugTrace      *AIChatDebugTrace
+	DebugTraceName  string
+	// ExecuteTool is installed by the core chat loop for agent transports. It never crosses the SDK wire.
+	ExecuteTool func(context.Context, AgentToolExecutionOption) AgentToolExecutionResult `json:"-"`
+}
+
+// AgentToolExecutionOption routes an installed agent's tool call through Wox's normal executor.
+type AgentToolExecutionOption struct {
+	Tool     Tool
+	Call     ToolCallInfo
+	OnUpdate func(ToolCallInfo)
+}
+
+type AgentToolExecutionResult struct {
+	Result ToolResult
+	Call   ToolCallInfo
 }
 
 type MCPTool struct {
@@ -394,18 +578,23 @@ type ToolSource string
 const (
 	ToolSourceMCP     ToolSource = "mcp"
 	ToolSourceBuiltin ToolSource = "builtin"
+	ToolSourcePlugin  ToolSource = "plugin"
 )
 
 // Tool is the unified representation that the AI consumes for any callable tool.
 // MCPTool is kept for backward compatibility; MCP tools are wrapped into Tool
 // at the registry layer. Builtin tools use this type directly.
 type Tool struct {
-	Name         string
-	Description  string
-	Parameters   jsonschema.Definition
+	Name        string
+	Description string
+	Parameters  jsonschema.Definition
+	// InputSchema preserves complete plugin schemas; when nil, providers use Parameters.
+	InputSchema  map[string]any
 	Callback     func(ctx context.Context, args map[string]any) (ToolResult, error)
 	Source       ToolSource
-	ServerConfig *AIChatMCPServerConfig // nil for builtin tools
+	ServerConfig *AIChatMCPServerConfig // nil for builtin and plugin tools
+	PluginId     string                 // owning plugin for ToolSourcePlugin
+	PluginName   string                 // display name for ToolSourcePlugin origin labels
 }
 
 // ToolResult replaces the legacy (Conversation, error) tool callback return.
@@ -479,15 +668,75 @@ type Skill struct {
 	Icon         WoxImage
 }
 
+// AIConfigurableBuiltinTool is one built-in tool the settings page can toggle.
+type AIConfigurableBuiltinTool struct {
+	Name        string
+	Description string
+}
+
+// AIChatMCPServerAuth is the Cursor-style static OAuth client for a remote MCP server.
+type AIChatMCPServerAuth struct {
+	ClientID     string   `json:"CLIENT_ID,omitempty"`
+	ClientSecret string   `json:"CLIENT_SECRET,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+}
+
+// AIChatMCPServerConfig is the settings projection of one mcpServers JSON entry.
 type AIChatMCPServerConfig struct {
 	Name     string
 	Type     AIChatMCPServerType
 	Disabled bool
 
-	// for stdio server
+	// STDIO process
 	Command              string
-	EnvironmentVariables []string //key=value
+	Args                 []string `json:",omitempty"`
+	WorkingDirectory     string   `json:",omitempty"`
+	EnvironmentVariables []string // key=value
+	EnvFile              string   `json:",omitempty"`
+	EnvVars              []string `json:",omitempty"`
 
-	// for streamable http server
-	Url string
+	// Streamable HTTP
+	Url               string               `json:",omitempty"`
+	Headers           map[string]string    `json:",omitempty"`
+	HeadersHelper     string               `json:",omitempty"`
+	BearerTokenEnvVar string               `json:",omitempty"`
+	Auth              *AIChatMCPServerAuth `json:",omitempty"`
+
+	// Optional tool filter applied after the server advertises its tools.
+	EnabledTools  []string `json:",omitempty"`
+	DisabledTools []string `json:",omitempty"`
+
+	StartupTimeoutSec float64 `json:",omitempty"`
+	ToolTimeoutSec    float64 `json:",omitempty"`
+}
+
+// ChatMessageText exports references as plain text while leaving stored user instructions intact.
+func ChatMessageText(text string, attachments []AIChatAttachment) string {
+	var builder strings.Builder
+	for _, attachment := range attachments {
+		if attachment.Kind == AIChatAttachmentFile {
+			fmt.Fprintf(&builder, "Attached file: %s\nPath: %s\n\n", attachment.Name, attachment.URL)
+			continue
+		}
+		if attachment.Kind == AIChatAttachmentFolder {
+			fmt.Fprintf(&builder, "Attached folder: %s\nPath: %s\n\n", attachment.Name, attachment.URL)
+			continue
+		}
+		if attachment.Kind == AIChatAttachmentImage {
+			fmt.Fprintf(&builder, "Attached image: %s\n\n", attachment.Name)
+			continue
+		}
+		if attachment.Kind != AIChatAttachmentQuote {
+			continue
+		}
+		builder.WriteString("Quoted reference:\n")
+		for _, line := range strings.Split(attachment.Text, "\n") {
+			builder.WriteString("> ")
+			builder.WriteString(line)
+			builder.WriteByte('\n')
+		}
+		builder.WriteByte('\n')
+	}
+	builder.WriteString(text)
+	return strings.TrimSpace(builder.String())
 }

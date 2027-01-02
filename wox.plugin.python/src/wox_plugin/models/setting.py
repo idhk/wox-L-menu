@@ -11,7 +11,7 @@ text boxes, checkboxes, dropdowns, labels, and more.
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal
 
 
 class PluginSettingDefinitionType(str, Enum):
@@ -21,6 +21,8 @@ class PluginSettingDefinitionType(str, Enum):
     Each type represents a different kind of input or display element
     in the plugin settings panel.
     """
+
+    HOTKEY = "hotkey"
 
     HEAD = "head"
     """
@@ -38,6 +40,17 @@ class PluginSettingDefinitionType(str, Enum):
     single-line (default) or multi-line input.
     """
 
+    FILE_PATH = "filePath"
+
+    PASSWORD = "password"
+    """
+    Single-line password input field with masked display.
+
+    Shares the textbox value shape (Key, Label, DefaultValue, Tooltip,
+    MaxLines). Characters are displayed as bullets while typing and
+    copy is disabled. Suitable for API keys, tokens, and passwords.
+    """
+
     CHECKBOX = "checkbox"
     """
     Boolean toggle/checkbox.
@@ -52,6 +65,8 @@ class PluginSettingDefinitionType(str, Enum):
 
     Allows users to choose from a predefined list of options.
     Each option has a label (shown to user) and value (stored).
+    In static metadata, set Value.Filterable to true to show search.
+    Omitted values keep search disabled.
     """
 
     LABEL = "label"
@@ -78,6 +93,7 @@ class PluginSettingDefinitionType(str, Enum):
     and delete. Each column can have different data types.
     """
 
+    WOXVIEW = "woxview"
     DYNAMIC = "dynamic"
     """
     Dynamically loaded setting.
@@ -374,6 +390,26 @@ class PluginSettingValueTextBox(PluginSettingDefinitionValue):
 
 
 @dataclass
+class PluginSettingValueFilePath(PluginSettingDefinitionValue):
+    """A file path with optional picker extensions such as ["png", "jpg"]."""
+
+    label: str = ""
+    tooltip: str = ""
+    extensions: List[str] = field(default_factory=list)
+    validators: List[Dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "Key": self.key,
+            "Label": self.label,
+            "DefaultValue": self.default_value,
+            "Tooltip": self.tooltip,
+            "Extensions": self.extensions,
+            "Validators": self.validators,
+        }
+
+
+@dataclass
 class PluginSettingValueCheckBox(PluginSettingDefinitionValue):
     """
     Checkbox setting for boolean on/off values.
@@ -437,6 +473,19 @@ class PluginSettingValueCheckBox(PluginSettingDefinitionValue):
 
 
 @dataclass
+class PluginSettingValueWoxView(PluginSettingDefinitionValue):
+    """A valueless settings dialog entry (Wox >= 2.5.5)."""
+
+    label: str = ""
+    tooltip: str = ""
+    action_label: str = ""
+    size: Literal["small", "medium", "large"] = "medium"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"Key": self.key, "Label": self.label, "Tooltip": self.tooltip, "ActionLabel": self.action_label, "Size": self.size}
+
+
+@dataclass
 class PluginSettingValueLabel(PluginSettingDefinitionValue):
     """
     Static label for displaying informational text.
@@ -489,6 +538,169 @@ class PluginSettingValueLabel(PluginSettingDefinitionValue):
             "Content": self.content,
             "Tooltip": self.tooltip,
         }
+
+
+@dataclass
+class PluginSettingValueTableGroup:
+    """
+    A collapsible section in the table add/edit dialog.
+
+    Columns reference this group by ``key``. Title and collapse live here so
+    they are not duplicated on every column.
+    """
+
+    key: str
+    title: str = ""
+    tooltip: str = ""
+    collapsed_by_default: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "Key": self.key,
+            "Title": self.title,
+            "Tooltip": self.tooltip,
+            "CollapsedByDefault": self.collapsed_by_default,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PluginSettingValueTableGroup":
+        return cls(
+            key=data.get("Key", ""),
+            title=data.get("Title", ""),
+            tooltip=data.get("Tooltip", ""),
+            collapsed_by_default=data.get("CollapsedByDefault", False),
+        )
+
+
+@dataclass
+class PluginSettingValueTableColumn:
+    """
+    One column in an editable settings table.
+
+    ``group`` is a ``PluginSettingValueTableGroup.key``. Empty keeps the field
+    ungrouped at the top of the add/edit dialog.
+    """
+
+    key: str
+    label: str = ""
+    tooltip: str = ""
+    width: int = 0
+    type: str = "text"
+    validators: List[Dict[str, Any]] = field(default_factory=list)
+    select_options: List[Dict[str, Any]] = field(default_factory=list)
+    text_max_lines: int = 0
+    hide_in_table: bool = False
+    hide_in_update: bool = False
+    query_variable_kind: str = ""
+    group: str = ""
+    scope: str = ""
+    allowed_hotkey_kinds: List[str] = field(default_factory=list)
+    empty_as_zero: bool = False
+    extensions: List[str] = field(default_factory=list)
+    variable_options: List[Dict[str, str]] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "Key": self.key,
+            "Label": self.label,
+            "Tooltip": self.tooltip,
+            "Width": self.width,
+            "Type": self.type,
+            "Validators": self.validators,
+            "SelectOptions": self.select_options,
+            "Extensions": self.extensions,
+            "TextMaxLines": self.text_max_lines,
+            "HideInTable": self.hide_in_table,
+            "HideInUpdate": self.hide_in_update,
+            "QueryVariableKind": self.query_variable_kind,
+            "VariableOptions": self.variable_options,
+            "Group": self.group,
+            "EmptyAsZero": self.empty_as_zero,
+            "Scope": self.scope,
+            "AllowedHotkeyKinds": self.allowed_hotkey_kinds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PluginSettingValueTableColumn":
+        return cls(
+            key=data.get("Key", ""),
+            label=data.get("Label", ""),
+            tooltip=data.get("Tooltip", ""),
+            width=data.get("Width", 0),
+            type=data.get("Type", "text"),
+            validators=data.get("Validators", []),
+            select_options=data.get("SelectOptions", []),
+            extensions=data.get("Extensions", []),
+            text_max_lines=data.get("TextMaxLines", 0),
+            hide_in_table=data.get("HideInTable", False),
+            hide_in_update=data.get("HideInUpdate", False),
+            query_variable_kind=data.get("QueryVariableKind", ""),
+            variable_options=data.get("VariableOptions", []),
+            group=data.get("Group", ""),
+            empty_as_zero=data.get("EmptyAsZero", False),
+            scope=data.get("Scope", ""),
+            allowed_hotkey_kinds=data.get("AllowedHotkeyKinds", []),
+        )
+
+
+@dataclass
+class PluginSettingValueTable(PluginSettingDefinitionValue):
+    """
+    Editable table of structured rows.
+
+    Ungrouped columns stay at the top of the add/edit dialog. Declared
+    ``groups`` appear below in list order and can start collapsed.
+    """
+
+    title: str = ""
+    tooltip: str = ""
+    columns: List[PluginSettingValueTableColumn] = field(default_factory=list)
+    groups: List[PluginSettingValueTableGroup] = field(default_factory=list)
+    sort_column_key: str = ""
+    sort_order: str = ""
+    search_column_key: str = ""
+    max_height: int = 0
+    hotkey_identity_field: str = ""
+    hotkey_disabled_field: str = ""
+    inline_table: bool = False
+    enable_search: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "Key": self.key,
+            "DefaultValue": self.default_value,
+            "Title": self.title,
+            "Tooltip": self.tooltip,
+            "Columns": [column.to_dict() for column in self.columns],
+            "Groups": [group.to_dict() for group in self.groups],
+            "SortColumnKey": self.sort_column_key,
+            "SortOrder": self.sort_order,
+            "SearchColumnKey": self.search_column_key,
+            "MaxHeight": self.max_height,
+            "InlineTable": self.inline_table,
+            "HotkeyIdentityField": self.hotkey_identity_field,
+            "HotkeyDisabledField": self.hotkey_disabled_field,
+            "EnableSearch": self.enable_search,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PluginSettingValueTable":
+        return cls(
+            key=data.get("Key", ""),
+            default_value=data.get("DefaultValue", ""),
+            title=data.get("Title", ""),
+            tooltip=data.get("Tooltip", ""),
+            columns=[PluginSettingValueTableColumn.from_dict(column) for column in data.get("Columns", [])],
+            groups=[PluginSettingValueTableGroup.from_dict(group) for group in data.get("Groups", [])],
+            sort_column_key=data.get("SortColumnKey", ""),
+            sort_order=data.get("SortOrder", ""),
+            search_column_key=data.get("SearchColumnKey", ""),
+            max_height=data.get("MaxHeight", 0),
+            inline_table=data.get("InlineTable", False),
+            hotkey_identity_field=data.get("HotkeyIdentityField", ""),
+            hotkey_disabled_field=data.get("HotkeyDisabledField", ""),
+            enable_search=data.get("EnableSearch", False),
+        )
 
 
 @dataclass
@@ -607,7 +819,7 @@ class PluginSettingDefinitionItem:
         # Create appropriate value object based on type
         value_data = data.get("Value", {})
         value: PluginSettingDefinitionValue
-        if setting_type == PluginSettingDefinitionType.TEXTBOX:
+        if setting_type in (PluginSettingDefinitionType.TEXTBOX, PluginSettingDefinitionType.PASSWORD):
             value = PluginSettingValueTextBox(
                 key=value_data.get("Key", ""),
                 label=value_data.get("Label", ""),
@@ -616,6 +828,17 @@ class PluginSettingDefinitionItem:
                 tooltip=value_data.get("Tooltip", ""),
                 max_lines=value_data.get("MaxLines", 1),
             )
+        elif setting_type == PluginSettingDefinitionType.FILE_PATH:
+            value = PluginSettingValueFilePath(
+                key=value_data.get("Key", ""),
+                label=value_data.get("Label", ""),
+                default_value=value_data.get("DefaultValue", ""),
+                tooltip=value_data.get("Tooltip", ""),
+                extensions=value_data.get("Extensions", []),
+                validators=value_data.get("Validators", []),
+            )
+        elif setting_type == PluginSettingDefinitionType.HOTKEY:
+            value = PluginSettingValueHotkey.from_dict(value_data)
         elif setting_type == PluginSettingDefinitionType.CHECKBOX:
             value = PluginSettingValueCheckBox(
                 key=value_data.get("Key", ""),
@@ -623,12 +846,22 @@ class PluginSettingDefinitionItem:
                 default_value=value_data.get("DefaultValue", ""),
                 tooltip=value_data.get("Tooltip", ""),
             )
+        elif setting_type == PluginSettingDefinitionType.WOXVIEW:
+            value = PluginSettingValueWoxView(
+                key=value_data["Key"],
+                label=value_data["Label"],
+                tooltip=value_data.get("Tooltip", ""),
+                action_label=value_data.get("ActionLabel", ""),
+                size=value_data.get("Size", "medium"),
+            )
         elif setting_type == PluginSettingDefinitionType.LABEL:
             value = PluginSettingValueLabel(
                 key=value_data.get("Key", ""),
                 content=value_data.get("Content", ""),
                 tooltip=value_data.get("Tooltip", ""),
             )
+        elif setting_type == PluginSettingDefinitionType.TABLE:
+            value = PluginSettingValueTable.from_dict(value_data)
         else:
             # Default to basic value
             value = PluginSettingDefinitionValue(key=value_data.get("Key", ""), default_value=value_data.get("DefaultValue", ""))
@@ -750,3 +983,34 @@ def create_label_setting(content: str, tooltip: str = "") -> PluginSettingDefini
             tooltip=tooltip,
         ),
     )
+
+
+@dataclass
+class PluginSettingValueHotkey(PluginSettingDefinitionValue):
+    """A recorded shortcut; global scope enables automatic registration."""
+
+    label: str = ""
+    tooltip: str = ""
+    scope: str = ""
+    allowed_hotkey_kinds: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "Key": self.key,
+            "DefaultValue": self.default_value,
+            "Label": self.label,
+            "Tooltip": self.tooltip,
+            "Scope": self.scope,
+            "AllowedHotkeyKinds": self.allowed_hotkey_kinds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PluginSettingValueHotkey":
+        return cls(
+            key=data.get("Key", ""),
+            default_value=data.get("DefaultValue", ""),
+            label=data.get("Label", ""),
+            tooltip=data.get("Tooltip", ""),
+            scope=data.get("Scope", ""),
+            allowed_hotkey_kinds=data.get("AllowedHotkeyKinds", []),
+        )

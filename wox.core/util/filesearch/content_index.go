@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"wox/util/filesearch/column"
 )
 
 // ContentSearchResult is one hit from the content index.
@@ -33,11 +34,12 @@ type ContentEntryMetadata struct {
 
 // ContentIndexCandidate is one authoritative file candidate read from the name index.
 type ContentIndexCandidate struct {
-	EntryID   int64
-	Path      string
-	Mtime     int64
-	Size      int64
-	Extension string
+	Cursor        ContentCandidateCursor
+	MetadataKnown bool
+	Path          string
+	Mtime         int64
+	Size          int64
+	Extension     string
 }
 
 type contentIndexDocument struct {
@@ -202,54 +204,8 @@ func (d *ContentSearchDB) ListContentEntryMetadata(ctx context.Context) (map[str
 }
 
 // ListContentIndexCandidates reads one stable keyset page of eligible files from the name index.
-func (d *FileSearchDB) ListContentIndexCandidates(ctx context.Context, afterEntryID int64, extensions map[string]bool, limit int) ([]ContentIndexCandidate, error) {
-	if d == nil || d.db == nil {
-		return nil, fmt.Errorf("filesearch db not open")
-	}
-	if limit <= 0 || len(extensions) == 0 {
-		return nil, nil
-	}
-
-	extensionList := make([]string, 0, len(extensions))
-	for extension, enabled := range extensions {
-		if enabled {
-			extensionList = append(extensionList, extension)
-		}
-	}
-	if len(extensionList) == 0 {
-		return nil, nil
-	}
-	sort.Strings(extensionList)
-
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(extensionList)), ",")
-	args := make([]any, 0, len(extensionList)+2)
-	args = append(args, afterEntryID)
-	for _, extension := range extensionList {
-		args = append(args, extension)
-	}
-	args = append(args, limit)
-
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT entry_id, path, mtime, size, extension
-		FROM entries
-		WHERE entry_id > ? AND is_dir = 0 AND extension IN (`+placeholders+`)
-		ORDER BY entry_id ASC
-		LIMIT ?
-	`, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list content index candidates: %w", err)
-	}
-	defer rows.Close()
-
-	candidates := make([]ContentIndexCandidate, 0, limit)
-	for rows.Next() {
-		var candidate ContentIndexCandidate
-		if err := rows.Scan(&candidate.EntryID, &candidate.Path, &candidate.Mtime, &candidate.Size, &candidate.Extension); err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, candidate)
-	}
-	return candidates, rows.Err()
+func (d *FileSearchDB) ListContentIndexCandidates(ctx context.Context, after ContentCandidateCursor, extensions map[string]bool, limit int) ([]ContentIndexCandidate, error) {
+	return d.directory.contentCandidates(ctx, after, extensions, limit)
 }
 
 // DeleteContent removes a file's content from the index.
@@ -326,45 +282,94 @@ func (d *ContentSearchDB) ResetContentIndex(ctx context.Context) error {
 // Runs against the standalone content database so large content queries do not
 // share SQLite cache or write pressure with name/path search.
 func (d *ContentSearchDB) SearchContent(ctx context.Context, query string, limit int) ([]ContentSearchResult, error) {
+	return d.searchContentQuery(ctx, SearchQuery{Raw: query}, limit)
+}
+
+// Each branch produces a ranked stream. Apply file predicates before counting
+// hits so higher-ranked documents outside the requested scope cannot hide them.
+func (d *ContentSearchDB) searchContentQuery(ctx context.Context, q SearchQuery, limit int) ([]ContentSearchResult, error) {
 	if d == nil || d.db == nil {
 		return nil, fmt.Errorf("content search db not open")
 	}
 	if limit <= 0 {
 		limit = 20
 	}
+	if q.expression == nil {
+		return d.contentBranch(ctx, q.Raw, nil, nil, limit)
+	}
+	var results []ContentSearchResult
+	seen := make(map[string]int)
+	for i := range q.expression.branches {
+		branch := &q.expression.branches[i]
+		if branch.folders {
+			continue
+		}
+		hits, err := d.contentBranch(ctx, branch.text.Raw, q.expression, branch, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, hit := range hits {
+			if pos, ok := seen[hit.Path]; ok {
+				results[pos].Score = max(results[pos].Score, hit.Score)
+				continue
+			}
+			seen[hit.Path] = len(results)
+			results = append(results, hit)
+		}
+	}
+	sort.SliceStable(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+	return results[:min(limit, len(results))], nil
+}
 
-	matchExpr := buildContentFTS5MatchExpression(query)
-	if matchExpr == "" {
+// Keep SQL LIMIT on plain queries. For filtered queries the exact platform
+// path boundary and filename predicates are evaluated while reading rows.
+func (d *ContentSearchDB) contentBranch(ctx context.Context, raw string, expr *searchExpression, b *searchBranch, limit int) ([]ContentSearchResult, error) {
+	match := buildContentFTS5MatchExpression(raw)
+	if match == "" {
 		return nil, nil
 	}
-
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT ce.path, bm25(entries_content_fts) AS rank
-		FROM entries_content_fts f
-		JOIN content_entries ce ON ce.rowid = f.rowid
-		WHERE f.entries_content_fts MATCH ?
-		ORDER BY rank
-		LIMIT ?
-	`, matchExpr, limit)
+	statement := `SELECT ce.path, ce.size, ce.mtime, bm25(entries_content_fts) AS rank
+ FROM entries_content_fts f JOIN content_entries ce ON ce.rowid=f.rowid
+ WHERE f.entries_content_fts MATCH ?`
+	args := []any{match}
+	if expr != nil && expr.scope != "" {
+		prefix := strings.TrimRight(expr.scope, string(filepath.Separator)) + string(filepath.Separator)
+		statement += ` AND ce.path LIKE ? ESCAPE '\'`
+		args = append(args, escapeLikePattern(prefix)+"%")
+	}
+	statement += " ORDER BY rank"
+	if b == nil {
+		statement += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := d.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("content search query: %w", err)
 	}
 	defer rows.Close()
-
 	var results []ContentSearchResult
 	for rows.Next() {
 		var path string
 		var rank float64
-		if err := rows.Scan(&path, &rank); err != nil {
+		var r column.Record
+		if err := rows.Scan(&path, &r.Size, &r.Modified, &rank); err != nil {
 			return nil, err
 		}
-		// FTS5 rank is lower = better (negative values common). Convert to
-		// a positive score for consistent sorting with name/path results.
-		score := int64(-rank * 1000)
-		if score < 0 {
-			score = 0
+		if b != nil {
+			parent := filepath.Dir(path)
+			if expr.scope != "" && (!pathWithinScope(expr.scope, parent) || expr.direct && !sameScopeName(parent, expr.scope)) {
+				continue
+			}
+			r.Name = filepath.Base(path)
+			r.Flags = column.SizeKnown | column.ModifiedKnown
+			if !b.accept(r, parent) {
+				continue
+			}
 		}
-		results = append(results, ContentSearchResult{Path: path, Score: score})
+		results = append(results, ContentSearchResult{Path: path, Score: max(int64(-rank*1000), 0)})
+		if len(results) == limit {
+			break
+		}
 	}
 	return results, rows.Err()
 }
@@ -481,31 +486,14 @@ func (d *ContentSearchDB) ListContentEntryPathsUnderScope(ctx context.Context, s
 
 // ListEntryPathsUnderScope returns indexed file paths for one authoritative name-index scope.
 func (d *FileSearchDB) ListEntryPathsUnderScope(ctx context.Context, rootID, scopePath string) ([]string, error) {
-	if d == nil || d.db == nil {
-		return nil, fmt.Errorf("filesearch db not open")
-	}
-	cleanScope := filepath.Clean(scopePath)
-	likePattern := escapeLikePattern(cleanScope+string(filepath.Separator)) + "%"
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT path
-		FROM entries
-		WHERE root_id = ? AND is_dir = 0 AND (path = ? OR path LIKE ? ESCAPE '\')
-		ORDER BY path ASC
-	`, rootID, cleanScope, likePattern)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	paths := make([]string, 0)
-	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
-			return nil, err
+	var paths []string
+	err := d.directory.visit(ctx, rootID, func(entry EntryRecord) error {
+		if !entry.IsDir && pathWithinScope(scopePath, entry.Path) {
+			paths = append(paths, entry.Path)
 		}
-		paths = append(paths, path)
-	}
-	return paths, rows.Err()
+		return nil
+	})
+	return paths, err
 }
 
 func buildContentFTS5MatchExpression(query string) string {

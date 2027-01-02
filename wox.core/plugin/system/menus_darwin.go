@@ -4,14 +4,16 @@ import (
 	"context"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/plugin"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/menus"
 
 	"github.com/samber/lo"
 )
 
-var menusIcon = common.PluginMenusIcon
+var menusIcon = icons.Get(icons.PluginMenus)
 var menusCacheTTL = time.Minute
 var menusCache = util.NewHashMap[int, menusCacheEntry]()
 
@@ -30,7 +32,7 @@ type MenusPlugin struct {
 
 func (i *MenusPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "7e17292d-9539-4ed6-b2da-44cb7c585be7",
+		Id:            common.MenusPluginID,
 		Name:          "i18n:plugin_menus_plugin_name",
 		Author:        "Wox Launcher",
 		Website:       "https://github.com/Wox-launcher/Wox",
@@ -78,7 +80,7 @@ func (i *MenusPlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 		var err error
 		menuNames, err = menus.GetAppMenuTitles(query.Env.ActiveWindowPid)
 		if err != nil {
-			i.api.Log(ctx, plugin.LogLevelError, err.Error())
+			i.api.Log(ctx, plugin.LogLevelError, diagnostic.ErrorKind(err))
 			return plugin.QueryResponse{}
 		}
 		storeMenusCache(query.Env.ActiveWindowPid, menuNames)
@@ -96,6 +98,7 @@ func (i *MenusPlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 			Actions: []plugin.QueryResultAction{
 				{
 					Name: "i18n:plugin_menus_execute",
+					Icon: icons.Get(icons.ActionExecute),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						menus.ExecuteActiveAppMenu(query.Env.ActiveWindowPid, menu)
 					},

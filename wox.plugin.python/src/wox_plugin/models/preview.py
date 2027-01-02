@@ -10,7 +10,7 @@ content in a dedicated preview panel when a result is selected.
 from dataclasses import dataclass, field
 from enum import Enum
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .image import WoxImage
 
@@ -24,6 +24,8 @@ class WoxPreviewType(str, Enum):
     - TEXT: Plain text display
     - IMAGE: Display an image (using WoxImage)
     - URL: Load and display a web page
+    - WEBVIEW: Embedded web page or inline HTML (JSON payload)
+    - WOXVIEW: WoxView tree (JSON payload)
     - FILE: Display a file (various formats supported)
     - LIST: Display structured rows using WoxPreviewListData JSON
     - REMOTE: Load preview data from a remote URL
@@ -88,6 +90,28 @@ class WoxPreviewType(str, Enum):
         preview = WoxPreview(
             preview_type=WoxPreviewType.URL,
             preview_data="https://example.com"
+        )
+    """
+
+    WOXVIEW = "woxview"
+    """A serialized WoxView tree; use ``as_preview()`` for callback handling."""
+
+    WEBVIEW = "webview"
+    """
+    Embedded browser content. Set either url or html in a JSON string.
+    Inline HTML has no plugin-relative base URL; use inline CSS and absolute resource URLs.
+    Optional keys: injectCss, userAgent, cacheDisabled, cacheKey.
+    In update_result only, {"updateMode": "script", "script": "..."} executes once
+    in the current plugin-owned inline document, without navigation. Do not mix
+    with html/url. True means accepted; exceptions are logged, values/Promises
+    are not returned/awaited. Return complete current HTML on every query.
+
+    HTML ignores cache options and reuses a window-local instance, released after 10 seconds unused.
+
+    Example:
+        preview = WoxPreview(
+            preview_type=WoxPreviewType.WEBVIEW,
+            preview_data=json.dumps({"html": "<!doctype html><html><body><h1>Hello Wox</h1></body></html>"}),
         )
     """
 
@@ -326,6 +350,7 @@ class WoxPreview:
     - TEXT: Plain text string
     - IMAGE: WoxImage serialized as "type:value" string
     - URL: HTTP/HTTPS URL
+    - WEBVIEW: JSON string with url or html, encoded using json.dumps
     - FILE: File system path
     - LIST: WoxPreviewListData JSON string
     - REMOTE: URL that returns WoxPreview JSON
@@ -357,6 +382,12 @@ class WoxPreview:
     new plugins can pass preview_tags by keyword.
     """
 
+    default_hidden: bool = field(default=False)
+    """Initially hide this preview; Ctrl/Cmd+P opens it until the next query."""
+
+    wox_view_id: str = field(default="")
+    on_wox_view_event: Optional[Callable[..., Any]] = field(default=None, repr=False, compare=False)
+
     def to_json(self) -> str:
         """
         Convert to JSON string with camelCase naming.
@@ -371,6 +402,8 @@ class WoxPreview:
             {
                 "PreviewType": self.preview_type,
                 "PreviewData": self.preview_data,
+                "WoxViewID": self.wox_view_id,
+                "DefaultHidden": self.default_hidden,
                 "PreviewTags": [tag.to_dict() for tag in self.preview_tags],
                 "PreviewProperties": self.preview_properties,
                 "ScrollPosition": self.scroll_position,
@@ -399,6 +432,8 @@ class WoxPreview:
         return cls(
             preview_type=WoxPreviewType(data.get("PreviewType")),
             preview_data=data.get("PreviewData", ""),
+            wox_view_id=data.get("WoxViewID", ""),
+            default_hidden=data.get("DefaultHidden", False),
             preview_tags=[WoxPreviewTag.from_json(item) for item in data.get("PreviewTags", []) if isinstance(item, dict)]
             if isinstance(data.get("PreviewTags", []), list)
             else [],

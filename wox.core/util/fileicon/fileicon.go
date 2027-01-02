@@ -9,7 +9,10 @@ import (
 	"wox/util"
 )
 
-const fileIconPathCachePrefix = "fileicon_v5_"
+// All native icon caches share a version so conversion fixes also invalidate
+// file-type and Shell fallbacks, not just icons extracted from individual files.
+const fileIconCacheVersion = "v8"
+const fileIconPathCachePrefix = "fileicon_" + fileIconCacheVersion + "_"
 
 // GetFileIconByPath returns the default list-size cached OS icon path for the given path.
 // It first tries to resolve the application/file icon, then falls back to the file-type icon.
@@ -91,6 +94,15 @@ func GetFileTypeIconWithSize(ctx context.Context, ext string, size int) (string,
 	return getFileTypeIconImpl(ctx, ext, size)
 }
 
+// FileTypeIconCachePath predicts the versioned PNG path without looking up an
+// icon. Native lookup may instead return a generic fallback or a theme asset.
+func FileTypeIconCachePath(ext string, size int) string {
+	if size <= 0 {
+		size = util.ResultListIconSize
+	}
+	return buildCachePath(ext, size)
+}
+
 // buildCachePath returns the cache file path for a given extension and size (in px).
 func buildCachePath(ext string, size int) string {
 	// sanitize ext for filename (remove dot)
@@ -98,7 +110,7 @@ func buildCachePath(ext string, size int) string {
 	if safe == "" {
 		safe = "__unknown"
 	}
-	file := "filetype_" + safe + "_" + intToString(size) + ".png"
+	file := "filetype_" + fileIconCacheVersion + "_" + safe + "_" + intToString(size) + ".png"
 	return filepath.Join(util.GetLocation().GetImageCacheDirectory(), file)
 }
 

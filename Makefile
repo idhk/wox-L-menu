@@ -1,4 +1,4 @@
-.PHONY: build clean host _bundle_mac_app _linux_package_icons plugins help dev sdk _update_sdk_versions _sync_sdk_versions test test-go-ui-unit build-go-ui-smoke clean-go-ui-smoke smoke smoke-perf-baseline test-all test-calculator test-converter test-plugin test-time test-network test-quick test-legacy only_test check_deps release release-continue appimage deb rpm www
+.PHONY: build clean host _bundle_mac_app _linux_package_icons plugins pluginstats themes plugin-health help dev run sdk _update_sdk_versions _sync_sdk_versions test test-go-ui-unit build-go-ui-smoke clean-go-ui-smoke smoke smoke-core smoke-perf-baseline test-all test-calculator test-converter test-plugin test-time test-network test-quick test-legacy only_test check_deps release release-continue winget-update chocolatey-update appimage deb rpm www
 
 ifeq ($(firstword $(MAKECMDGOALS)),smoke)
 SMOKE_ARGUMENTS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
@@ -16,6 +16,22 @@ slow:
 	@:
 endif
 endif
+
+ifeq ($(firstword $(MAKECMDGOALS)),sdk)
+SDK_ARGUMENTS := $(wordlist 2,$(words $(MAKECMDGOALS)),$(MAKECMDGOALS))
+ifneq ($(strip $(SDK_ARGUMENTS)),)
+SDK_NORMALIZED := $(patsubst node,nodejs,$(patsubst py,python,$(patsubst wasm,rust,$(SDK_ARGUMENTS))))
+SDK_INVALID := $(filter-out nodejs python rust,$(SDK_NORMALIZED))
+ifneq ($(strip $(SDK_INVALID)),)
+$(error Unknown sdk runtime(s): $(SDK_INVALID). Valid values: nodejs, python, rust (aliases: node, py, wasm))
+endif
+SDK_TARGETS := $(SDK_NORMALIZED)
+.PHONY: $(SDK_ARGUMENTS)
+$(SDK_ARGUMENTS):
+	@:
+endif
+endif
+SDK_TARGETS ?= nodejs python rust
 
 SQLITE_BUILD_TAGS ?= sqlite_fts5
 
@@ -37,12 +53,19 @@ endif
 PNPM ?= $(shell if command -v pnpm >/dev/null 2>&1 && pnpm --version >/dev/null 2>&1; then echo pnpm; elif command -v corepack >/dev/null 2>&1 && corepack pnpm --version >/dev/null 2>&1; then echo "corepack pnpm"; else echo pnpm; fi)
 export PNPM
 
-CURRENT_NODEJS_SDK_VERSION := $(shell node -p "require('./wox.plugin.nodejs/package.json').version")
-CURRENT_PYTHON_SDK_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' wox.plugin.python/pyproject.toml)
+# The macOS bundle target re-invokes this Makefile from release/, so version
+# reads must use this file's directory instead of the current working directory.
+REPO_ROOT := $(abspath $(dir $(firstword $(MAKEFILE_LIST))))
+
+CURRENT_NODEJS_SDK_VERSION := $(shell node -p "require('$(REPO_ROOT)/wox.plugin.nodejs/package.json').version")
+CURRENT_PYTHON_SDK_VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' $(REPO_ROOT)/wox.plugin.python/pyproject.toml)
+CURRENT_RUST_SDK_VERSION := $(shell sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' $(REPO_ROOT)/wox.plugin.rust/Cargo.toml)
 NEXT_NODEJS_SDK_VERSION := $(shell node -e "const parts='$(CURRENT_NODEJS_SDK_VERSION)'.split('.').map(Number); if (parts.length !== 3 || parts.some(Number.isNaN)) process.exit(1); parts[2] += 1; console.log(parts.join('.'))")
 NEXT_PYTHON_SDK_VERSION := $(shell node -e "const parts='$(CURRENT_PYTHON_SDK_VERSION)'.split('.').map(Number); if (parts.length !== 3 || parts.some(Number.isNaN)) process.exit(1); parts[2] += 1; console.log(parts.join('.'))")
+NEXT_RUST_SDK_VERSION := $(shell node -e "const parts='$(CURRENT_RUST_SDK_VERSION)'.split('.').map(Number); if (parts.length !== 3 || parts.some(Number.isNaN)) process.exit(1); parts[2] += 1; console.log(parts.join('.'))")
 SYNC_NODEJS_SDK_VERSION ?= $(NEXT_NODEJS_SDK_VERSION)
 SYNC_PYTHON_SDK_VERSION ?= $(NEXT_PYTHON_SDK_VERSION)
+SYNC_RUST_SDK_VERSION ?= $(NEXT_RUST_SDK_VERSION)
 
 # Determine the current platform
 ifeq ($(OS),Windows_NT)
@@ -65,9 +88,13 @@ else
     endif
 endif
 
+# Same output name as the VS Code Run Wox launch config. A stable macOS binary
+# path lets AppKit reuse tray positions, and Windows LocalDumps is registered
+# for __debug_bin_wox.exe.
+DEBUG_BIN_NAME := __debug_bin_wox$(if $(filter windows,$(PLATFORM)),.exe,)
 RELEASE_DIR := release
 # Keep package version in sync with the embedded updater constant used by release binaries.
-VERSION := $(shell sed -n 's/^const CURRENT_VERSION = "\(.*\)"/\1/p' wox.core/updater/version.go)
+VERSION := $(shell sed -n 's/^const CURRENT_VERSION = "\(.*\)"/\1/p' $(REPO_ROOT)/wox.core/updater/version.go)
 APPIMAGE_TOOL ?= appimagetool.AppImage
 APPIMAGE_DIR := $(RELEASE_DIR)/wox.AppDir
 APPIMAGE_NAME := wox-linux-$(ARCH).AppImage
@@ -109,22 +136,30 @@ help:
 	@echo "Targets:"
 	@echo "  help       Show this help message"
 	@echo "  dev        Setup development environment"
+	@echo "  run        Build and run the VS Code Run Wox debug binary"
 	@echo "  test       Run tests"
 	@echo "  test-go-ui-unit  Run retained-widget, automation-contract, and driver tests"
 	@echo "  smoke      Run all native smoke cases, one package with CASE=perf, or one case with: make smoke launcher/plugin/calculator/001"
+	@echo "  smoke-core Run the core native smoke cases in one shared Wox process"
+	@echo "  smoke-soak Run the native stability soak (default 200 cycles)"
 	@echo "             Add slow to pause 500ms after visible steps; override with SMOKE_STEP_DELAY=1s"
 	@echo "  smoke-perf-baseline  Run the perf package 10 times and write JSON artifacts"
 	@echo "  build      Build all components"
-	@echo "  sdk        Bump SDK patch versions, publish SDKs, sync hosts, then run dev"
+	@echo "  sdk [nodejs|python|rust]  Bump selected (or all) SDK patch versions, publish SDKs, and sync hosts"
 	@echo "  appimage   Build Linux AppImage"
 	@echo "  deb        Build Linux .deb package"
 	@echo "  rpm        Build Linux .rpm package"
 	@echo "  plugins    Update plugin store"
+	@echo "  pluginstats  Update plugin statistics locally (requires GITHUB_TOKEN or gh auth login)"
+	@echo "  themes     Update theme store"
+	@echo "  plugin-health  Install store plugins headlessly and probe init/query"
 	@echo "  www        Run docs dev server"
 	@echo "  clean      Clean release directory"
-	@echo "  host       Build plugin hosts"
+	@echo "  host       Build plugin hosts, including the .NET flow host on Windows"
 	@echo "  release    Create a new release (reads version from CHANGELOG.md)"
 	@echo "  release-continue Re-push the existing top CHANGELOG release tag after a failed release run"
+	@echo "  winget-update Check the latest stable Wox release and confirm before submitting its winget update"
+	@echo "  chocolatey-update Package the latest stable Wox release and confirm before submitting to Chocolatey (CHOCOLATEY_ARGS=--dry-run or --yes)"
 
 _check_deps:
 	@echo "Checking required dependencies..."
@@ -134,7 +169,7 @@ _check_deps:
 	@command -v uv >/dev/null 2>&1 || { echo "uv is required but not installed. Visit https://github.com/astral-sh/uv" >&2; exit 1; }
 ifeq ($(PLATFORM),linux)
 	@if ! command -v $(APPIMAGE_TOOL) >/dev/null 2>&1 && [ ! -x "$(APPIMAGE_TOOL)" ]; then \
-		echo "appimagetool is required but not installed. Install from https://github.com/AppImage/AppImageKit/releases or set APPIMAGE_TOOL to its path." >&2; \
+		echo "appimagetool is required but not installed. Install from https://github.com/AppImage/appimagetool/releases or set APPIMAGE_TOOL to its path." >&2; \
 		exit 1; \
 	fi
 	@command -v dpkg-deb >/dev/null 2>&1 || { echo "dpkg-deb is required on Linux to build .deb packages. Install dpkg-dev." >&2; exit 1; }
@@ -162,26 +197,67 @@ dev: _check_deps ensure-resources
 	$(MAKE) -C wox.core woxmr-build
 	$(MAKE) -C wox.core window-hook-build
 	$(MAKE) host
+	$(MAKE) -C wox.core ghostty-build
+	$(MAKE) -C wox.core licenses-build LICENSE_BUILD_TAGS=wox_automation
+
+ifeq ($(PLATFORM),macos)
+# The Now Playing adapter dylib is loaded via /usr/bin/perl from .build/woxmr in dev/smoke builds.
+WOXMR_DYLIB := wox.core/.build/woxmr/libwoxmr.dylib
+$(WOXMR_DYLIB): wox.core/plugin/system/mediaplayer/woxmr/wox_mr.m
+	$(MAKE) -C wox.core woxmr-build
+run: $(WOXMR_DYLIB)
+endif
+
+# Mirrors Wox.code-workspace "Run Wox": automation-enabled debug build, stable
+# binary name, automation info file, and the Windows crash-dump preLaunchTask.
+# Optimizations stay disabled so crash stacks match a delve debug launch.
+run: ensure-resources
+	$(MAKE) -C wox.core ghostty-build
+	$(MAKE) -C wox.core licenses-build LICENSE_BUILD_TAGS=wox_automation
+ifeq ($(PLATFORM),windows)
+	powershell.exe -NoProfile -Command '$$dumpDir = Join-Path $$env:USERPROFILE ".wox\diagnostics\dumps"; $$key = "HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps\__debug_bin_wox.exe"; New-Item -ItemType Directory -Force -Path $$dumpDir | Out-Null; New-Item -Path $$key -Force | Out-Null; New-ItemProperty -Path $$key -Name DumpFolder -PropertyType ExpandString -Value $$dumpDir -Force | Out-Null; New-ItemProperty -Path $$key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null; New-ItemProperty -Path $$key -Name DumpCount -PropertyType DWord -Value 5 -Force | Out-Null; Write-Host "Wox crash dumps: $$dumpDir"'
+endif
+	cd wox.core && CGO_ENABLED=1 go build -tags "$(SQLITE_BUILD_TAGS) wox_automation wox_ghostty" -gcflags="all=-N -l" -o "$(DEBUG_BIN_NAME)" .
+	cd wox.core && WOX_AUTOMATION_INFO_FILE="$(REPO_ROOT)/wox.core/.wox-automation.json" ./"$(DEBUG_BIN_NAME)"
 
 host:
 	$(MAKE) -C wox.plugin.host.nodejs build
+	$(MAKE) -C wox.core/plugin/thirdparty/raycast/extension/runtime build
 	$(MAKE) -C wox.plugin.host.python build
+ifeq ($(PLATFORM),windows)
+	$(MAKE) -C wox.core/plugin/thirdparty/flow/dotnet/hostapp build
+endif
 
-# SDK releases bump both SDK patch versions before publish because both npm and
-# PyPI reject already-published versions. The host dependency update still waits
-# until both publishes succeed so bundled hosts never point at an SDK release
-# that failed partway through the workflow.
+# SDK releases bump all SDK patch versions before publish because npm, PyPI,
+# and crates.io reject already-published versions. The host dependency update
+# still waits until all publishes succeed so bundled hosts never point at an
+# SDK release that failed partway through the workflow.
 sdk: _update_sdk_versions
+ifneq ($(filter nodejs,$(SDK_TARGETS)),)
 	$(MAKE) -C wox.plugin.nodejs publish
+endif
+ifneq ($(filter python,$(SDK_TARGETS)),)
 	$(MAKE) -C wox.plugin.python publish
-	$(MAKE) _sync_sdk_versions SYNC_NODEJS_SDK_VERSION=$(NEXT_NODEJS_SDK_VERSION) SYNC_PYTHON_SDK_VERSION=$(NEXT_PYTHON_SDK_VERSION)
+endif
+ifneq ($(filter rust,$(SDK_TARGETS)),)
+	$(MAKE) -C wox.plugin.rust publish
+endif
+	$(MAKE) _sync_sdk_versions SYNC_NODEJS_SDK_VERSION=$(NEXT_NODEJS_SDK_VERSION) SYNC_PYTHON_SDK_VERSION=$(NEXT_PYTHON_SDK_VERSION) SYNC_RUST_SDK_VERSION=$(NEXT_RUST_SDK_VERSION)
 
 _update_sdk_versions:
+ifneq ($(filter nodejs,$(SDK_TARGETS)),)
 	@echo "Updating Node.js SDK version from $(CURRENT_NODEJS_SDK_VERSION) to $(NEXT_NODEJS_SDK_VERSION)"
 	# Use direct JSON edits here so the release flow only changes the version field instead of letting a package-manager helper normalize unrelated package.json content.
 	cd wox.plugin.nodejs && node -e "const fs=require('fs'); const p='package.json'; const data=JSON.parse(fs.readFileSync(p,'utf8')); data.version='$(NEXT_NODEJS_SDK_VERSION)'; fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n');"
+endif
+ifneq ($(filter python,$(SDK_TARGETS)),)
 	@echo "Updating Python SDK version from $(CURRENT_PYTHON_SDK_VERSION) to $(NEXT_PYTHON_SDK_VERSION)"
 	cd wox.plugin.python && perl -0pi -e 's/^version = "[^"]+"/version = "$(NEXT_PYTHON_SDK_VERSION)"/m' pyproject.toml
+endif
+ifneq ($(filter rust,$(SDK_TARGETS)),)
+	@echo "Updating Rust SDK version from $(CURRENT_RUST_SDK_VERSION) to $(NEXT_RUST_SDK_VERSION)"
+	cd wox.plugin.rust && perl -0pi -e 's/^version = "[^"]+"/version = "$(NEXT_RUST_SDK_VERSION)"/m' Cargo.toml
+endif
 
 _sync_sdk_versions:
 	@echo "Hosts use local SDK sources; skip syncing published SDK versions into host dependencies."
@@ -190,6 +266,7 @@ _sync_sdk_versions:
 # Ensure required resource directories exist with dummy files for go:embed
 ensure-resources:
 	@echo "Ensuring required resource directories exist..."
+	@$(MAKE) -C wox.core sync-ai-skills
 	@mkdir -p wox.core/resource/hosts
 	@touch wox.core/resource/hosts/placeholder
 	@mkdir -p wox.core/resource/others
@@ -199,6 +276,7 @@ ensure-resources:
 # empty directory, and deleting it after tests makes the next Go build fail.
 clean-resources:
 	@rm -f wox.core/resource/hosts/placeholder
+	@rm -rf wox.core/resource/ai/skills
 
 # GNOME Software and Discover read AppStream metadata plus 64/128/256 hicolor icons from the package itself.
 _linux_package_icons:
@@ -220,6 +298,11 @@ ifeq ($(PLATFORM),linux)
 	mkdir -p $(APPIMAGE_DIR)/usr/share/icons/hicolor/256x256/apps
 	cp $(RELEASE_DIR)/wox-linux-$(ARCH) $(APPIMAGE_DIR)/usr/bin/wox
 	chmod +x $(APPIMAGE_DIR)/usr/bin/wox
+	# dlopen dependencies are not discovered from the Wox ELF; bundle layer-shell for COSMIC resizing.
+	mkdir -p $(APPIMAGE_DIR)/usr/lib
+	@layer_shell=$$(ldconfig -p | awk '$$1 == "libgtk-layer-shell.so.0" { print $$NF; exit }'); \
+		test -f "$$layer_shell" || { echo "libgtk-layer-shell0 is required to build the AppImage" >&2; exit 1; }; \
+		cp -L "$$layer_shell" $(APPIMAGE_DIR)/usr/lib/libgtk-layer-shell.so.0
 	cp assets/linux/wox.desktop $(APPIMAGE_DIR)/$(APPIMAGE_DESKTOP_FILE)
 	cp assets/linux/wox.desktop $(APPIMAGE_DIR)/usr/share/applications/$(APPIMAGE_DESKTOP_FILE)
 	cp assets/linux/$(LINUX_METAINFO_FILE) $(APPIMAGE_DIR)/usr/share/metainfo/$(LINUX_METAINFO_FILE)
@@ -230,7 +313,10 @@ ifeq ($(PLATFORM),linux)
 	cp $(LINUX_ICON_STAGING)/64x64/$(APPIMAGE_ICON_FILE) $(APPIMAGE_DIR)/usr/share/icons/hicolor/64x64/apps/$(APPIMAGE_ICON_FILE)
 	cp $(LINUX_ICON_STAGING)/128x128/$(APPIMAGE_ICON_FILE) $(APPIMAGE_DIR)/usr/share/icons/hicolor/128x128/apps/$(APPIMAGE_ICON_FILE)
 	cp $(LINUX_ICON_STAGING)/256x256/$(APPIMAGE_ICON_FILE) $(APPIMAGE_DIR)/usr/share/icons/hicolor/256x256/apps/$(APPIMAGE_ICON_FILE)
-	ARCH=$(APPIMAGE_ARCH) $(APPIMAGE_TOOL) $(APPIMAGE_DIR) $(RELEASE_DIR)/$(APPIMAGE_NAME)
+	ARCH=$(APPIMAGE_ARCH) "$(APPIMAGE_TOOL)" $(if $(APPIMAGE_RUNTIME),--runtime-file "$(APPIMAGE_RUNTIME)") $(APPIMAGE_DIR) $(RELEASE_DIR)/$(APPIMAGE_NAME)
+	@LC_ALL=C file -b "$(RELEASE_DIR)/$(APPIMAGE_NAME)" | grep -Eq 'statically linked|static-pie linked' || { \
+		echo "The AppImage needs a static Type 2 runtime so it can launch without system libfuse2." >&2; exit 1; \
+	}
 else
 	@echo "appimage target is only supported on Linux"
 endif
@@ -258,7 +344,7 @@ ifeq ($(PLATFORM),linux)
 	cp $(LINUX_ICON_STAGING)/128x128/$(DEB_ICON_FILE) $(DEB_DIR)/usr/share/icons/hicolor/128x128/apps/$(DEB_ICON_FILE)
 	cp $(LINUX_ICON_STAGING)/256x256/$(DEB_ICON_FILE) $(DEB_DIR)/usr/share/icons/hicolor/256x256/apps/$(DEB_ICON_FILE)
 	cp $(LINUX_ICON_STAGING)/128x128/$(DEB_ICON_FILE) $(DEB_DIR)/usr/share/pixmaps/$(DEB_ICON_FILE)
-	# Hard-linked GTK/X11 libs are required at process start; optional features stay in Recommends.
+	# Layer-shell is required for live launcher resizing on COSMIC; optional media/web features stay in Recommends.
 	@{ \
 		installed_size=$$(du -sk $(DEB_DIR)/usr | awk '{print $$1}'); \
 		printf '%s\n' \
@@ -270,8 +356,8 @@ ifeq ($(PLATFORM),linux)
 			'Maintainer: Wox Contributors <wox-launcher@users.noreply.github.com>' \
 			'Homepage: https://github.com/Wox-launcher/Wox' \
 			"Installed-Size: $$installed_size" \
-			'Depends: libgtk-3-0, libepoxy0, libx11-6, libxtst6' \
-			'Recommends: libgtk-layer-shell0, libpipewire-0.3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' \
+			'Depends: libgtk-3-0, libepoxy0, libx11-6, libxtst6, libgtk-layer-shell0' \
+			'Recommends: libpipewire-0.3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' \
 			'Description: A launcher that stays out of your way' \
 			' Wox is a fully native open-source launcher for Linux with GPU rendering,' \
 			' local search, keyboard-first actions, and an extensible plugin system.' \
@@ -322,7 +408,7 @@ ifeq ($(PLATFORM),linux)
 			'Requires: libepoxy.so.0()(64bit)' \
 			'Requires: libX11.so.6()(64bit)' \
 			'Requires: libXtst.so.6()(64bit)' \
-			'Recommends: libgtk-layer-shell.so.0()(64bit)' \
+			'Requires: libgtk-layer-shell.so.0()(64bit)' \
 			'Recommends: libpipewire-0.3.so.0()(64bit)' \
 			'Recommends: libwebkit2gtk-4.1.so.0()(64bit)' \
 			'' \
@@ -385,33 +471,44 @@ test: ensure-resources
 # tests leak saved settings, favorites, and histories into later make test
 # runs, which makes CI and local reruns fail for reasons unrelated to code.
 test-isolated:
+	@echo "Compiling wox.core/test (sqlite CGO). No === RUN output until compile finishes; first run or a large converter change can take a few minutes."
 	cd wox.core && WOX_TEST_CLEANUP=true go test -tags "$(SQLITE_BUILD_TAGS)" ./test -v
 
 # The fast Go UI layer runs on every relevant change and never opens a native window.
 test-go-ui-unit: ensure-resources
-	cd wox.core && go test -tags "wox_automation" ./appcontrol ./ui/automation ./ui/runtime ./ui/widget ./ui/launcher ./test/automationdriver -count=1
+	cd wox.core && go test -tags "wox_automation" ./developerapi ./ui/automation ./ui/runtime ./ui/widget ./ui/launcher ./test/automationdriver ./test/smoke ./test/smokerunner -count=1
 
 GO_UI_SMOKE_BINARY_NAME := wox-go-ui-smoke$(if $(filter windows,$(PLATFORM)),.exe,)
 GO_UI_SMOKE_BINARY := $(CURDIR)/wox.core/.tmp/$(GO_UI_SMOKE_BINARY_NAME)
 GO_UI_SMOKE_RUNNER ?=
 
+ifeq ($(PLATFORM),macos)
+build-go-ui-smoke: $(WOXMR_DYLIB)
+endif
+
 # Keep the smoke binary build reusable by CI, make, and editor launch configurations.
 build-go-ui-smoke: ensure-resources
+	$(MAKE) -C wox.core ghostty-build
+	$(MAKE) -C wox.core licenses-build LICENSE_BUILD_TAGS=wox_automation
 	@mkdir -p wox.core/.tmp
-	cd wox.core && go build -tags "$(SQLITE_BUILD_TAGS) wox_automation" -o "$(GO_UI_SMOKE_BINARY)" .
+	cd wox.core && go build -tags "$(SQLITE_BUILD_TAGS) wox_automation wox_ghostty" -o "$(GO_UI_SMOKE_BINARY)" .
 
 clean-go-ui-smoke:
 	@rm -f "$(GO_UI_SMOKE_BINARY)"
 
-# The suite runner owns one Wox process shared by every serial smoke package.
-smoke: build-go-ui-smoke
+# Packages run serially against a shared Wox process. Nightly runs resume in
+# a fresh process and data directory after a failure. Other runs stop there.
+.PHONY: smoke-soak
+smoke-soak: SMOKE_CASE := perf/010
+smoke-soak: export WOX_SOAK_TEST := 1
+smoke-soak: export WOX_PERF_ARTIFACT_DIR ?= $(CURDIR)/artifacts/perf
+smoke-core: SMOKE_SUITE := core
+smoke smoke-core smoke-soak: build-go-ui-smoke
 	@trap 'rm -f "$(GO_UI_SMOKE_BINARY)"' EXIT; \
 		cd wox.core && \
-		WOX_GO_UI_SMOKE_BINARY="$(GO_UI_SMOKE_BINARY)" WOX_GO_UI_SMOKE_STEP_DELAY="$(SMOKE_STEP_DELAY)" $(GO_UI_SMOKE_RUNNER) go run ./test/smokerunner -case "$(SMOKE_CASE)"
+		WOX_GO_UI_SMOKE_BINARY="$(GO_UI_SMOKE_BINARY)" WOX_GO_UI_SMOKE_STEP_DELAY="$(SMOKE_STEP_DELAY)" $(GO_UI_SMOKE_RUNNER) go run ./test/smokerunner -case "$(SMOKE_CASE)" -suite "$(SMOKE_SUITE)"
 
-# Ten serial perf-package runs produce raw per-frame baseline artifacts for analysis.
-# The perf cases carry their own loose phase ceilings; these artifacts are what you recalibrate
-# them from, and nothing consumes them automatically.
+# Serial perf-package runs collect raw timings and scenario P95s for baseline calibration.
 PERF_BASELINE_RUNS ?= 10
 smoke-perf-baseline: build-go-ui-smoke
 	@mkdir -p artifacts/perf
@@ -438,7 +535,7 @@ test-debug:
 
 
 build: clean dev
-	$(MAKE) -C wox.core build
+	$(MAKE) -C wox.core build LICENSE_CATALOG_FLAGS=-release
 
 ifeq ($(PLATFORM),linux)
 		$(MAKE) appimage
@@ -456,9 +553,12 @@ _bundle_mac_app:
 	rm -rf $(APP_NAME).app Wox.app
 	mkdir -p $(APP_NAME).app/Contents/MacOS
 	mkdir -p $(APP_NAME).app/Contents/Resources
+	mkdir -p $(APP_NAME).app/Contents/Frameworks
 	cp $(APP_NAME) $(APP_NAME).app/Contents/MacOS/wox
 	cp ../assets/mac/Info.plist $(APP_NAME).app/Contents/Info.plist
 	cp ../assets/mac/app.icns $(APP_NAME).app/Contents/Resources/app.icns
+	test -f "$(REPO_ROOT)/wox.core/.build/woxmr/libwoxmr.dylib"
+	cp "$(REPO_ROOT)/wox.core/.build/woxmr/libwoxmr.dylib" $(APP_NAME).app/Contents/Frameworks/libwoxmr.dylib
 	mv $(APP_NAME).app Wox.app
 	@if [ -n "$(MACOS_KEYCHAINPWD)" ]; then \
 		security unlock-keychain -p "$(MACOS_KEYCHAINPWD)"; \
@@ -467,11 +567,14 @@ _bundle_mac_app:
 	# The outer development bundle gets a stable designated requirement so TCC grants
 	# survive code changes without requiring an interactive signing certificate.
 	@if [ -n "$(MACOS_SIGN_IDENTITY)" ]; then \
-		codesign --options=runtime --force --deep --sign "$(MACOS_SIGN_IDENTITY)" Wox.app; \
+		codesign --options=runtime --timestamp --force --sign "$(MACOS_SIGN_IDENTITY)" Wox.app/Contents/Frameworks/libwoxmr.dylib; \
+		codesign --options=runtime --timestamp --force --entitlements ../assets/mac/Wox.entitlements --sign "$(MACOS_SIGN_IDENTITY)" Wox.app; \
+		codesign --verify --deep --strict --verbose=2 Wox.app; \
 	else \
 		/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.github.wox.dev" Wox.app/Contents/Info.plist; \
-		codesign --force --deep --sign - Wox.app; \
+		codesign --force --sign - Wox.app/Contents/Frameworks/libwoxmr.dylib; \
 		codesign --force --sign - --requirements '=designated => identifier "com.github.wox.dev"' Wox.app; \
+		codesign --verify --deep --strict Wox.app; \
 		echo "MACOS_SIGN_IDENTITY is empty; use the stable com.github.wox.dev development requirement"; \
 	fi
 	@if [ -n "$(MACOS_SIGN_IDENTITY)" ]; then \
@@ -546,8 +649,29 @@ release-continue:
 	git push origin "refs/tags/$$tag" --force; \
 	echo "Re-pushed $$tag."; \
 
+winget-update:
+	@node ci/winget-update.mjs
+
+chocolatey-update:
+	@node ci/chocolatey-update.mjs $(CHOCOLATEY_ARGS)
+
 plugins:
 	cd ci && go run . plugin
+
+pluginstats:
+	@token="$${GITHUB_TOKEN:-}"; \
+	if [ -z "$$token" ]; then token=$$(gh auth token) || exit 1; fi; \
+	GITHUB_TOKEN="$$token" node ci/sync-plugin-stats.mjs
+
+themes:
+	cd ci && go run . theme
+
+# PLUGIN and OUT are optional. Example: make plugin-health PLUGIN="<plugin-name>" OUT=plugin-health.json
+plugin-health: ensure-resources
+	cd ci/pluginhealth && go run -tags "$(SQLITE_BUILD_TAGS)" . \
+		-store "$(CURDIR)/store-plugin.json" \
+		$(if $(strip $(PLUGIN)),-plugin "$(PLUGIN)",) \
+		$(if $(strip $(OUT)),-out "$(OUT)",)
 
 # Keep the docs dev shortcut at the repository root so contributors can discover the website workflow without duplicating the script definition from www/package.json.
 www:

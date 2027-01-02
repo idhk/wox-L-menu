@@ -2,25 +2,28 @@ package system
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
+	"wox/network"
 	"wox/plugin"
-	"wox/resource"
 	"wox/setting"
-	"wox/setting/definition"
 	"wox/ui"
+	"wox/updater"
 	"wox/util"
+	"wox/util/clipboard"
+	"wox/util/diagnostic"
 	"wox/util/shell"
 
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 )
 
-var themeIcon = common.PluginThemeIcon
+var themeIcon = icons.Get(icons.PluginTheme)
 
 func init() {
 	plugin.AllSystemPlugin = append(plugin.AllSystemPlugin, &ThemePlugin{})
@@ -32,10 +35,10 @@ type ThemePlugin struct {
 
 func (c *ThemePlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "58a59382-8b3a-48c2-89ac-0a9a0e12e03f",
+		Id:            common.ThemePluginID,
 		Name:          "i18n:plugin_theme_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/theme.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -47,27 +50,12 @@ func (c *ThemePlugin) GetMetadata() plugin.Metadata {
 		},
 		Commands: []plugin.MetadataCommand{
 			{
-				Command:     "ai",
-				Description: "i18n:plugin_theme_ai_command_description",
+				Command:     "create",
+				Description: "i18n:plugin_theme_command_create",
 			},
 			{
 				Command:     "restore",
 				Description: "i18n:plugin_theme_restore_command_description",
-			},
-		},
-		SettingDefinitions: definition.PluginSettingDefinitions{
-			{
-				Type: definition.PluginSettingDefinitionTypeSelectAIModel,
-				Value: &definition.PluginSettingValueSelectAIModel{
-					Key:     "model",
-					Label:   "i18n:plugin_theme_setting_ai_model_label",
-					Tooltip: `i18n:plugin_theme_setting_ai_model_tooltip`,
-				},
-			},
-		},
-		Features: []plugin.MetadataFeature{
-			{
-				Name: plugin.MetadataFeatureAI,
 			},
 		},
 		SupportedOS: []string{
@@ -83,8 +71,8 @@ func (c *ThemePlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 }
 
 func (c *ThemePlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
-	if query.Command == "ai" {
-		return plugin.NewQueryResponse(c.queryAI(ctx, query))
+	if query.Command == "create" {
+		return plugin.NewQueryResponse(c.createCommand(query))
 	}
 	if query.Command == "restore" {
 		return plugin.NewQueryResponse(c.queryRestore(ctx, query))
@@ -92,54 +80,63 @@ func (c *ThemePlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 
 	uiManager := plugin.GetPluginManager().GetUI()
 	installedThemes := uiManager.GetAllThemes(ctx)
-	changeThemeText := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_change_theme")
+	var storeManifests []common.StoreThemeManifest
+	online := !network.IsOffline()
+	if online {
+		storeManifests = ui.GetStoreManager().GetThemeManifests()
+	}
+	filter := newThemeQueryFilter(query.Refinements, online)
+	var availableVersions map[string]string
+	if filter.status == themeUpgradable {
+		availableVersions = make(map[string]string, len(storeManifests))
+		for _, manifest := range storeManifests {
+			availableVersions[manifest.Id] = manifest.Version
+		}
+	}
 	uninstallThemeText := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_uninstall_theme")
 	currentGroup := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_group_current")
 	systemGroup := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_group_system")
 	availableGroup := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_group_available")
 	storeGroup := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_group_store")
 	installThemeText := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_install_theme")
-	systemTagText := i18n.GetI18nManager().TranslateWox(ctx, "ui_setting_theme_system_tag")
 	openThemeFolderText := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_open_containing_folder")
 
 	results := lo.FilterMap(installedThemes, func(theme common.Theme, _ int) (plugin.QueryResult, bool) {
-		match, _ := plugin.IsStringMatchScore(ctx, theme.ThemeName, query.Search)
-		if match {
-			themePath := filepath.Join(util.GetLocation().GetThemeDirectory(), fmt.Sprintf("%s.json", theme.ThemeId))
-			result := plugin.QueryResult{
-				Title:    theme.ThemeName,
-				SubTitle: theme.Description,
-				Icon:     common.NewWoxImageTheme(theme),
-				Actions: []plugin.QueryResultAction{
-					{
-						Name:                   changeThemeText,
-						PreventHideAfterAction: true,
-						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-							uiManager.ChangeTheme(ctx, theme)
-						},
-					},
-				},
-			}
-			if theme.IsSystem {
-				result.Tails = append(result.Tails, plugin.QueryResultTail{
-					Type: plugin.QueryResultTailTypeText,
-					Text: systemTagText,
-				})
-			} else {
+		match := plugin.IsStringMatch(ctx, theme.GetName(ctx), query.Search) || plugin.IsStringMatch(ctx, theme.GetNameEnUs(), query.Search)
+		if match && filter.matchesInstalled(theme, availableVersions[theme.ThemeId]) {
+			result := installedThemeResult(ctx, uiManager, theme, installedThemes)
+			if !theme.IsSystem {
+				themeID := theme.ThemeId
+				themePath := filepath.Join(util.GetLocation().GetThemeDirectory(), fmt.Sprintf("%s.json", theme.ThemeId))
+				packageManifest := filepath.Join(util.GetLocation().GetThemeDirectory(), theme.ThemeId, "theme.json")
+				if util.IsFileExists(packageManifest) {
+					themePath = packageManifest
+				}
 				result.Actions = append(result.Actions, plugin.QueryResultAction{
 					Name: openThemeFolderText,
-					Icon: common.OpenContainingFolderIcon,
+					Icon: icons.Get(icons.ActionOpenContainingFolder),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						if err := shell.OpenFileInFolder(themePath); err != nil {
-							c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to open theme folder %s: %s", themePath, err.Error()))
+							c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to open theme folder %s: %s", diagnostic.PathKind(themePath), diagnostic.ErrorKind(err)))
 						}
 					},
 				})
 				result.Actions = append(result.Actions, plugin.QueryResultAction{
 					Name:                   uninstallThemeText,
+					Icon:                   icons.Get(icons.ActionDelete),
 					PreventHideAfterAction: true,
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-						uiManager.UninstallTheme(ctx, theme)
+						if !c.api.Confirm(ctx, plugin.ConfirmOption{
+							Title:        "i18n:plugin_theme_uninstall_theme",
+							Message:      theme.GetName(ctx),
+							ConfirmLabel: "i18n:plugin_theme_uninstall_theme",
+							Destructive:  true,
+						}).Confirmed {
+							return
+						}
+						if installed, ok := findInstalledTheme(uiManager.GetAllThemes(ctx), themeID); ok {
+							uiManager.UninstallTheme(ctx, installed)
+						}
 						c.api.ChangeQuery(ctx, common.PlainQuery{
 							QueryType: plugin.QueryTypeInput,
 							QueryText: fmt.Sprintf("%s ", query.TriggerKeyword),
@@ -156,247 +153,145 @@ func (c *ThemePlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 		}
 	})
 
-	// Add store themes
-	storeThemes := ui.GetStoreManager().GetThemes()
-	installedThemeIds := lo.Map(installedThemes, func(t common.Theme, _ int) string { return t.ThemeId })
+	// A filtered-out local theme must not reappear as an installable store result.
+	installedIDs := lo.SliceToMap(installedThemes, func(t common.Theme) (string, bool) { return t.ThemeId, true })
 
-	storeResults := lo.FilterMap(storeThemes, func(theme common.Theme, _ int) (plugin.QueryResult, bool) {
-		// Skip if already installed
-		if lo.Contains(installedThemeIds, theme.ThemeId) {
+	storeResults := lo.FilterMap(storeManifests, func(manifest common.StoreThemeManifest, _ int) (plugin.QueryResult, bool) {
+		if installedIDs[manifest.Id] || !filter.matchesStore(manifest) {
 			return plugin.QueryResult{}, false
 		}
 
-		match, _ := plugin.IsStringMatchScore(ctx, theme.ThemeName, query.Search)
-		if match {
-			result := plugin.QueryResult{
-				Title:      theme.ThemeName,
-				SubTitle:   theme.Description,
-				Icon:       common.NewWoxImageTheme(theme),
-				Group:      storeGroup,
-				GroupScore: 0,
-				Actions: []plugin.QueryResultAction{
-					{
-						Name:                   installThemeText,
-						PreventHideAfterAction: true,
-						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-							uiManager.InstallTheme(ctx, theme)
-						},
+		match := plugin.IsStringMatch(ctx, manifest.GetName(ctx), query.Search) || plugin.IsStringMatch(ctx, manifest.GetNameEnUs(), query.Search)
+		if !match {
+			return plugin.QueryResult{}, false
+		}
+		icon := themeIcon
+		if manifest.IconColors.HasColors() {
+			icon = manifest.IconColors.SwatchImage()
+		}
+		return plugin.QueryResult{
+			Title:       manifest.GetName(ctx),
+			SubTitle:    manifest.GetDescription(ctx),
+			Tails:       themeResultTails(manifest.ImageTheme, manifest.DynamicTheme, false),
+			IdentityKey: manifest.Id,
+			Icon:        icon,
+			Group:       storeGroup,
+			GroupScore:  0,
+			Actions: []plugin.QueryResultAction{
+				{
+					Name:                   installThemeText,
+					Icon:                   icons.Get(icons.ActionInstall),
+					PreventHideAfterAction: true,
+					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+						if network.IsOffline() {
+							c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:ui_offline_unavailable"})
+							return
+						}
+						if err := ui.GetStoreManager().InstallManifest(ctx, manifest); err != nil {
+							c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
+						}
 					},
 				},
-			}
-			return result, true
-		}
-		return plugin.QueryResult{}, false
+			},
+		}, true
 	})
 
-	return plugin.NewQueryResponse(append(results, storeResults...))
+	response := plugin.NewQueryResponse(append(results, storeResults...))
+	response.Refinements = themeQueryRefinements(online)
+	return response
 }
 
-func (c *ThemePlugin) queryAI(ctx context.Context, query plugin.Query) []plugin.QueryResult {
-	modelStr := c.api.GetSetting(ctx, "model")
-	if modelStr == "" {
-		metadata := c.GetMetadata()
-		return []plugin.QueryResult{
-			{
-				Title: i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_select_model"),
-				Icon:  themeIcon,
-				Actions: []plugin.QueryResultAction{
-					{
-						Name:                   i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_open_setting"),
-						PreventHideAfterAction: true,
-						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-							plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{
-								Path:  "/plugin/setting",
-								Param: metadata.Id,
-							})
-						},
-					},
-				},
-			},
-		}
+// Match the Settings badge order and keep memory hints off the description line.
+func themeResultTails(imageTheme, dynamicTheme, system bool) []plugin.QueryResultTail {
+	var tails []plugin.QueryResultTail
+	if imageTheme {
+		tails = append(tails, plugin.QueryResultTail{
+			Type:    plugin.QueryResultTailTypeImage,
+			Image:   icons.Get(icons.ThemeImage),
+			Tooltip: "i18n:ui_setting_theme_image_memory",
+		})
 	}
-	var aiModel common.Model
-	unmarshalErr := json.Unmarshal([]byte(modelStr), &aiModel)
-	if unmarshalErr != nil {
-		c.api.Notify(ctx, unmarshalErr.Error())
-		return []plugin.QueryResult{
-			{
-				Title:    i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_unmarshal_failed"),
-				SubTitle: unmarshalErr.Error(),
-				Icon:     themeIcon,
-			},
-		}
+	if dynamicTheme {
+		tails = append(tails, plugin.QueryResultTail{
+			Type:    plugin.QueryResultTailTypeImage,
+			Image:   icons.Get(icons.ThemeDynamic),
+			Tooltip: "i18n:plugin_theme_dynamic_memory_hint",
+		})
 	}
+	if system {
+		tails = append(tails, plugin.QueryResultTail{
+			Type:    plugin.QueryResultTailTypeImage,
+			Image:   icons.Get(icons.PluginSystem),
+			Tooltip: "i18n:ui_setting_theme_system_tooltip",
+		})
+	}
+	return tails
+}
 
-	if query.Search == "" {
-		return []plugin.QueryResult{
-			{
-				Title: i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_input_hint"),
-				Icon:  themeIcon,
-			},
-		}
+// RestoreQueryResult rebuilds an installed theme result; uninstalled themes are skipped.
+func (c *ThemePlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	themeID := strings.TrimSpace(request.Data["themeId"])
+	if themeID == "" {
+		themeID = strings.TrimSpace(request.IdentityKey)
+	}
+	if themeID == "" {
+		return nil, fmt.Errorf("empty theme id in restore data")
 	}
 
-	embedThemes := resource.GetEmbedThemes(ctx)
-	if len(embedThemes) == 0 {
-		return []plugin.QueryResult{
-			{
-				Title: i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_no_embed_theme"),
-				Icon:  themeIcon,
-			},
-		}
+	uiManager := plugin.GetPluginManager().GetUI()
+	installedThemes := uiManager.GetAllThemes(ctx)
+	found, ok := findInstalledTheme(installedThemes, themeID)
+	if !ok {
+		return nil, fmt.Errorf("theme is no longer installed: %s", themeID)
 	}
 
-	// Use the Wox Dark theme as the example for AI generation, because it contains
-	// all the visual properties (colors, paddings, etc.) that the AI needs to see.
-	// The Auto theme only has metadata fields (no visual properties), so using it as
-	// the example would cause the AI to generate themes without any visual properties.
-	// We also strip platform-specific overrides (windows/macos/linux) from the
-	// example so the AI doesn't copy nested objects that would break JSON extraction.
-	darkThemeId := "53c1d0a4-ffc8-4d90-91dc-b408fb0b9a03"
-	exampleThemeJson := embedThemes[0]
-	for _, themeJson := range embedThemes {
-		var theme common.Theme
-		if err := json.Unmarshal([]byte(themeJson), &theme); err == nil {
-			if theme.ThemeId == darkThemeId {
-				theme.Windows = nil
-				theme.MacOS = nil
-				theme.Linux = nil
-				if cleanJson, err := json.MarshalIndent(theme, "", "  "); err == nil {
-					exampleThemeJson = string(cleanJson)
-				}
-				break
-			}
-		}
-	}
+	result := installedThemeResult(ctx, uiManager, found, installedThemes)
+	return &result, nil
+}
 
-	var conversations []common.Conversation
-	conversations = append(conversations, common.Conversation{
-		Role: common.ConversationRoleUser,
-		Text: fmt.Sprintf(`
-I am developing theme configuration functionality for the Wox application. Theme configurations are defined in JSON format and contain visual elements such as colors, fonts, spacing, and so on.
-
-Refer to the example format:
-%s
-
-Please generate a new theme configuration based on the above JSON structure, theme requirements: %s
-
-Generation rules:
-1. **Output format**: must return a valid JSON object, starting with { and ending with }, without any explanatory text, comments, or block tags.
-2. **Theme naming**: choose a meaningful and descriptive name for the theme that reflects the visual character or style of the theme
-3. **Color contrast**: ensure good visual readability
-   - There must be sufficient contrast between the background color and the foreground text color.
-   - The colors of the selected and unselected states should be clearly differentiated.
-   - Avoid using similar color values to ensure that users can clearly distinguish between different UI states.
-4. **Completeness**: Include all required fields and attributes in the example.
-5. **Consistency**: the color scheme should be coordinated and consistent with the overall design style.
-
-Please directly output the JSON configuration, do not add any other content.
-	`, exampleThemeJson, query.Search)})
-
-	result := plugin.QueryResult{
-		Id:       uuid.NewString(),
-		Title:    i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_generate_title"),
-		SubTitle: i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_generate_subtitle"),
-		Icon:     themeIcon,
-		Preview:  plugin.WoxPreview{PreviewType: plugin.WoxPreviewTypeMarkdown, PreviewData: i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_preview_hint")},
+// Search and history use the installed document, which can differ from the store version.
+func installedThemeResult(ctx context.Context, uiManager common.UI, theme common.Theme, installedThemes []common.Theme) plugin.QueryResult {
+	changeThemeText := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_change_theme")
+	return plugin.QueryResult{
+		Title:       theme.GetName(ctx),
+		SubTitle:    theme.GetDescription(ctx),
+		Tails:       themeResultTails(theme.HasImageAssets(), theme.IsDynamic(), theme.IsSystem),
+		Icon:        themeResultIcon(theme, installedThemes),
+		IdentityKey: theme.ThemeId,
+		Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"themeId": theme.ThemeId}},
 		Actions: []plugin.QueryResultAction{
 			{
-				Name:                   i18n.GetI18nManager().TranslateWox(ctx, "ui_setting_theme_apply"),
+				Name:                   changeThemeText,
+				Icon:                   icons.Get(icons.ActionCorrect),
 				PreventHideAfterAction: true,
-				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-					util.Go(ctx, "theme ai stream", func() {
-						// Show preparing state
-						if updatable := c.api.GetUpdatableResult(ctx, actionContext.ResultId); updatable != nil {
-							subTitle := "i18n:plugin_theme_ai_contacting"
-							previewData := i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_waiting")
-							preview := plugin.WoxPreview{PreviewType: plugin.WoxPreviewTypeMarkdown, PreviewData: previewData}
-							updatable.SubTitle = &subTitle
-							updatable.Preview = &preview
-							if !c.api.UpdateResult(ctx, *updatable) {
-								return
-							}
-						}
-
-						// Start streaming
-						err := c.api.AIChatStream(ctx, aiModel, conversations, common.EmptyChatOptions, func(streamResult common.ChatStreamData) {
-							updatable := c.api.GetUpdatableResult(ctx, actionContext.ResultId)
-							if updatable == nil {
-								return
-							}
-
-							switch streamResult.Status {
-							case common.ChatStreamStatusStreaming:
-								subTitle := "i18n:plugin_theme_ai_generating"
-								preview := plugin.WoxPreview{
-									PreviewType:    plugin.WoxPreviewTypeMarkdown,
-									PreviewData:    streamResult.ToMarkdown(),
-									ScrollPosition: plugin.WoxPreviewScrollPositionBottom,
-								}
-								updatable.SubTitle = &subTitle
-								updatable.Preview = &preview
-								c.api.UpdateResult(ctx, *updatable)
-
-							case common.ChatStreamStatusFinished:
-								subTitle := "i18n:plugin_theme_ai_generated"
-								preview := plugin.WoxPreview{
-									PreviewType:    plugin.WoxPreviewTypeMarkdown,
-									PreviewData:    streamResult.ToMarkdown(),
-									ScrollPosition: plugin.WoxPreviewScrollPositionBottom,
-								}
-								updatable.SubTitle = &subTitle
-								updatable.Preview = &preview
-								c.api.UpdateResult(ctx, *updatable)
-
-								// Extract and install theme
-								themeJson := streamResult.Data
-								util.Go(ctx, "theme generated", func() {
-									jsonTheme := extractJsonObject(themeJson)
-									if jsonTheme == "" {
-										c.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_ai_extract_failed"))
-										return
-									}
-									var theme common.Theme
-									unmarshalErr := json.Unmarshal([]byte(jsonTheme), &theme)
-									if unmarshalErr != nil {
-										c.api.Notify(ctx, unmarshalErr.Error())
-										return
-									}
-
-									theme.ThemeId = uuid.NewString()
-									theme.ThemeAuthor = "Wox launcher AI"
-									theme.ThemeUrl = "https://www.github.com/wox-launcher/wox"
-									theme.Version = "1.0.0"
-									theme.IsSystem = false
-									plugin.GetPluginManager().GetUI().InstallTheme(ctx, theme)
-								})
-
-							case common.ChatStreamStatusError:
-								if updatable.Preview != nil {
-									previewData := updatable.Preview.PreviewData + fmt.Sprintf("\n\nError: %s", streamResult.Data)
-									preview := *updatable.Preview
-									preview.PreviewData = previewData
-									updatable.Preview = &preview
-									c.api.UpdateResult(ctx, *updatable)
-								}
-							}
-						})
-
-						if err != nil {
-							if updatable := c.api.GetUpdatableResult(ctx, actionContext.ResultId); updatable != nil && updatable.Preview != nil {
-								previewData := updatable.Preview.PreviewData + fmt.Sprintf("\n\nError: %s", err.Error())
-								preview := *updatable.Preview
-								preview.PreviewData = previewData
-								updatable.Preview = &preview
-								c.api.UpdateResult(ctx, *updatable)
-							}
-						}
-					})
-				},
+				Action:                 changeThemeByID(uiManager, theme.ThemeId),
 			},
 		},
 	}
-	return []plugin.QueryResult{result}
+}
+
+// findInstalledTheme returns the theme value for id so callers do not hold pointers into the catalog slice.
+func findInstalledTheme(themes []common.Theme, id string) (common.Theme, bool) {
+	for _, theme := range themes {
+		if theme.ThemeId == id {
+			return theme, true
+		}
+	}
+	return common.Theme{}, false
+}
+
+// changeThemeByID resolves the theme when the action runs. Result actions live in the query and
+// MRU caches, so capturing the whole Theme value (or the entire installed catalog) kept every
+// listed theme resident long after the query finished.
+func changeThemeByID(uiManager common.UI, themeID string) func(context.Context, plugin.ActionContext) {
+	return func(ctx context.Context, _ plugin.ActionContext) {
+		theme, ok := findInstalledTheme(uiManager.GetAllThemes(ctx), themeID)
+		if !ok {
+			util.GetLogger().Warn(ctx, fmt.Sprintf("theme is no longer installed: %s", themeID))
+			return
+		}
+		uiManager.ChangeTheme(ctx, theme)
+	}
 }
 
 func (c *ThemePlugin) queryRestore(ctx context.Context, query plugin.Query) []plugin.QueryResult {
@@ -407,8 +302,17 @@ func (c *ThemePlugin) queryRestore(ctx context.Context, query plugin.Query) []pl
 			Actions: []plugin.QueryResultAction{
 				{
 					Name:                   i18n.GetI18nManager().TranslateWox(ctx, "plugin_theme_restore_action"),
+					Icon:                   icons.Get(icons.ActionUpdate),
 					PreventHideAfterAction: true,
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+						if !c.api.Confirm(ctx, plugin.ConfirmOption{
+							Title:        "i18n:plugin_theme_restore_title",
+							Message:      "i18n:plugin_theme_restore_warning",
+							ConfirmLabel: "i18n:plugin_theme_restore_action",
+							Destructive:  true,
+						}).Confirmed {
+							return
+						}
 						plugin.GetPluginManager().GetUI().RestoreTheme(ctx)
 					},
 				},
@@ -417,45 +321,35 @@ func (c *ThemePlugin) queryRestore(ctx context.Context, query plugin.Query) []pl
 	}
 }
 
-// extractJsonObject finds the first complete JSON object in raw by matching
-// balanced braces. This handles nested objects correctly, unlike a simple
-// non-greedy regex which would stop at the first closing brace.
-func extractJsonObject(raw string) string {
-	start := strings.Index(raw, "{")
-	if start == -1 {
-		return ""
+// themeResultIcon reuses the Settings catalog swatch, including AUTO's split variants.
+func themeResultIcon(theme common.Theme, catalog []common.Theme) common.WoxImage {
+	if !theme.IsAutoAppearance {
+		return common.NewWoxImageTheme(theme)
 	}
+	return common.NewWoxImageThemeAuto(
+		themeSwatchVariant(catalog, theme.LightThemeId, true),
+		themeSwatchVariant(catalog, theme.DarkThemeId, false),
+	)
+}
 
-	depth := 0
-	inString := false
-	escape := false
-	for i := start; i < len(raw); i++ {
-		ch := raw[i]
-		if escape {
-			escape = false
-			continue
-		}
-		if ch == '\\' {
-			escape = true
-			continue
-		}
-		if ch == '"' {
-			inString = !inString
-			continue
-		}
-		if inString {
-			continue
-		}
-		if ch == '{' {
-			depth++
-		} else if ch == '}' {
-			depth--
-			if depth == 0 {
-				return raw[start : i+1]
-			}
+func themeSwatchVariant(catalog []common.Theme, id string, light bool) common.Theme {
+	for _, theme := range catalog {
+		if theme.ThemeId == id {
+			return theme
 		}
 	}
-	return ""
+	if light {
+		return common.Theme{
+			AppBackgroundColor:              "#F5F5F5",
+			QueryBoxBackgroundColor:         "#E8E8E8",
+			ResultItemActiveBackgroundColor: "#D8D8D8",
+		}
+	}
+	return common.Theme{
+		AppBackgroundColor:              "#2B2B2B",
+		QueryBoxBackgroundColor:         "#3D3D3D",
+		ResultItemActiveBackgroundColor: "#4A4A4A",
+	}
 }
 
 // installedThemeListGroup places the active theme first, then remaining system
@@ -468,4 +362,90 @@ func installedThemeListGroup(isCurrent, isSystem bool, currentGroup, systemGroup
 		return systemGroup, 75
 	}
 	return availableGroup, 50
+}
+
+func (c *ThemePlugin) createCommand(query plugin.Query) []plugin.QueryResult {
+	return []plugin.QueryResult{{
+		Id:       uuid.NewString(),
+		Title:    "i18n:plugin_theme_copy_ai_prompt",
+		SubTitle: "i18n:plugin_theme_create_with_ai_description",
+		Icon:     themeIcon,
+		Actions: []plugin.QueryResultAction{{
+			Name:      "i18n:plugin_theme_copy_ai_prompt",
+			Icon:      icons.Get(icons.ActionCopy),
+			IsDefault: true,
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				prompt := buildThemeCreationPrompt(ctx, query.Search)
+				if err := clipboard.WriteText(prompt); err != nil {
+					util.GetLogger().Error(ctx, fmt.Sprintf("Failed to copy theme creation prompt: %s", diagnostic.ErrorKind(err)))
+					c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_theme_copy_ai_prompt_failed"})
+					return
+				}
+				c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_theme_ai_prompt_copied"})
+			},
+		}},
+	}}
+}
+
+// buildThemeCreationPrompt translates the prompt template and attaches local Wox context.
+func buildThemeCreationPrompt(ctx context.Context, idea string) string {
+	i18nManager := i18n.GetI18nManager()
+	basePrompt := i18nManager.TranslateWox(ctx, "plugin_theme_creation_prompt")
+	ideaTemplate := i18nManager.TranslateWox(ctx, "plugin_theme_creation_prompt_idea")
+	envHeader := i18nManager.TranslateWox(ctx, "plugin_theme_creation_prompt_env")
+
+	woxDataDir := util.GetLocation().GetWoxDataDirectory()
+	bundledSkillDir := ""
+	if woxDataDir != "" {
+		// Guard against uninitialized Location returning a relative "ai/skills" path.
+		bundledSkillDir = filepath.Join(filepath.Clean(filepath.FromSlash(util.GetLocation().GetAISkillsDirectory())), "wox-theme-creator")
+	}
+
+	return formatThemeCreationPrompt(
+		basePrompt,
+		ideaTemplate,
+		envHeader,
+		idea,
+		updater.CURRENT_VERSION,
+		runtime.GOOS,
+		runtime.GOARCH,
+		woxDataDir,
+		bundledSkillDir,
+	)
+}
+
+// formatThemeCreationPrompt assembles the final prompt with an optional idea and environment details.
+func formatThemeCreationPrompt(basePrompt, ideaTemplate, envHeader, idea, woxVersion, goos, goarch, woxDataDir, bundledSkillDir string) string {
+	prompt := strings.TrimSpace(basePrompt)
+	if trimmedIdea := strings.TrimSpace(idea); trimmedIdea != "" {
+		prompt += "\n\n" + fmt.Sprintf(ideaTemplate, trimmedIdea)
+	}
+
+	osName := goos
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case util.PlatformMacOS:
+		osName = "macOS"
+	case util.PlatformWindows:
+		osName = "Windows"
+	case util.PlatformLinux:
+		osName = "Linux"
+	}
+
+	osLine := osName
+	if trimmedArch := strings.TrimSpace(goarch); trimmedArch != "" {
+		osLine = fmt.Sprintf("%s (%s)", osName, trimmedArch)
+	}
+
+	envLines := []string{
+		fmt.Sprintf("- Wox version: %s", woxVersion),
+		fmt.Sprintf("- OS: %s", osLine),
+	}
+	if trimmedDataDir := strings.TrimSpace(woxDataDir); trimmedDataDir != "" {
+		envLines = append(envLines, fmt.Sprintf("- Wox data directory: %s", filepath.Clean(filepath.FromSlash(trimmedDataDir))))
+	}
+	if trimmedSkillDir := strings.TrimSpace(bundledSkillDir); trimmedSkillDir != "" {
+		envLines = append(envLines, fmt.Sprintf("- Bundled skill fallback: %s", filepath.Clean(filepath.FromSlash(trimmedSkillDir))))
+	}
+
+	return prompt + "\n\n" + envHeader + "\n" + strings.Join(envLines, "\n")
 }

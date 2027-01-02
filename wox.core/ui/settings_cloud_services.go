@@ -4,19 +4,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"wox/account"
 	"wox/cloudsync"
+	"wox/network"
 	"wox/ui/contract"
+	"wox/util/diagnostic"
 )
 
-// AccountStatus returns current local account state.
+// AccountStatus refreshes the signed-in account's entitlement from the server when online
+// and falls back to the cached local state if the network request fails.
 func (s *CoreServices) AccountStatus(ctx context.Context, sessionID string) (account.Status, error) {
 	service := account.GetService()
 	if service == nil {
 		return account.Status{}, nil
 	}
-	return service.Status(uiServiceContext(ctx, sessionID)), nil
+	ctx = uiServiceContext(ctx, sessionID)
+	status := service.Status(ctx)
+	if status.LoggedIn && !status.SessionExpired && !network.IsOffline() {
+		refreshCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		if err := service.RefreshAccount(refreshCtx); err != nil {
+			logger.Warn(ctx, "failed to refresh cloud account status: "+diagnostic.ErrorKind(err))
+		}
+		cancel()
+		status = service.Status(ctx)
+	}
+	return status, nil
 }
 
 // CloudSyncStatus returns local sync state when the account is eligible and logged in.
@@ -52,7 +66,7 @@ func (s *CoreServices) CloudDevices(ctx context.Context, sessionID string) (clou
 		return cloudsync.CloudSyncDeviceListResponse{}, errors.New("cloud sync is not configured")
 	}
 	if err := service.UpdateCurrentDevice(ctx); err != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to update current cloud sync device before listing devices: %v", err))
+		logger.Warn(ctx, "failed to update current cloud sync device before listing devices: "+diagnostic.ErrorKind(err))
 	}
 	response, err := deviceClient.ListDevices(ctx, cloudsync.CloudSyncDeviceListRequest{DeviceID: deviceID})
 	if err != nil {
@@ -64,13 +78,47 @@ func (s *CoreServices) CloudDevices(ctx context.Context, sessionID string) (clou
 	return *response, nil
 }
 
-// BillingPlan returns display pricing for account settings.
+// BillingPlan returns server-driven offers and trial policy for the Cloud Sync page.
 func (s *CoreServices) BillingPlan(ctx context.Context, sessionID string) (account.BillingPlan, error) {
 	service := account.GetService()
 	if service == nil {
 		return account.BillingPlan{}, errors.New("account service is not configured")
 	}
-	return service.GetBillingPlan(uiServiceContext(ctx, sessionID))
+	return service.GetBillingPlan(uiServiceContext(ctx, sessionID), accountRequestLang(""))
+}
+
+// CloudBlobUsage fetches cloud blob storage usage and local cache stats.
+func (s *CoreServices) CloudBlobUsage(ctx context.Context, sessionID string, forceRefresh bool) (cloudsync.BlobUsageResponse, cloudsync.BlobLocalCacheStats, error) {
+	ctx = uiServiceContext(ctx, sessionID)
+	service := cloudsync.GetService()
+	if service == nil || service.BlobService == nil {
+		return cloudsync.BlobUsageResponse{}, cloudsync.BlobLocalCacheStats{LimitBytes: cloudsync.DefaultBlobCacheMaxBytes}, errors.New("cloud blob sync is not configured")
+	}
+	cacheStats := service.BlobService.LocalCacheStats()
+	usage, err := service.BlobService.GetUsage(ctx, forceRefresh)
+	if err != nil {
+		return cloudsync.BlobUsageResponse{}, cacheStats, err
+	}
+	return usage, cacheStats, nil
+}
+
+// CleanupCloudBlobs releases cloud blob references for a specific plugin or all plugins.
+func (s *CoreServices) CleanupCloudBlobs(ctx context.Context, sessionID string, scope cloudsync.BlobCleanupScope, sourcePluginID string) (int, error) {
+	ctx = uiServiceContext(ctx, sessionID)
+	service := cloudsync.GetService()
+	if service == nil || service.BlobService == nil {
+		return 0, errors.New("cloud blob sync is not configured")
+	}
+	return service.BlobService.Cleanup(ctx, scope, sourcePluginID)
+}
+
+// ClearLocalBlobCache clears unprotected decrypted files from the local blob LRU cache.
+func (s *CoreServices) ClearLocalBlobCache(_ context.Context, _ string) (int64, error) {
+	service := cloudsync.GetService()
+	if service == nil || service.BlobService == nil {
+		return 0, nil
+	}
+	return service.BlobService.ClearLocalCache()
 }
 
 // LoginAccount authenticates an existing account using the account API locale set.
@@ -100,22 +148,14 @@ func (s *CoreServices) VerifyAccountEmail(ctx context.Context, sessionID string,
 	return service.VerifyEmail(uiServiceContext(ctx, sessionID), email, code, accountRequestLang(lang))
 }
 
-// LogoutAccount clears account credentials and best-effort local sync state.
+// LogoutAccount clears account credentials and local sync state.
 func (s *CoreServices) LogoutAccount(ctx context.Context, sessionID string) error {
 	ctx = uiServiceContext(ctx, sessionID)
 	service := account.GetService()
 	if service == nil {
 		return nil
 	}
-	if err := service.Logout(ctx); err != nil {
-		return err
-	}
-	if cloudService := cloudsync.GetService(); cloudService != nil {
-		if err := cloudService.ResetLocalState(ctx); err != nil {
-			logger.Warn(ctx, fmt.Sprintf("failed to reset cloud sync state during logout: %v", err))
-		}
-	}
-	return nil
+	return service.Logout(ctx)
 }
 
 // ResendAccountVerification requests another email verification code.
@@ -165,9 +205,41 @@ func (s *CoreServices) BillingSession(ctx context.Context, sessionID string, kin
 	}
 	ctx = uiServiceContext(ctx, sessionID)
 	if kind == contract.BillingSessionCheckout {
-		return service.CreateCheckoutSession(ctx)
+		return service.CreateCheckoutSession(ctx, "")
 	}
 	return service.CreatePortalSession(ctx)
+}
+
+// CreateCloudCheckoutSession starts hosted checkout for the chosen offer.
+func (s *CoreServices) CreateCloudCheckoutSession(ctx context.Context, sessionID string, offerID string) (account.BillingSession, error) {
+	service, err := configuredAccountService()
+	if err != nil {
+		return account.BillingSession{}, err
+	}
+	return service.CreateCheckoutSession(uiServiceContext(ctx, sessionID), offerID)
+}
+
+// StartCloudTrial activates the card-free trial, sending this device's stable id so the server can limit abuse.
+func (s *CoreServices) StartCloudTrial(ctx context.Context, sessionID string) error {
+	service, err := configuredAccountService()
+	if err != nil {
+		return err
+	}
+	ctx = uiServiceContext(ctx, sessionID)
+	deviceID, err := cloudsync.NewDatabaseDeviceProvider().DeviceID(ctx)
+	if err != nil {
+		return err
+	}
+	return service.StartTrial(ctx, deviceID, accountRequestLang(""))
+}
+
+// RedeemCloudCode exchanges a redeem code for Pro time.
+func (s *CoreServices) RedeemCloudCode(ctx context.Context, sessionID string, code string) (account.RedeemCodeResult, error) {
+	service, err := configuredAccountService()
+	if err != nil {
+		return account.RedeemCodeResult{}, err
+	}
+	return service.RedeemCode(uiServiceContext(ctx, sessionID), code, accountRequestLang(""))
 }
 
 // CloudBootstrapStatus returns the remote data and key state needed by recovery UI.
@@ -248,6 +320,36 @@ func (s *CoreServices) RevokeCloudDevice(ctx context.Context, sessionID string, 
 		return nil, errors.New("cloud sync is not configured")
 	}
 	return deviceClient.RevokeDevice(ctx, cloudsync.CloudSyncDeviceRevokeRequest{DeviceID: deviceID, TargetDeviceID: targetDeviceID})
+}
+
+// ListCloudPluginBackups lists the user's daily plugin configuration backups from wox-sync.
+func (s *CoreServices) ListCloudPluginBackups(ctx context.Context, sessionID string) ([]cloudsync.CloudSyncPluginBackupSummary, error) {
+	ctx = uiServiceContext(ctx, sessionID)
+	service := cloudsync.GetService()
+	if service == nil || service.Manager == nil {
+		return nil, errors.New("cloud sync is not configured")
+	}
+	return service.ListPluginBackups(ctx)
+}
+
+// RestoreCloudPluginBackup restores a plugin's daily cloud backup into local plugin settings.
+func (s *CoreServices) RestoreCloudPluginBackup(ctx context.Context, sessionID string, pluginID string) (cloudsync.CloudSyncPluginBackupRestoreResult, error) {
+	ctx = uiServiceContext(ctx, sessionID)
+	service := cloudsync.GetService()
+	if service == nil || service.Manager == nil {
+		return cloudsync.CloudSyncPluginBackupRestoreResult{}, errors.New("cloud sync is not configured")
+	}
+	return service.RestorePluginBackup(ctx, pluginID)
+}
+
+// DeleteCloudPluginBackup deletes a plugin's cloud configuration backup.
+func (s *CoreServices) DeleteCloudPluginBackup(ctx context.Context, sessionID string, pluginID string) error {
+	ctx = uiServiceContext(ctx, sessionID)
+	service := cloudsync.GetService()
+	if service == nil || service.Manager == nil {
+		return errors.New("cloud sync is not configured")
+	}
+	return service.DeletePluginBackup(ctx, pluginID)
 }
 
 func configuredAccountService() (*account.Service, error) {

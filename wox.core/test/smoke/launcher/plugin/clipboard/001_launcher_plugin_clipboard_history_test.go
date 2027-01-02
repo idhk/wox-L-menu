@@ -13,9 +13,7 @@ import (
 
 	"wox/test/automationdriver"
 	"wox/test/smoke"
-	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
-	woxclipboard "wox/util/clipboard"
 )
 
 // Test001LauncherPluginClipboardHistory verifies system clipboard capture, search, and result copy.
@@ -25,6 +23,7 @@ func Test001LauncherPluginClipboardHistory(t *testing.T) {
 	smoke.Case(t, func(ctx context.Context, client *automationdriver.Client) {
 		smoke.PreserveClipboard(t)
 		smoke.ShowLauncher(t, ctx, client)
+		smoke.WaitForLauncherInputFocus(t, ctx, client)
 
 		marker := fmt.Sprintf("wox-smoke-clipboard-%d", time.Now().UnixNano())
 		if err := writeExternalClipboard(marker); err != nil {
@@ -38,26 +37,8 @@ func Test001LauncherPluginClipboardHistory(t *testing.T) {
 		}
 		smoke.SelectLauncherResultLabelPrefix(t, ctx, client, marker)
 
-		snapshot = smoke.OpenResultActionPanel(t, ctx, client)
-		copyAction, found := automationdriver.FindByAutomationIDPrefix(snapshot, "action-result-")
-		if !found {
-			t.Fatal("Clipboard Copy action was not exposed")
-		}
-		if err := client.Perform(ctx, copyAction.AutomationID, woxui.AccessibilityActionActivate, ""); err != nil {
-			t.Fatalf("activate Clipboard Copy action: %v", err)
-		}
-		if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-			copied, readErr := woxclipboard.ReadText()
-			return readErr == nil && copied == marker
-		}); err != nil {
-			t.Fatalf("wait for Clipboard Copy result: %v", err)
-		}
-
-		copied, err := woxclipboard.ReadText()
-		if err != nil || copied != marker {
-			t.Fatalf("clipboard after Clipboard Copy = %q err %v, want %q", copied, err, marker)
-		}
-		snapshot, err = client.Snapshot(ctx)
+		smoke.CopySelectedResultText(t, ctx, client, "plugin_clipboard_copy", marker)
+		snapshot, err := client.Snapshot(ctx)
 		if err != nil {
 			t.Fatalf("read Clipboard smoke semantics: %v", err)
 		}
@@ -73,21 +54,11 @@ func waitForClipboardResult(t *testing.T, ctx context.Context, client *automatio
 	queries := []string{"cb " + marker, "cb " + marker + " "}
 	for attempt := 0; ; attempt++ {
 		query := queries[attempt%len(queries)]
-		if err := client.Perform(waitCtx, "launcher.query.input", woxui.AccessibilityActionSetValue, query); err != nil {
-			t.Fatalf("enter Clipboard query %q: %v", query, err)
-		}
-		snapshot, err := client.WaitFor(waitCtx, func(snapshot woxwidget.AutomationSnapshot) bool {
-			input, inputFound := automationdriver.Find(snapshot, "launcher.query.input")
-			return inputFound && input.Value == query
-		})
-		if err != nil {
-			t.Fatalf("wait for Clipboard query %q: %v", query, err)
-		}
-		results, resultsFound := automationdriver.Find(snapshot, "launcher.results")
-		if resultsFound && results.Value == "complete" {
-			if _, found := smoke.FindLauncherResult(snapshot, marker); found {
-				return snapshot
-			}
+		// Input text updates before results arrive. Finish this query before
+		// retrying, otherwise every retry discards the result we meant to inspect.
+		snapshot := smoke.SetLauncherQueryAndWaitComplete(t, waitCtx, client, query)
+		if _, found := smoke.FindLauncherResult(snapshot, marker); found {
+			return snapshot
 		}
 		timer := time.NewTimer(100 * time.Millisecond)
 		select {

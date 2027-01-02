@@ -20,10 +20,23 @@ type SettingsWindowProps struct {
 	Overlay     woxwidget.Widget
 	OverlayLeft float32
 	OverlayTop  float32
-	Theme       woxcomponent.Theme
+	Theme       woxcomponent.ControlTheme
 }
 
 const SettingsTitleBarHeight = woxcomponent.TitleBarHeight
+
+// SettingsPageTop keeps page placement and its available height in sync with platform chrome.
+func SettingsPageTop(platform string) float32 {
+	switch platform {
+	case "darwin":
+		return 0
+	case "windows", "linux":
+		// Catalogs inset controls by 20 units, so only their empty gutter overlaps the caption row.
+		return SettingsTitleBarHeight - 20
+	default:
+		return SettingsTitleBarHeight
+	}
+}
 
 // SettingsWindow builds the shared settings window frame.
 func SettingsWindow(props SettingsWindowProps) woxwidget.Widget {
@@ -34,9 +47,17 @@ func SettingsWindow(props SettingsWindowProps) woxwidget.Widget {
 	}
 	var bodyChild woxwidget.Widget
 	if props.Platform == "darwin" {
-		// macOS window controls belong to the rail, so the page should not reserve the rail's title-bar height.
+		// The page stays in front of the full-width drag strip. Its empty top padding
+		// falls through to that gesture, while controls sharing the caption row keep their presses.
 		bodyChild = woxwidget.Stack{Width: props.Width, Height: props.Height, Children: []woxwidget.StackChild{
-			{Left: props.RailWidth, Child: page},
+			{Child: props.TitleBar},
+			{Left: props.RailWidth, Top: SettingsPageTop(props.Platform), Child: page},
+			{Top: SettingsTitleBarHeight, Child: props.Rail},
+		}}
+	} else if props.Platform == "windows" || props.Platform == "linux" {
+		// Let the page's top gutter share the chrome area instead of stacking both blank spaces.
+		bodyChild = woxwidget.Stack{Width: props.Width, Height: props.Height, Children: []woxwidget.StackChild{
+			{Left: props.RailWidth, Top: SettingsPageTop(props.Platform), Child: page},
 			{Top: SettingsTitleBarHeight, Child: props.Rail},
 			{Child: props.TitleBar},
 		}}
@@ -57,7 +78,7 @@ func SettingsWindow(props SettingsWindowProps) woxwidget.Widget {
 // SettingsTitleBarProps contains the title and native window actions.
 type SettingsTitleBarProps struct {
 	Width float32
-	// RailWidth reserves the macOS settings rail; zero makes the title bar span the full window.
+	// RailWidth continues the settings rail's surface into the title bar.
 	RailWidth float32
 	// CloseOnly hides platform minimize and zoom controls for preview title bars.
 	CloseOnly  bool
@@ -67,7 +88,7 @@ type SettingsTitleBarProps struct {
 	Content    woxwidget.Widget
 	Platform   string
 	AppIcon    *woxui.Image
-	Theme      woxcomponent.Theme
+	Theme      woxcomponent.ControlTheme
 	OnDrag     func()
 	OnMinimize func()
 	OnClose    func()
@@ -100,7 +121,6 @@ func SettingsTitleBar(props SettingsTitleBarProps) woxwidget.Widget {
 
 type settingsTitleBarState struct {
 	hovered string
-	pressed string
 }
 
 // InitState starts the title bar without a hovered native control.
@@ -121,33 +141,21 @@ func (s *settingsTitleBarState) Build(context woxwidget.StateContext, widget any
 			}
 		})
 	}
-	onPress := func(control string, pressed bool) {
-		context.SetState(func() {
-			if pressed {
-				s.pressed = control
-			} else if s.pressed == control {
-				s.pressed = ""
-			}
-		})
-	}
-	return buildSettingsTitleBar(props, s.hovered, s.pressed, onHover, onPress)
+	return buildSettingsTitleBar(props, s.hovered, onHover)
 }
 
 // Dispose releases no external title bar resources.
 func (s *settingsTitleBarState) Dispose() {}
 
 // buildSettingsTitleBar composes platform title controls from retained hover state.
-func buildSettingsTitleBar(props SettingsTitleBarProps, hovered, pressed string, onHover, onPress func(string, bool)) woxwidget.Widget {
+func buildSettingsTitleBar(props SettingsTitleBarProps, hovered string, onHover func(string, bool)) woxwidget.Widget {
 	height := SettingsTitleBarHeight
-	titleStyle := woxui.TextStyle{Size: 13, Weight: woxui.FontWeightSemibold}
-	dragWidth := props.Width
-	if props.Platform == "darwin" && props.RailWidth > 0 {
-		dragWidth = props.RailWidth
-	}
-	dragArea := woxwidget.Gesture{ID: "settings-title-drag", OnDragStart: props.OnDrag, Child: woxwidget.Container{Width: dragWidth, Height: height}}
+	titleStyle := woxui.TextStyle{Size: props.Theme.Scaled(13), Weight: woxui.FontWeightSemibold}
+	dragArea := woxwidget.Gesture{ID: "settings-title-drag", OnDragStart: props.OnDrag, Child: woxwidget.Container{Width: props.Width, Height: height}}
 	children := make([]woxwidget.StackChild, 0, 7)
-	if props.Platform == "darwin" && props.RailWidth > 0 {
-		children = append(children, woxwidget.StackChild{Child: woxwidget.Container{Width: props.RailWidth, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.ToolbarText, 9)}})
+	if (props.Platform == "darwin" || props.Platform == "windows") && props.RailWidth > 0 {
+		// Continue the rail tint above its search field so the title bar has no horizontal color seam.
+		children = append(children, woxwidget.StackChild{Child: woxwidget.Container{Width: props.RailWidth, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.TextSecondary, 9)}})
 	}
 	children = append(children, woxwidget.StackChild{Child: dragArea})
 	if props.Content != nil {
@@ -156,32 +164,22 @@ func buildSettingsTitleBar(props SettingsTitleBarProps, hovered, pressed string,
 	}
 	switch props.Platform {
 	case "darwin":
-		macLight := func(id string, color woxui.Color, glyph string, glyphColor woxui.Color, hovered, pressed bool, onTap func()) woxwidget.Widget {
-			return woxcomponent.MacTrafficLight(id, color, glyph, glyphColor, hovered, pressed, props.Active, props.Theme, onTap, onHover, onPress)
+		// Native captions stay above the Go surface. Keep only the rail separator here.
+		if !props.CloseOnly || props.RailWidth > 0 {
+			children = append(children, woxwidget.StackChild{Left: max(float32(0), props.RailWidth-1), Child: woxwidget.Container{Width: 1, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.TextSecondary, 26)}})
 		}
-		if props.CloseOnly {
-			if props.RailWidth > 0 {
-				children = append(children, woxwidget.StackChild{Left: props.RailWidth - 1, Child: woxwidget.Container{Width: 1, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.ToolbarText, 26)}})
-			}
-			children = append(children, woxwidget.StackChild{Left: 13, Child: macLight("settings-window-close", woxui.Color{R: 255, G: 92, B: 95, A: 255}, "×", woxui.Color{R: 128, G: 47, B: 49, A: 255}, hovered == "mac-controls", pressed == "settings-window-close", props.OnClose)})
-			break
-		}
-		children = append(children,
-			woxwidget.StackChild{Left: max(float32(0), props.RailWidth-1), Child: woxwidget.Container{Width: 1, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.ToolbarText, 26)}},
-			woxwidget.StackChild{Left: 13, Child: macLight("settings-window-close", woxui.Color{R: 255, G: 92, B: 95, A: 255}, "×", woxui.Color{R: 128, G: 47, B: 49, A: 255}, hovered == "mac-controls", pressed == "settings-window-close", props.OnClose)},
-			woxwidget.StackChild{Left: 36, Child: macLight("settings-window-minimize", woxui.Color{R: 250, G: 200, B: 0, A: 255}, "−", woxui.Color{R: 126, G: 100, B: 11, A: 255}, hovered == "mac-controls", pressed == "settings-window-minimize", props.OnMinimize)},
-			woxwidget.StackChild{Left: 59, Child: macLight("settings-window-zoom", woxui.Color{R: 142, G: 142, B: 147, A: 255}, "", woxui.Color{}, false, false, nil)},
-		)
 	case "windows":
+		if props.RailWidth > 0 {
+			children = append(children, woxwidget.StackChild{Left: max(float32(0), props.RailWidth-1), Child: woxwidget.Container{Width: 1, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.TextSecondary, 26)}})
+		}
 		if props.CloseOnly {
 			if props.Content == nil && props.AppIcon != nil {
 				children = append(children, woxwidget.StackChild{Left: 12, Child: woxwidget.Align{Width: 20, Height: height, Vertical: 0.5, Child: woxwidget.Image{Source: props.AppIcon, Width: 20, Height: 20}}})
 			}
 			if props.Content == nil {
-				children = append(children, woxwidget.StackChild{Left: 40, Right: 46, StretchWidth: true, Child: woxwidget.Align{Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.ToolbarText}}})
+				children = append(children, woxwidget.StackChild{Left: 40, Right: 46, StretchWidth: true, Child: woxwidget.Align{Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.TextSecondary}}})
 			}
 			children = append(children,
-				woxwidget.StackChild{AnchorBottom: true, StretchWidth: true, Child: woxwidget.Container{Height: 1, Color: woxcomponent.TitleBarAlpha(props.Theme.PreviewSplit, 76)}},
 				woxwidget.StackChild{AnchorRight: true, Child: woxcomponent.WindowsTitleBarButton("settings-window-close", "close", hovered == "close", props.Theme, props.OnClose, onHover)},
 			)
 			break
@@ -190,8 +188,7 @@ func buildSettingsTitleBar(props SettingsTitleBarProps, hovered, pressed string,
 			children = append(children, woxwidget.StackChild{Left: 12, Child: woxwidget.Align{Width: 20, Height: height, Vertical: 0.5, Child: woxwidget.Image{Source: props.AppIcon, Width: 20, Height: 20}}})
 		}
 		children = append(children,
-			woxwidget.StackChild{Left: 40, Right: 92, StretchWidth: true, Child: woxwidget.Align{Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.ToolbarText}}},
-			woxwidget.StackChild{AnchorBottom: true, StretchWidth: true, Child: woxwidget.Container{Height: 1, Color: woxcomponent.TitleBarAlpha(props.Theme.PreviewSplit, 76)}},
+			woxwidget.StackChild{Left: 40, Right: 92, StretchWidth: true, Child: woxwidget.Align{Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.TextSecondary}}},
 			woxwidget.StackChild{Right: 46, AnchorRight: true, Child: woxcomponent.WindowsTitleBarButton("settings-window-minimize", "minimize", hovered == "minimize", props.Theme, props.OnMinimize, onHover)},
 			woxwidget.StackChild{AnchorRight: true, Child: woxcomponent.WindowsTitleBarButton("settings-window-close", "close", hovered == "close", props.Theme, props.OnClose, onHover)},
 		)
@@ -199,9 +196,22 @@ func buildSettingsTitleBar(props SettingsTitleBarProps, hovered, pressed string,
 		closeButton := woxcomponent.WindowsTitleBarButton("settings-window-close", "close", hovered == "close", props.Theme, props.OnClose, onHover)
 		if props.Platform == "linux" {
 			closeButton = woxcomponent.LinuxTitleBarCloseButton("settings-window-close", hovered == "close", props.Theme, props.OnClose, onHover)
+			if props.RailWidth > 0 {
+				// This row sits above the rail, so the rail edge has to be repeated to reach the top of the window.
+				children = append(children, woxwidget.StackChild{Left: max(float32(0), props.RailWidth-1), Child: woxwidget.Container{Width: 1, Height: height, Color: woxcomponent.TitleBarAlpha(props.Theme.TextSecondary, 26)}})
+			}
+			if props.Content == nil && props.RailWidth > 0 {
+				if props.AppIcon != nil {
+					children = append(children, woxwidget.StackChild{Left: 12, Child: woxwidget.Align{Width: 20, Height: height, Vertical: 0.5, Child: woxwidget.Image{Source: props.AppIcon, Width: 20, Height: 20}}})
+				}
+				// Match the Windows close-only caption: the title sits beside the icon, clear of the close control.
+				children = append(children, woxwidget.StackChild{Left: 40, Right: 46, StretchWidth: true, Child: woxwidget.Align{Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.TextSecondary}}})
+				children = append(children, woxwidget.StackChild{AnchorRight: true, Child: closeButton})
+				break
+			}
 		}
 		if props.Content == nil {
-			children = append(children, woxwidget.StackChild{Left: max(float32(0), (props.Width-props.TitleWidth)/2), Child: woxwidget.Align{Width: props.TitleWidth, Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.ToolbarText}}})
+			children = append(children, woxwidget.StackChild{Left: max(float32(0), (props.Width-props.TitleWidth)/2), Child: woxwidget.Align{Width: props.TitleWidth, Height: height, Vertical: 0.5, Child: woxwidget.Text{Value: props.Title, Style: titleStyle, Color: props.Theme.TextSecondary}}})
 		}
 		children = append(children, woxwidget.StackChild{AnchorRight: true, Child: closeButton})
 	}
@@ -218,5 +228,5 @@ type SettingsThemePageProps struct {
 
 // SettingsThemePage lets the navigation rail own the route and matches Flutter's twenty-pixel page inset.
 func SettingsThemePage(props SettingsThemePageProps) woxwidget.Widget {
-	return woxwidget.Container{Width: props.Width, Height: props.Height, Padding: woxwidget.UniformInsets(20), Child: props.Body}
+	return woxwidget.Container{Width: props.Width, Height: props.Height, Padding: woxwidget.UniformInsets(woxcomponent.SettingsCatalogInset), Child: props.Body}
 }

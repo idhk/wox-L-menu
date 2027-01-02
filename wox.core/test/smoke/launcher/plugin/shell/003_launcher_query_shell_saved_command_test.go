@@ -6,7 +6,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"wox/test/automationdriver"
 	"wox/test/smoke"
@@ -18,7 +17,7 @@ import (
 func Test003LauncherQueryShellSavedCommand(t *testing.T) {
 	const (
 		alias           = "woxsmokesaved"
-		commandTemplate = "echo {query}"
+		commandTemplate = "echo {wox:query}"
 		argument        = "wox-shell-saved-output"
 	)
 
@@ -60,13 +59,10 @@ func Test003LauncherQueryShellSavedCommand(t *testing.T) {
 		if err := client.Perform(ctx, resultID, woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("execute saved Shell command: %v", err)
 		}
+		lastRunTemplate := smoke.LocalizedText(t, ctx, client, "plugin_shell_command_last_run")
 		if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 			result, found := automationdriver.Find(snapshot, resultID)
-			if !found {
-				return false
-			}
-			_, parseErr := time.Parse("2006-01-02 15:04:05", result.Description)
-			return parseErr == nil
+			return found && isShellLastRunDescription(result.Description, lastRunTemplate)
 		}); err != nil {
 			t.Fatalf("wait for saved Shell command completion: %v", err)
 		}
@@ -82,6 +78,9 @@ func Test003LauncherQueryShellSavedCommand(t *testing.T) {
 		smoke.ReplaceLauncherQuery(t, ctx, client, "> ")
 		historyResultID := waitForShellResult(t, ctx, client, alias)
 		selectShellResult(t, ctx, client, historyResultID)
+		if err := client.PressKey(ctx, woxui.KeyEnter, 0); err != nil {
+			t.Fatalf("open saved Shell command output: %v", err)
+		}
 		snapshot, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 			results, resultsFound := automationdriver.Find(snapshot, "launcher.results")
 			status, statusFound := automationdriver.Find(snapshot, "launcher.preview.terminal.status")

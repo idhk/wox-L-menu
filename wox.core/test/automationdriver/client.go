@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
+	"wox/internal/localipc"
+	"wox/setting"
 
 	"wox/ui/automation"
 	woxui "wox/ui/runtime"
@@ -19,11 +22,14 @@ import (
 
 // Client drives one authenticated wox_automation process.
 type Client struct {
-	address   string
-	token     string
-	http      *http.Client
-	nextID    atomic.Uint64
-	stepDelay time.Duration
+	address      string
+	token        string
+	http         *http.Client
+	nextID       atomic.Uint64
+	stepDelay    time.Duration
+	lastAction   atomic.Value // string
+	lastWindow   atomic.Pointer[observedWindow]
+	lastSnapshot atomic.Pointer[woxwidget.AutomationSnapshot]
 }
 
 // WindowState is the driver's public view of one managed Wox window.
@@ -44,7 +50,7 @@ const (
 	SharedLifecycleStateEnvironment = "WOX_GO_UI_SMOKE_LIFECYCLE_STATE"
 )
 
-// ActionTimeout is the longest one smoke wait may block. A longer hang is a product bug.
+// ActionTimeout bounds ordinary smoke interactions. Native engine startup can use an explicit request budget.
 const ActionTimeout = 10 * time.Second
 
 // withActionTimeout caps one wait so a stuck predicate fails in 10s instead of the case budget.
@@ -83,10 +89,13 @@ func NewClient(info automation.Info) (*Client, error) {
 			return nil, fmt.Errorf("invalid %s %q", SmokeStepDelayEnvironment, value)
 		}
 	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return localipc.DialAddress(ctx, info.Address)
+	}}
 	return &Client{
-		address:   strings.TrimRight(info.Address, "/"),
+		address:   "http://wox.local/",
 		token:     info.Token,
-		http:      &http.Client{Timeout: ActionTimeout + time.Second},
+		http:      &http.Client{Timeout: ActionTimeout + time.Second, Transport: transport},
 		stepDelay: stepDelay,
 	}, nil
 }
@@ -135,7 +144,30 @@ func ReadInfo(ctx context.Context, path string) (automation.Info, error) {
 
 // Snapshot returns the latest retained semantics tree.
 func (c *Client) Snapshot(ctx context.Context) (woxwidget.AutomationSnapshot, error) {
-	return call[woxwidget.AutomationSnapshot](ctx, c, "semantics.snapshot", nil)
+	snapshot, err := call[woxwidget.AutomationSnapshot](ctx, c, "semantics.snapshot", nil)
+	if err == nil {
+		c.lastSnapshot.Store(&snapshot)
+	}
+	return snapshot, err
+}
+
+// Translate resolves a Wox string in the running application's active language.
+func (c *Client) Translate(ctx context.Context, key string) (string, error) {
+	return call[string](ctx, c, "i18n.translate", map[string]string{"key": key})
+}
+
+// QueryState returns readiness for the current query and its retained result frame.
+func (c *Client) QueryState(ctx context.Context) (automation.QueryState, error) {
+	return call[automation.QueryState](ctx, c, "perf.query_state", nil)
+}
+
+// RuntimeStats reads Go memory without changing the launcher's visibility or GC state.
+func (c *Client) RuntimeStats(ctx context.Context) (automation.RuntimeStats, error) {
+	return call[automation.RuntimeStats](ctx, c, "perf.runtime_stats", nil)
+}
+
+func (c *Client) SoakStats(ctx context.Context) (automation.SoakStats, error) {
+	return call[automation.SoakStats](ctx, c, "perf.soak_stats", nil)
 }
 
 // FrameMetrics returns correlated Host and native frame timings for the active window.
@@ -158,6 +190,12 @@ func (c *Client) RequestFrame(ctx context.Context) error {
 // SetRepaintDebugMode changes incremental-rendering diagnostics in the active surface.
 func (c *Client) SetRepaintDebugMode(ctx context.Context, mode woxwidget.RepaintDebugMode) error {
 	_, err := call[bool](ctx, c, "render.repaint_debug", map[string]any{"mode": mode})
+	return err
+}
+
+// SetCaretBlinkInterval sets how long one caret phase stays visible. Zero restores the product default.
+func (c *Client) SetCaretBlinkInterval(ctx context.Context, interval time.Duration) error {
+	_, err := call[bool](ctx, c, "render.caret_blink", map[string]any{"intervalMs": int(interval.Milliseconds())})
 	return err
 }
 
@@ -184,30 +222,106 @@ func (c *Client) WaitForChange(ctx context.Context, afterGeneration uint64) (wox
 		}
 		timeoutMS = min(timeoutMS, max(1, int(remaining.Milliseconds())))
 	}
-	return call[woxwidget.AutomationSnapshot](ctx, c, "semantics.wait", map[string]any{
+	snapshot, err := call[woxwidget.AutomationSnapshot](ctx, c, "semantics.wait", map[string]any{
 		"afterGeneration": afterGeneration,
 		"timeoutMs":       timeoutMS,
 	})
+	if err == nil {
+		c.lastSnapshot.Store(&snapshot)
+	}
+	return snapshot, err
 }
 
-// WaitFor polls only after a published generation change until predicate succeeds.
+// WaitFor polls the active surface until predicate succeeds.
 func (c *Client) WaitFor(ctx context.Context, predicate func(woxwidget.AutomationSnapshot) bool) (woxwidget.AutomationSnapshot, error) {
-	ctx, cancel := withActionTimeout(ctx)
+	return c.WaitForReason(ctx, func(snapshot woxwidget.AutomationSnapshot) (bool, string) {
+		return predicate(snapshot), ""
+	})
+}
+
+// WaitForReason polls like WaitFor but lets the predicate describe the state it
+// rejected. Timeouts then name the unmet condition, because a bare deadline
+// message looks identical whether the wait was stuck on a label, a value, or
+// semantics diagnostics.
+func (c *Client) WaitForReason(ctx context.Context, predicate func(woxwidget.AutomationSnapshot) (bool, string)) (woxwidget.AutomationSnapshot, error) {
+	return c.WaitForReasonWithTimeout(ctx, ActionTimeout, predicate)
+}
+
+// WaitForReasonWithTimeout allows a case observing an application deadline to wait for its result frame.
+func (c *Client) WaitForReasonWithTimeout(ctx context.Context, timeout time.Duration, predicate func(woxwidget.AutomationSnapshot) (bool, string)) (woxwidget.AutomationSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	snapshot, err := c.Snapshot(ctx)
 	if err != nil {
 		return woxwidget.AutomationSnapshot{}, err
 	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		if predicate(snapshot) {
+		satisfied, reason := predicate(snapshot)
+		if satisfied {
 			return snapshot, nil
 		}
-		next, err := c.WaitForChange(ctx, snapshot.Tree.Generation)
+		select {
+		case <-ctx.Done():
+			return snapshot, waitTimeoutError(snapshot, reason, ctx.Err())
+		case <-ticker.C:
+		}
+		next, err := c.Snapshot(ctx)
 		if err != nil {
-			return snapshot, fmt.Errorf("wait for semantics after generation %d: %w", snapshot.Tree.Generation, err)
+			// The polling snapshot shares the wait deadline, so a request cut off
+			// at that deadline is still an unmet predicate. Reporting it as a
+			// transport error made every stuck wait look like a dead endpoint.
+			if ctx.Err() != nil {
+				return snapshot, waitTimeoutError(snapshot, reason, ctx.Err())
+			}
+			return snapshot, fmt.Errorf("refresh semantics after generation %d: %w", snapshot.Tree.Generation, err)
 		}
 		snapshot = next
 	}
+}
+
+// waitSnapshotIDBudget caps the automation IDs one timeout prints. A settings page
+// exposes far more nodes than a launcher surface, so the budget is generous enough
+// to reach list and table rows, which are usually the nodes a wait is missing.
+const waitSnapshotIDBudget = 120
+
+// waitTimeoutError explains a stuck wait with the rejected state and any
+// semantics diagnostics, which are a common reason a predicate never passes.
+func waitTimeoutError(snapshot woxwidget.AutomationSnapshot, reason string, cause error) error {
+	detail := fmt.Sprintf("wait for semantics after generation %d", snapshot.Tree.Generation)
+	if reason != "" {
+		detail += ": " + reason
+	}
+	if len(snapshot.Diagnostics) > 0 {
+		detail += fmt.Sprintf(": diagnostics %q", snapshot.Diagnostics)
+	}
+	// Every timeout carries the observed surface, not just predicates that describe
+	// what they rejected. A plain WaitFor cannot explain itself, and identifying the
+	// missing node used to require downloading the whole smoke suite directory from CI.
+	detail += ": observed " + DescribeSnapshot(snapshot)
+	return fmt.Errorf("%s: %w", detail, cause)
+}
+
+// DescribeSnapshot summarizes the surface a wait observed. Most stuck waits are
+// waiting for a node that never appeared, so the focused node and the list of
+// present automation IDs are what identify the actual UI state.
+func DescribeSnapshot(snapshot woxwidget.AutomationSnapshot) string {
+	focused := "none"
+	automationIDs := make([]string, 0, len(snapshot.Tree.Nodes))
+	for _, node := range snapshot.Tree.Nodes {
+		if node.Focused {
+			focused = fmt.Sprintf("%q", node.AutomationID)
+		}
+		if node.AutomationID != "" {
+			automationIDs = append(automationIDs, node.AutomationID)
+		}
+	}
+	summary := fmt.Sprintf("focus=%s nodes=%d", focused, len(snapshot.Tree.Nodes))
+	if len(automationIDs) > waitSnapshotIDBudget {
+		return fmt.Sprintf("%s ids=%v (+%d more)", summary, automationIDs[:waitSnapshotIDBudget], len(automationIDs)-waitSnapshotIDBudget)
+	}
+	return fmt.Sprintf("%s ids=%v", summary, automationIDs)
 }
 
 // Find returns the semantics node with the requested stable automation ID.
@@ -218,6 +332,21 @@ func Find(snapshot woxwidget.AutomationSnapshot, automationID string) (woxui.Acc
 		}
 	}
 	return woxui.AccessibilityNode{}, false
+}
+
+// DescribeNodes renders the label and value of the requested nodes so a wait
+// timeout can report the state it observed instead of only the deadline.
+func DescribeNodes(snapshot woxwidget.AutomationSnapshot, automationIDs ...string) string {
+	descriptions := make([]string, 0, len(automationIDs))
+	for _, automationID := range automationIDs {
+		node, found := Find(snapshot, automationID)
+		if !found {
+			descriptions = append(descriptions, fmt.Sprintf("%s missing", automationID))
+			continue
+		}
+		descriptions = append(descriptions, fmt.Sprintf("%s label=%q value=%q", automationID, node.Label, node.Value))
+	}
+	return strings.Join(descriptions, ", ")
 }
 
 // FindByAutomationIDPrefix returns the first semantics node with the requested dynamic ID prefix.
@@ -231,13 +360,40 @@ func FindByAutomationIDPrefix(snapshot woxwidget.AutomationSnapshot, prefix stri
 }
 
 // Perform invokes one action on a semantics node.
+// Menus and dialogs join the tree on the frame after the action that opens them.
+// A missing target is that frame not having run yet, so Perform waits for it
+// instead of failing the case on the first lookup.
 func (c *Client) Perform(ctx context.Context, automationID string, action woxui.AccessibilityAction, value string) error {
-	_, err := call[bool](ctx, c, "semantics.perform", map[string]any{
-		"automationId": automationID,
-		"action":       action,
-		"value":        value,
-	})
-	return c.pauseAfterStep(ctx, err)
+	ctx, cancel := withActionTimeout(ctx)
+	defer cancel()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	var err error
+	for {
+		_, err = call[bool](ctx, c, "semantics.perform", map[string]any{
+			"automationId": automationID,
+			"action":       action,
+			"value":        value,
+		})
+		if err == nil || !automationElementMissing(err) {
+			return c.pauseAfterStep(ctx, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for automation element %q: %w", automationID, err)
+		case <-ticker.C:
+		}
+	}
+}
+
+// automationElementMissing reports the host lookup miss. Other action errors
+// already ran against a live node and must not be retried.
+func automationElementMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "automation element") && strings.Contains(message, "was not found")
 }
 
 // Pointer sends one logical pointer event to the active widget host.
@@ -274,6 +430,15 @@ func (c *Client) LeavePointer(ctx context.Context) error {
 func (c *Client) PressKey(ctx context.Context, key woxui.Key, modifiers woxui.KeyModifiers) error {
 	_, err := c.PressKeyHandled(ctx, key, modifiers)
 	return err
+}
+
+// PressKeyWithTimeout gives one key-triggered native startup its own budget without changing subsequent interactions.
+func (c *Client) PressKeyWithTimeout(ctx context.Context, key woxui.Key, modifiers woxui.KeyModifiers, timeout time.Duration) error {
+	if timeout <= 0 {
+		return errors.New("key press timeout must be positive")
+	}
+	_, err := callWithTimeout[bool](ctx, c, "input.key", map[string]any{"key": key, "modifiers": modifiers}, timeout)
+	return c.pauseAfterStep(ctx, err)
 }
 
 // PressKeyHandled sends one complete semantic key press and reports whether the product handled it.
@@ -324,9 +489,27 @@ func (c *Client) OpenSelectionQuery(ctx context.Context, text string) error {
 	return c.pauseAfterStep(ctx, err)
 }
 
-// OpenExplorerQuery opens the File Explorer Search secondary with bottom-anchored chrome.
-func (c *Client) OpenExplorerQuery(ctx context.Context, query string) error {
-	_, err := call[bool](ctx, c, "window.open_explorer_query", map[string]string{"query": query})
+// OpenFileSelectionQuery opens the real selection-query window with captured file paths.
+func (c *Client) OpenFileSelectionQuery(ctx context.Context, paths []string) error {
+	_, err := call[bool](ctx, c, "window.open_file_selection_query", map[string]any{"paths": paths})
+	return c.pauseAfterStep(ctx, err)
+}
+
+// OpenQuickJumpQuery opens the Quick Jump secondary with bottom-anchored chrome.
+func (c *Client) OpenQuickJumpQuery(ctx context.Context, query string) error {
+	_, err := call[bool](ctx, c, "window.open_quickjump_query", map[string]string{"query": query})
+	return c.pauseAfterStep(ctx, err)
+}
+
+// UpsertQueryHotkey seeds a persisted query hotkey after the OS hotkey-recording boundary.
+func (c *Client) UpsertQueryHotkey(ctx context.Context, entry setting.QueryHotkey) error {
+	_, err := call[bool](ctx, c, "window.upsert_query_hotkey", entry)
+	return c.pauseAfterStep(ctx, err)
+}
+
+// TriggerQueryHotkey runs a saved query hotkey through the production trigger path.
+func (c *Client) TriggerQueryHotkey(ctx context.Context, hotkey string) error {
+	_, err := call[bool](ctx, c, "window.trigger_query_hotkey", map[string]string{"hotkey": hotkey})
 	return c.pauseAfterStep(ctx, err)
 }
 
@@ -353,7 +536,11 @@ func (c *Client) Hide(ctx context.Context) error {
 
 // WindowState returns the current managed lifecycle state for one launcher instance.
 func (c *Client) WindowState(ctx context.Context, instanceName string) (automation.WindowState, error) {
-	return call[automation.WindowState](ctx, c, "window.state", map[string]string{"instanceName": instanceName})
+	state, err := call[automation.WindowState](ctx, c, "window.state", map[string]string{"instanceName": instanceName})
+	if err == nil {
+		c.lastWindow.Store(&observedWindow{instanceName, state})
+	}
+	return state, err
 }
 
 // WaitForWindowState polls real managed-window state until predicate accepts it.
@@ -366,7 +553,7 @@ func (c *Client) WaitForWindowState(ctx context.Context, instanceName string, pr
 	for {
 		state, err := c.WindowState(ctx, instanceName)
 		if err != nil {
-			return last, err
+			return last, fmt.Errorf("read window %q state: %w", instanceName, err)
 		}
 		last = state
 		if predicate(state) {
@@ -398,7 +585,13 @@ func (c *Client) Capture(ctx context.Context, path string) error {
 }
 
 func call[T any](ctx context.Context, client *Client, method string, params any) (T, error) {
-	ctx, cancel := withActionTimeout(ctx)
+	return callWithTimeout[T](ctx, client, method, params, ActionTimeout)
+}
+
+// callWithTimeout keeps the request and HTTP transport budgets aligned while honoring an earlier caller deadline.
+func callWithTimeout[T any](ctx context.Context, client *Client, method string, params any, timeout time.Duration) (T, error) {
+	client.recordAction(method, params)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var result T
 	payload, err := json.Marshal(request{JSONRPC: "2.0", ID: client.nextID.Add(1), Method: method, Params: params})
@@ -411,7 +604,15 @@ func call[T any](ctx context.Context, client *Client, method string, params any)
 	}
 	httpRequest.Header.Set("Authorization", "Bearer "+client.token)
 	httpRequest.Header.Set("Content-Type", "application/json")
-	httpResponse, err := client.http.Do(httpRequest)
+	httpClient := client.http
+	if timeout > ActionTimeout {
+		// The shared client's default transport deadline would otherwise cut off
+		// cold startup even when the request context allows it to finish.
+		startupClient := *client.http
+		startupClient.Timeout = timeout + time.Second
+		httpClient = &startupClient
+	}
+	httpResponse, err := httpClient.Do(httpRequest)
 	if err != nil {
 		return result, err
 	}

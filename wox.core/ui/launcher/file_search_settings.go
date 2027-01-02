@@ -3,13 +3,22 @@ package launcher
 import (
 	"strings"
 
+	"wox/common"
+	"wox/ui/contract"
 	launcherview "wox/ui/launcher/view"
 )
 
-const fileSearchPluginID = "979d6363-025a-4f51-88d3-0b04e9dc56bf"
+const fileSearchPluginID = common.FileSearchPluginID
 
 func isFileSearchRootsTable(idPrefix string, definition formDefinition, pluginID string) bool {
 	return idPrefix == "plugin-settings" && pluginID == fileSearchPluginID && definition.Value.Key == "roots"
+}
+
+func (c *formTableController) fileSearchIndexedVolumes() []string {
+	if lookup, ok := c.services.(contract.SettingsLookupServices); ok {
+		return lookup.IndexedVolumes()
+	}
+	return nil
 }
 
 // fileSearchServiceVolumeRows builds locked prefix rows for volumes owned by the

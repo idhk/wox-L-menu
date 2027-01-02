@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"wox/util"
 
 	"github.com/tidwall/gjson"
@@ -12,9 +13,12 @@ import (
 type PluginSettingDefinitionType string
 
 const (
+	PluginSettingDefinitionTypeWoxView       PluginSettingDefinitionType = "woxview"
 	PluginSettingDefinitionTypeHead          PluginSettingDefinitionType = "head"
 	PluginSettingDefinitionTypeTextBox       PluginSettingDefinitionType = "textbox"
+	PluginSettingDefinitionTypePassword      PluginSettingDefinitionType = "password"
 	PluginSettingDefinitionTypeDirPath       PluginSettingDefinitionType = "dirPath"
+	PluginSettingDefinitionTypeFilePath      PluginSettingDefinitionType = "filePath"
 	PluginSettingDefinitionTypeCheckBox      PluginSettingDefinitionType = "checkbox"
 	PluginSettingDefinitionTypeSelect        PluginSettingDefinitionType = "select"
 	PluginSettingDefinitionTypeSelectAIModel PluginSettingDefinitionType = "selectAIModel"
@@ -22,10 +26,10 @@ const (
 	PluginSettingDefinitionTypeNewLine       PluginSettingDefinitionType = "newline"
 	PluginSettingDefinitionTypeTable         PluginSettingDefinitionType = "table"
 
+	PluginSettingDefinitionTypeHotkey PluginSettingDefinitionType = "hotkey"
+
 	// Wox-internal setting types used by system plugins. These are not part
 	// of the public plugin API and are rendered by dedicated UI widgets.
-	PluginSettingDefinitionTypeDictationHotkey  PluginSettingDefinitionType = "dictationHotkey"
-	PluginSettingDefinitionTypeDictationModel   PluginSettingDefinitionType = "dictationModel"
 	PluginSettingDefinitionTypeOCRModel         PluginSettingDefinitionType = "ocrModel"
 	PluginSettingDefinitionTypeStats            PluginSettingDefinitionType = "stats"
 	PluginSettingDefinitionTypeFileIndexService PluginSettingDefinitionType = "fileIndexService"
@@ -44,6 +48,8 @@ type PluginSettingDefinitionValue interface {
 }
 
 type PluginSettingDefinitionItem struct {
+	// LocalOnly is an in-process persistence policy, independent of the editor or runtime being active.
+	LocalOnly           bool `json:"-"`
 	Type                PluginSettingDefinitionType
 	Value               PluginSettingDefinitionValue
 	SearchAliases       []string // Additional stable terms indexed by the settings search.
@@ -72,6 +78,7 @@ func (n *PluginSettingDefinitionItem) UnmarshalJSON(b []byte) error {
 	if !value.Exists() {
 		return errors.New("setting must have Type property")
 	}
+	n.IsPlatformSpecific = gjson.GetBytes(b, "IsPlatformSpecific").Bool()
 	searchAliases := gjson.GetBytes(b, "SearchAliases")
 	if searchAliases.Exists() {
 		if err := json.Unmarshal([]byte(searchAliases.Raw), &n.SearchAliases); err != nil {
@@ -87,6 +94,22 @@ func (n *PluginSettingDefinitionItem) UnmarshalJSON(b []byte) error {
 	}
 
 	switch value.String() {
+	case string(PluginSettingDefinitionTypeWoxView):
+		var v PluginSettingValueWoxView
+		if err := json.Unmarshal([]byte(contentResult.String()), &v); err != nil {
+			return err
+		}
+		if strings.TrimSpace(v.Key) == "" || strings.TrimSpace(v.Label) == "" {
+			return errors.New("woxview requires Key and Label")
+		}
+		switch v.Size {
+		case "":
+			v.Size = WoxViewSettingMedium
+		case WoxViewSettingSmall, WoxViewSettingMedium, WoxViewSettingLarge:
+		default:
+			return errors.New("woxview Size must be small, medium or large")
+		}
+		n.Type, n.Value = PluginSettingDefinitionTypeWoxView, &v
 	case "head":
 		n.Type = PluginSettingDefinitionTypeHead
 		var v PluginSettingValueHead
@@ -103,12 +126,30 @@ func (n *PluginSettingDefinitionItem) UnmarshalJSON(b []byte) error {
 			return unmarshalErr
 		}
 		n.Value = &v
+	case "password":
+		// Password fields share the textbox value shape. The launcher UI
+		// renders them with masked, copy-protected input based on the
+		// "password" type (see MaskProtectedText in ui/runtime).
+		n.Type = PluginSettingDefinitionTypePassword
+		var v PluginSettingValueTextBox
+		unmarshalErr := json.Unmarshal([]byte(contentResult.String()), &v)
+		if unmarshalErr != nil {
+			return unmarshalErr
+		}
+		n.Value = &v
 	case "dirPath":
 		n.Type = PluginSettingDefinitionTypeDirPath
 		var v PluginSettingValueDirPath
 		unmarshalErr := json.Unmarshal([]byte(contentResult.String()), &v)
 		if unmarshalErr != nil {
 			return unmarshalErr
+		}
+		n.Value = &v
+	case "filePath":
+		n.Type = PluginSettingDefinitionTypeFilePath
+		var v PluginSettingValueFilePath
+		if err := json.Unmarshal([]byte(contentResult.String()), &v); err != nil {
+			return err
 		}
 		n.Value = &v
 	case "checkbox":
@@ -154,17 +195,9 @@ func (n *PluginSettingDefinitionItem) UnmarshalJSON(b []byte) error {
 			return unmarshalErr
 		}
 		n.Value = &v
-	case "dictationHotkey":
-		n.Type = PluginSettingDefinitionTypeDictationHotkey
-		var v PluginSettingValueDictationHotkey
-		unmarshalErr := json.Unmarshal([]byte(contentResult.String()), &v)
-		if unmarshalErr != nil {
-			return unmarshalErr
-		}
-		n.Value = &v
-	case "dictationModel":
-		n.Type = PluginSettingDefinitionTypeDictationModel
-		var v PluginSettingValueDictationModel
+	case "hotkey":
+		n.Type = PluginSettingDefinitionTypeHotkey
+		var v PluginSettingValueHotkey
 		unmarshalErr := json.Unmarshal([]byte(contentResult.String()), &v)
 		if unmarshalErr != nil {
 			return unmarshalErr
@@ -193,6 +226,15 @@ func (n *PluginSettingDefinitionItem) UnmarshalJSON(b []byte) error {
 			return err
 		}
 		n.Value = &v
+	case "dynamic":
+		// Third-party plugins declare a dynamic placeholder here; Wox replaces it
+		// with the definition returned by the plugin's OnGetDynamicSetting callback.
+		n.Type = PluginSettingDefinitionTypeDynamic
+		var v PluginSettingValueDynamic
+		if err := json.Unmarshal([]byte(contentResult.String()), &v); err != nil {
+			return err
+		}
+		n.Value = &v
 	default:
 		return errors.New("unknown setting type: " + value.String())
 	}
@@ -205,7 +247,7 @@ type PluginSettingDefinitions []PluginSettingDefinitionItem
 func (c PluginSettingDefinitions) ToMap() map[string]string {
 	m := make(map[string]string)
 	for _, item := range c {
-		if item.Value != nil {
+		if item.Type != PluginSettingDefinitionTypeWoxView && item.Value != nil {
 			m[item.Value.GetKey()] = item.Value.GetDefaultValue()
 		}
 	}
@@ -214,7 +256,7 @@ func (c PluginSettingDefinitions) ToMap() map[string]string {
 
 func (c PluginSettingDefinitions) GetDefaultValue(key string) (string, bool) {
 	for _, item := range c {
-		if item.Value.GetKey() == key {
+		if item.Type != PluginSettingDefinitionTypeWoxView && item.Value != nil && item.Value.GetKey() == key {
 			return item.Value.GetDefaultValue(), true
 		}
 	}
@@ -225,7 +267,7 @@ func (c PluginSettingDefinitions) GetDefaultValue(key string) (string, bool) {
 func (c PluginSettingDefinitions) GetAllDefaults() (settings *util.HashMap[string, string]) {
 	settings = util.NewHashMap[string, string]()
 	for _, item := range c {
-		if item.Value != nil {
+		if item.Type != PluginSettingDefinitionTypeWoxView && item.Value != nil {
 			settings.Store(item.Value.GetKey(), item.Value.GetDefaultValue())
 		}
 	}

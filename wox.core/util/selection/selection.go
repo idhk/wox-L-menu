@@ -3,7 +3,9 @@ package selection
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"wox/util"
@@ -14,6 +16,11 @@ import (
 var noSelection = errors.New("no selection")
 var ErrSelectionUnsupported = errors.New("selection retrieval unsupported")
 var lastClipboardChangeTimestamp atomic.Int64
+
+var (
+	internalSelectedTextMu sync.RWMutex
+	internalSelectedText   func() (string, bool)
+)
 
 type SelectionType string
 
@@ -31,9 +38,46 @@ type Selection struct {
 }
 
 func InitSelection() {
-	clipboard.Watch(func(data clipboard.Data) {
+	clipboard.WatchSnapshots(func(data clipboard.Data) {
 		lastClipboardChangeTimestamp.Store(util.GetSystemTimestamp())
 	})
+}
+
+// SetInternalSelectedTextProvider registers in-process editor selection, used
+// when a Wox window owns focus and OS UI Automation cannot see our custom UI.
+func SetInternalSelectedTextProvider(provider func() (string, bool)) {
+	internalSelectedTextMu.Lock()
+	internalSelectedText = provider
+	internalSelectedTextMu.Unlock()
+}
+
+// SupportsSelectionQuery reports whether the current desktop has a selection query backend.
+func SupportsSelectionQuery() bool {
+	return !util.IsLinuxWaylandSession() || util.IsKDEWayland() || (util.IsHyprlandSession() && util.IsOmarchy())
+}
+
+// GetSelected prefers a focused Wox editor, then falls back to the OS capture path.
+func GetSelected(ctx context.Context) (Selection, error) {
+	if text, handled := lookupInternalSelectedText(); handled {
+		if text == "" {
+			util.GetLogger().Debug(ctx, "selection: focused Wox window has no selected text")
+			return Selection{}, noSelection
+		}
+		util.GetLogger().Debug(ctx, fmt.Sprintf("using internal UI selected text, runes=%d", len([]rune(text))))
+		return Selection{Type: SelectionTypeText, Text: text}, nil
+	}
+	util.GetLogger().Debug(ctx, "selection: reading from the focused application")
+	return getSelectedFromOS(ctx)
+}
+
+func lookupInternalSelectedText() (string, bool) {
+	internalSelectedTextMu.RLock()
+	provider := internalSelectedText
+	internalSelectedTextMu.RUnlock()
+	if provider == nil {
+		return "", false
+	}
+	return provider()
 }
 
 func (s *Selection) String() string {
@@ -58,47 +102,23 @@ func (s *Selection) IsEmpty() bool {
 	return false
 }
 
+const (
+	clipboardCopyWait = 500 * time.Millisecond
+	clipboardCopyPoll = 5 * time.Millisecond
+)
+
 func getSelectedByClipboard(ctx context.Context) (Selection, error) {
-	simulateStartTimestamp := util.GetSystemTimestamp()
+	startedAt := util.GetSystemTimestamp()
+	seqBefore := clipboard.SequenceNumber()
 	if keyboard.SimulateCopy() != nil {
 		return Selection{}, errors.New("error simulate ctrl c")
 	}
+	simulateMs := util.GetSystemTimestamp() - startedAt
 
-	// loop to wait for clipboard data to be updated, so that we can get the clipboard data as soon as possible if the clipboard data is updated
-	// because sometimes clipboard data is not updated immediately after simulated ctrl c, small text data is updated immediately, but large file data is not
-	var clipboardDataAfter clipboard.Data
-	loopTimes := 10
-	for i := 0; i < loopTimes; i++ {
-		isLastLoop := loopTimes-1 == i
-
-		// wait for clipboard data to be updated
-		time.Sleep(50 * time.Millisecond)
-
-		clipboardData, err := clipboard.ReadFilesAndText()
-		if err != nil {
-			if isLastLoop {
-				return Selection{}, err
-			} else {
-				continue
-			}
-		}
-
-		// clipboard data must be updated between simulateStartTimestamp and simulateEndTimestamp
-		// otherwise, it means that the clipboard data is not updated by the simulated ctrl c
-		if lastClipboardChangeTimestamp.Load() < simulateStartTimestamp {
-			if isLastLoop {
-				return Selection{}, noSelection
-			} else {
-				continue
-			}
-		}
-
-		clipboardDataAfter = clipboardData
-		break
-	}
-
-	if clipboardDataAfter == nil {
-		return Selection{}, noSelection
+	clipboardDataAfter, err := waitForCopiedClipboard(seqBefore, startedAt)
+	util.GetLogger().Debug(ctx, fmt.Sprintf("selection clipboard capture: simulate=%dms wait=%dms seqBefore=%d", simulateMs, util.GetSystemTimestamp()-startedAt-simulateMs, seqBefore))
+	if err != nil {
+		return Selection{}, err
 	}
 
 	switch clipboardDataAfter.GetType() {
@@ -117,4 +137,31 @@ func getSelectedByClipboard(ctx context.Context) (Selection, error) {
 	}
 
 	return Selection{}, errors.New("unknown clipboard type")
+}
+
+func waitForCopiedClipboard(seqBefore uint64, startedAt int64) (clipboard.Data, error) {
+	deadline := time.Now().Add(clipboardCopyWait)
+	for first := true; ; first = false {
+		if !first {
+			if !time.Now().Before(deadline) {
+				return nil, noSelection
+			}
+			time.Sleep(clipboardCopyPoll)
+		}
+		if !clipboardCopyObserved(seqBefore, clipboard.SequenceNumber(), startedAt, lastClipboardChangeTimestamp.Load()) {
+			continue
+		}
+		clipboardData, err := clipboard.ReadFilesAndText()
+		if err != nil {
+			continue
+		}
+		return clipboardData, nil
+	}
+}
+
+func clipboardCopyObserved(seqBefore, seqNow uint64, startedAt, changedAt int64) bool {
+	if seqBefore > 0 {
+		return seqNow != seqBefore
+	}
+	return changedAt >= startedAt
 }

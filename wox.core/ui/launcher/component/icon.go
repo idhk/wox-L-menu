@@ -5,15 +5,36 @@ import (
 	"sync"
 
 	"wox/common"
+	"wox/common/icons"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
-	woxsvg "wox/util/svg"
 )
 
+// Keep the search and label columns fixed while the glyph changes with the row type.
+const (
+	ActionIconSize        = 20
+	ActionIconSlotSize    = 22
+	ActionIconLeft        = 5
+	actionIconRight       = 10
+	ActionIconSlotPadding = ActionIconLeft + actionIconRight
+)
+
+// ActionIconSlot centers a density-scaled glyph in the same gutter in the launcher and theme demo.
+func ActionIconSlot(glyph woxwidget.Widget, slotSize, rowHeight float32) woxwidget.Align {
+	width := slotSize + ActionIconSlotPadding
+	return woxwidget.Align{
+		Width: width, Height: rowHeight, Vertical: 0.5,
+		Child: woxwidget.Container{
+			Width: width, Padding: woxwidget.Insets{Left: ActionIconLeft, Right: actionIconRight},
+			Child: woxwidget.Align{Width: slotSize, Height: slotSize, Horizontal: 0.5, Vertical: 0.5, Child: glyph},
+		},
+	}
+}
+
 type svgIconCacheKey struct {
-	name       string
-	rasterSize int
-	color      woxui.Color
+	name        string
+	logicalSize int
+	color       woxui.Color
 }
 
 var svgIconCache sync.Map
@@ -27,9 +48,9 @@ func svgIcon(name string, size float32, color woxui.Color) woxwidget.Widget {
 	return woxwidget.Image{Source: image, Width: size, Height: size}
 }
 
-// svgIconImage returns the cached raster used by static and animated icon widgets.
+// svgIconImage returns the scalable source used by static and animated icon widgets.
 func svgIconImage(name string, size float32, color woxui.Color) *woxui.Image {
-	source := common.UIIcon(name)
+	source := icons.Get(name)
 	if source.ImageType != "svg" || source.ImageData == "" {
 		return nil
 	}
@@ -37,28 +58,43 @@ func svgIconImage(name string, size float32, color woxui.Color) *woxui.Image {
 }
 
 func svgSourceImage(name, source string, size float32, color woxui.Color) *woxui.Image {
-	rasterSize := max(32, int(math.Ceil(float64(size*2))))
-	key := svgIconCacheKey{name: name, rasterSize: rasterSize, color: color}
+	logicalSize := max(1, int(math.Ceil(float64(size))))
+	key := svgIconCacheKey{name: name, logicalSize: logicalSize, color: color}
 	if cached, ok := svgIconCache.Load(key); ok {
 		return cached.(*woxui.Image)
 	}
-	rgba, err := woxsvg.Render(source, rasterSize, rasterSize)
+	// These monochrome component icons are tinted below; resolve the theme variable to a mask first.
+	icon, err := common.ParseSVG(source, true)
 	if err != nil {
 		return nil
 	}
-	for index := 0; index < len(rgba.Pix); index += 4 {
-		alpha := uint8((uint16(rgba.Pix[index+3])*uint16(color.A) + 127) / 255)
-		rgba.Pix[index] = uint8((uint16(color.R)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+1] = uint8((uint16(color.G)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+2] = uint8((uint16(color.B)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+3] = alpha
-	}
-	image, err := woxui.NewImage(rgba)
-	if err != nil {
-		return nil
-	}
+	image := woxui.NewScalableImage(logicalSize, logicalSize, func(width, height int) *woxui.Image {
+		rgba, err := icon.Render(width, height)
+		if err != nil {
+			return nil
+		}
+		for index := 0; index < len(rgba.Pix); index += 4 {
+			alpha := uint8((uint16(rgba.Pix[index+3])*uint16(color.A) + 127) / 255)
+			rgba.Pix[index] = uint8((uint16(color.R)*uint16(alpha) + 127) / 255)
+			rgba.Pix[index+1] = uint8((uint16(color.G)*uint16(alpha) + 127) / 255)
+			rgba.Pix[index+2] = uint8((uint16(color.B)*uint16(alpha) + 127) / 255)
+			rgba.Pix[index+3] = alpha
+		}
+		raster, _ := woxui.NewImageFromPackedRGBA(rgba)
+		return raster
+	})
 	actual, _ := svgIconCache.LoadOrStore(key, image)
 	return actual.(*woxui.Image)
+}
+
+// IconGlyph renders any monochrome catalog icon from wox/common/icons, tinted to color.
+func IconGlyph(name string, size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(name, size, color)
+}
+
+// IconImage returns a scalable tinted image for a catalog icon, or nil when it is not an SVG.
+func IconImage(name string, size float32, color woxui.Color) *woxui.Image {
+	return svgIconImage(name, size, color)
 }
 
 // CloseGlyph returns the shared SVG close icon.
@@ -91,6 +127,11 @@ func RestoreGlyph(size float32, color woxui.Color) woxwidget.Widget {
 		size = 16
 	}
 	return svgIcon("control.window-restore", size, color)
+}
+
+// OpenWindowGlyph returns the overlapping rectangles used to open a dedicated window.
+func OpenWindowGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return RestoreGlyph(size, color)
 }
 
 // SearchGlyph returns the shared SVG search icon.
@@ -212,6 +253,24 @@ func ChevronGlyph(size float32, color woxui.Color, expanded bool) woxwidget.Widg
 	return svgIcon(name, size, color)
 }
 
+// ExpandAllGlyph shows the available bulk disclosure action.
+func ExpandAllGlyph(size float32, color woxui.Color, collapse bool) woxwidget.Widget {
+	name := icons.ControlExpandAll
+	if collapse {
+		name = icons.ControlCollapseAll
+	}
+	return svgIcon(name, size, color)
+}
+
+// DisclosureChevronGlyph points down when expanded and right when collapsed.
+func DisclosureChevronGlyph(size float32, color woxui.Color, expanded bool) woxwidget.Widget {
+	name := icons.ControlChevronRight
+	if expanded {
+		name = icons.ControlChevronDown
+	}
+	return svgIcon(name, size, color)
+}
+
 // CopyGlyph returns the shared SVG copy icon.
 func CopyGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	if size <= 0 {
@@ -220,12 +279,25 @@ func CopyGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	return svgIcon("control.copy", size, color)
 }
 
+// DownloadGlyph identifies export actions.
+func DownloadGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlDownload, size, color)
+}
+
 // KeyboardGlyph returns the shared keyboard icon used by shortcut overviews.
 func KeyboardGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	if size <= 0 {
 		size = 20
 	}
 	return svgIcon("control.keyboard", size, color)
+}
+
+// KeyboardTabGlyph returns the quiet Tab affordance used after query targets.
+func KeyboardTabGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 14
+	}
+	return svgIcon("control.keyboard-tab", size, color)
 }
 
 // EditGlyph returns the shared SVG edit icon.
@@ -276,6 +348,27 @@ func DebugGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	return svgIcon("settings.debug", size, color)
 }
 
+// NotificationGlyph returns the shared notification icon used by the Attention unread badge.
+func NotificationGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlNotification, size, color)
+}
+
+// OfflineGlyph returns the shared disconnected Wi-Fi icon used by the offline mode indicator.
+func OfflineGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 18
+	}
+	return svgIcon(icons.StatusOffline, size, color)
+}
+
+// InboxGlyph returns the shared SVG inbox icon.
+func InboxGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 15
+	}
+	return svgIcon("control.inbox", size, color)
+}
+
 // ClockGlyph returns the shared SVG clock icon.
 func ClockGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	if size <= 0 {
@@ -298,6 +391,30 @@ func CheckGlyph(size float32, color woxui.Color) woxwidget.Widget {
 		size = 12
 	}
 	return svgIcon("control.check", size, color)
+}
+
+// SendGlyph returns the upward arrow used to send a message.
+func SendGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlSend, size, color)
+}
+
+// StopGlyph returns the shared stop icon.
+func StopGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlStop, size, color)
+}
+
+// BadgeCheckGlyph returns the compact check drawn inside a filled selection disc.
+// The standalone check fills its view box and looks cramped and lopsided in a small circle.
+func BadgeCheckGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 12
+	}
+	const source = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="5 5 14 14" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m8 12 3 3 5-6"/></svg>`
+	image := svgSourceImage("control.badge-check", source, size, color)
+	if image == nil {
+		return woxwidget.Painter{Width: size, Height: size}
+	}
+	return woxwidget.Image{Source: image, Width: size, Height: size}
 }
 
 // CheckCircleGlyph returns the shared successful-status icon.
@@ -380,12 +497,41 @@ func PauseGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	return svgIcon("control.pause", size, color)
 }
 
+// MoveVerticalGlyph returns the up-down affordance used to reorder a list item.
+func MoveVerticalGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 16
+	}
+	return svgIcon("control.move-vertical", size, color)
+}
+
+// GripDotsGlyph is the six-dot block handle used on the left of a Notes task.
+func GripDotsGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	if size <= 0 {
+		size = 16
+	}
+	return svgIcon("control.grip-dots", size, color)
+}
+
 // PinGlyph returns the shared thumbtack used to keep a window above others.
 func PinGlyph(size float32, color woxui.Color) woxwidget.Widget {
 	if size <= 0 {
 		size = 15
 	}
 	return svgIcon("control.pin", size, color)
+}
+
+// FilledPinGlyph distinguishes a pinned window by shape as well as color.
+func FilledPinGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon("control.pin-filled", size, color)
+}
+
+// BookmarkGlyph indicates whether a refinement default has been saved.
+func BookmarkGlyph(size float32, color woxui.Color, saved bool) woxwidget.Widget {
+	if saved {
+		return svgIcon(icons.ControlBookmarkFilled, size, color)
+	}
+	return svgIcon(icons.ControlBookmark, size, color)
 }
 
 var formatGlyphNames = map[string]string{
@@ -410,7 +556,15 @@ var formatGlyphNames = map[string]string{
 	"image-smaller":       "control.remove",
 	"image-larger":        "control.add",
 	"image-delete":        "control.delete",
+	"file-open":           "control.external",
+	"file-download":       "control.download",
+	"file-reveal":         "control.folder-open",
+	"file-doc":            "control.document",
 	"more":                "control.more-horizontal",
+}
+
+func MoreHorizontalGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlMoreHorizontal, size, color)
 }
 
 // FormatGlyph returns the shared SVG used by compact editor format bars.
@@ -421,6 +575,20 @@ func FormatGlyph(kind string, size float32, color woxui.Color) woxwidget.Widget 
 	name := formatGlyphNames[kind]
 	if name == "" {
 		return woxwidget.Painter{Width: size, Height: size}
+	}
+	return svgIcon(name, size, color)
+}
+
+// TextFormatGlyph keeps the typography action independent of the configured font baseline.
+func TextFormatGlyph(size float32, color woxui.Color) woxwidget.Widget {
+	return svgIcon(icons.ControlTextFormat, size, color)
+}
+
+// ToolbarToggleGlyph depicts the current visibility of the bottom toolbar.
+func ToolbarToggleGlyph(size float32, color woxui.Color, visible bool) woxwidget.Widget {
+	name := icons.ControlToolbarHidden
+	if visible {
+		name = icons.ControlToolbarToggle
 	}
 	return svgIcon(name, size, color)
 }

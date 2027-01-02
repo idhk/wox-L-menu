@@ -8,21 +8,21 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"wox/common"
+	"wox/common/icons"
+	"wox/common/widget"
 	"wox/plugin"
 	"wox/util"
-	"wox/util/processmemory"
 )
 
-const systemGlancePluginId = "e3ad9f18-fbbe-4f22-8c1b-8274c751f6e6"
+const systemGlancePluginId = common.GlancePluginID
 const systemMetricRefreshIntervalMs = 3000
-const woxMemoryGlanceId = "wox_memory"
 
 const (
-	glancePluginSvg  = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" stroke="#8AB4F8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="#8AB4F8"/></svg>`
 	glanceTimeSvg    = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#8AB4F8" stroke-width="2"/><path d="M12 7v5l3 2" stroke="#8AB4F8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
 	glanceDateSvg    = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="15" rx="2.5" stroke="#8AB4F8" stroke-width="2"/><path d="M8 3v4M16 3v4M4 10h16" stroke="#8AB4F8" stroke-width="2" stroke-linecap="round"/><path d="M8 14h2M12 14h2M16 14h1M8 17h2M12 17h2" stroke="#8AB4F8" stroke-width="1.8" stroke-linecap="round"/></svg>`
 	glanceBatterySvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><rect x="3" y="7" width="16" height="10" rx="2" stroke="#8AB4F8" stroke-width="2"/><path d="M21 10v4" stroke="#8AB4F8" stroke-width="2" stroke-linecap="round"/><rect x="6" y="10" width="8" height="4" rx="1" fill="#8AB4F8"/></svg>`
@@ -57,13 +57,6 @@ func (p *GlancePlugin) GetMetadata() plugin.Metadata {
 		{Id: "cpu", Name: "i18n:plugin_glance_cpu_name", Description: "i18n:plugin_glance_cpu_description", Icon: glanceSvgString(glanceCPUSvg), RefreshIntervalMs: systemMetricRefreshIntervalMs},
 		{Id: "memory", Name: "i18n:plugin_glance_memory_name", Description: "i18n:plugin_glance_memory_description", Icon: glanceSvgString(glanceMemorySvg), RefreshIntervalMs: systemMetricRefreshIntervalMs},
 	}
-	if util.IsDev() {
-		// Debug feature: only dev builds expose Wox process memory, because this
-		// diagnostic is for local observation and should not occupy normal Glance
-		// choices in production metadata.
-		glances = append(glances, plugin.MetadataGlance{Id: woxMemoryGlanceId, Name: "i18n:plugin_glance_wox_memory_name", Description: "i18n:plugin_glance_wox_memory_description", Icon: glanceSvgString(glanceMemorySvg), RefreshIntervalMs: systemMetricRefreshIntervalMs})
-	}
-
 	return plugin.Metadata{
 		Id:              systemGlancePluginId,
 		Name:            "i18n:plugin_glance_plugin_name",
@@ -73,12 +66,66 @@ func (p *GlancePlugin) GetMetadata() plugin.Metadata {
 		MinWoxVersion:   "2.0.0",
 		Runtime:         "Go",
 		Description:     "i18n:plugin_glance_plugin_description",
-		Icon:            glanceSvgString(glancePluginSvg),
+		Icon:            icons.Get(icons.PluginGlance).String(),
 		Entry:           "",
 		TriggerKeywords: []string{"glance"},
 		SupportedOS:     []string{"Windows", "Macos", "Linux"},
 		Glances:         glances,
+		Widgets: []widget.Declaration{
+			{Id: "memory", Name: "i18n:plugin_glance_memory_name", Description: "i18n:plugin_glance_memory_description", Icon: glanceSvgString(glanceMemorySvg), Template: widget.Stats, RefreshIntervalSeconds: 10,
+				PreviewMetrics: []widget.Metric{percentMetric("", 54)}},
+			{Id: "system-load", Name: "i18n:plugin_glance_widget_load", Icon: glanceSvgString(glanceCPUSvg), Template: widget.Gauges, RefreshIntervalSeconds: 10,
+				PreviewMetrics: []widget.Metric{percentMetric("i18n:plugin_glance_cpu_name", 20), percentMetric("i18n:plugin_glance_memory_name", 54)}},
+		},
 	}
+}
+
+// GetWidgetSnapshots shares a sample across cards. Memory-only requests avoid the CPU and battery probes.
+func (p *GlancePlugin) GetWidgetSnapshots(ctx context.Context, option widget.GetWidgetSnapshotsOption) (widget.GetWidgetSnapshotsResult, error) {
+	result := widget.GetWidgetSnapshotsResult{}
+	memory, memoryOK := readMemoryPercent(ctx)
+	load := sync.OnceValue(func() []widget.Metric {
+		var gauges []widget.Metric
+		if cpu, ok := p.cpuPercent(ctx); ok {
+			gauges = append(gauges, percentMetric(p.api.GetTranslation(ctx, "plugin_glance_cpu_name"), cpu))
+		}
+		if memoryOK {
+			gauges = append(gauges, percentMetric(p.api.GetTranslation(ctx, "plugin_glance_memory_name"), memory))
+		}
+		if battery, ok := p.batteryGlance(ctx); ok {
+			// The power-source glance can also say AC or BAT, with no measured charge.
+			if raw, hasPercent := strings.CutSuffix(battery.Text, "%"); hasPercent {
+				if charge, err := strconv.Atoi(raw); err == nil && charge >= 0 && charge <= 100 {
+					gauges = append(gauges, percentMetric(p.api.GetTranslation(ctx, "plugin_glance_battery_name"), float64(charge)))
+				}
+			}
+		}
+		return gauges
+	})
+	for _, request := range option.Instances {
+		s := widget.Snapshot{InstanceId: request.InstanceId}
+		switch request.WidgetId {
+		case "memory":
+			if !memoryOK {
+				continue
+			}
+			s.Stats = []widget.Metric{percentMetric("", memory)}
+		case "system-load":
+			s.Gauges = load()
+			if len(s.Gauges) == 0 {
+				continue
+			}
+		default:
+			continue
+		}
+		result.Snapshots = append(result.Snapshots, s)
+	}
+	return result, nil
+}
+
+func percentMetric(label string, percent float64) widget.Metric {
+	fraction := clampPercent(percent) / 100
+	return widget.Metric{Label: label, Value: formatGlancePercent(percent), Fraction: &fraction}
 }
 
 func glanceSvgString(svg string) string {
@@ -114,10 +161,6 @@ func (p *GlancePlugin) Glance(ctx context.Context, request plugin.GlanceRequest)
 			}
 		case "memory":
 			if item, ok := p.memoryGlance(ctx); ok {
-				items = append(items, item)
-			}
-		case woxMemoryGlanceId:
-			if item, ok := p.woxMemoryGlance(ctx); ok {
 				items = append(items, item)
 			}
 		}
@@ -210,22 +253,6 @@ func (p *GlancePlugin) memoryGlance(ctx context.Context) (plugin.GlanceItem, boo
 	return plugin.GlanceItem{Id: "memory", Text: text, Icon: common.NewWoxImageSvg(glanceMemorySvg), Tooltip: "Memory " + text}, true
 }
 
-func (p *GlancePlugin) woxMemoryGlance(ctx context.Context) (plugin.GlanceItem, bool) {
-	_ = ctx
-	if !util.IsDev() {
-		return plugin.GlanceItem{}, false
-	}
-
-	corePid := os.Getpid()
-	coreBytes, err := processmemory.GetProcessMemoryBytes(corePid)
-	if err != nil {
-		return plugin.GlanceItem{}, false
-	}
-
-	text := formatGlanceBytes(coreBytes)
-	return plugin.GlanceItem{Id: woxMemoryGlanceId, Text: text, Icon: common.NewWoxImageSvg(glanceMemorySvg), Tooltip: fmt.Sprintf("Wox %s (PID %d)", text, corePid)}, true
-}
-
 func formatGlancePercent(percent float64) string {
 	return fmt.Sprintf("%.0f%%", clampPercent(percent))
 }
@@ -235,25 +262,6 @@ func clampPercent(percent float64) float64 {
 		return 0
 	}
 	return math.Max(0, math.Min(100, percent))
-}
-
-func formatGlanceBytes(bytes uint64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
-	}
-
-	value := float64(bytes)
-	for _, suffix := range []string{"KB", "MB", "GB", "TB"} {
-		value = value / unit
-		if value < unit {
-			if suffix == "KB" || value >= 100 {
-				return fmt.Sprintf("%.0f %s", value, suffix)
-			}
-			return fmt.Sprintf("%.1f %s", value, suffix)
-		}
-	}
-	return fmt.Sprintf("%.1f PB", value/unit)
 }
 
 func (p *GlancePlugin) macOSBatteryGlance(ctx context.Context) (plugin.GlanceItem, bool) {

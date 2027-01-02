@@ -7,23 +7,29 @@ import (
 
 // DialogProps describes one modal Wox surface.
 type DialogProps struct {
-	ID            string
-	Label         string
-	Width         float32
+	ID    string
+	Label string
+	Width float32
+	// Zero height centers the panel using its measured content height.
 	Height        float32
 	OverlayWidth  float32
 	OverlayHeight float32
 	BackdropID    string
 	BackdropColor woxui.Color
 	BackdropAlpha uint8
-	Radius        float32
-	Padding       woxwidget.Insets
-	BorderColor   woxui.Color
-	BorderWidth   float32
-	InitialFocus  woxwidget.Key
-	OnEscape      func()
-	Child         woxwidget.Widget
-	Theme         Theme
+	// Solid paints an opaque panel instead of floating material so the blur
+	// kernel does not spill outside the dialog.
+	Solid        bool
+	Radius       float32
+	Padding      woxwidget.Insets
+	BorderColor  woxui.Color
+	BorderWidth  float32
+	InitialFocus woxwidget.Key
+	OnEscape     func()
+	// OnBackdrop runs when the dimmed area outside the panel is clicked.
+	OnBackdrop func()
+	Child      woxwidget.Widget
+	Theme      ControlTheme
 }
 
 // WoxDialog builds shared modal chrome, focus trapping, and dialog semantics.
@@ -73,9 +79,22 @@ func buildWoxDialog(props DialogProps) woxwidget.Widget {
 	if radius <= 0 {
 		radius = 12
 	}
+	// Dialogs are floating surfaces: the theme's Surface is their material tint
+	// and, unless the caller styles the border, the theme hairline is their edge.
+	borderColor, borderWidth := props.BorderColor, props.BorderWidth
+	if borderColor.A == 0 || borderWidth <= 0 {
+		borderColor, borderWidth = props.Theme.Border, 1
+	}
+	fill := props.Theme.Surface
+	if props.Solid {
+		if fill.A == 0 {
+			fill = props.Theme.Background
+		}
+		fill.A = 255
+	}
 	key := woxwidget.Key(props.ID)
 	dialog := woxwidget.FocusScope{Key: key, Modal: true, OnKey: func(event woxui.KeyEvent) bool {
-		if !event.Down || event.Composing || event.Key != woxui.KeyEscape || props.OnEscape == nil {
+		if !event.Down || event.Composing || event.Modifiers != 0 || event.Key != woxui.KeyEscape || props.OnEscape == nil {
 			return false
 		}
 		props.OnEscape()
@@ -83,8 +102,8 @@ func buildWoxDialog(props DialogProps) woxwidget.Widget {
 	}, Child: woxwidget.Semantics{
 		Key: key, AutomationID: props.ID, Role: woxui.AccessibilityRoleDialog, Label: props.Label,
 		Child: woxwidget.Container{
-			Width: props.Width, Height: props.Height, Radius: radius, Color: props.Theme.ActionBackground, Padding: props.Padding,
-			BorderColor: props.BorderColor, BorderWidth: props.BorderWidth, Child: props.Child,
+			Width: props.Width, Height: props.Height, Radius: radius, Floating: !props.Solid, Color: fill, Padding: props.Padding,
+			BorderColor: borderColor, BorderWidth: borderWidth, Child: props.Child,
 		},
 	}}
 	if props.OverlayWidth <= 0 || props.OverlayHeight <= 0 {
@@ -104,10 +123,18 @@ func buildWoxDialog(props DialogProps) woxwidget.Widget {
 	if backdrop.A == 0 {
 		backdrop.A = 210
 	}
-	left := max(float32(0), (props.OverlayWidth-props.Width)/2)
-	top := max(float32(0), (props.OverlayHeight-props.Height)/2)
-	return woxwidget.Stack{Width: props.OverlayWidth, Height: props.OverlayHeight, Children: []woxwidget.StackChild{
-		{Child: woxwidget.Gesture{ID: backdropID, OnScroll: func(woxui.Point) {}, Child: woxwidget.Container{Width: props.OverlayWidth, Height: props.OverlayHeight, Color: backdrop}}},
-		{Left: left, Top: top, Child: dialog},
+	panel := woxwidget.StackChild{Child: dialog}
+	if props.Height <= 0 {
+		panel.Child = woxwidget.Align{Width: props.OverlayWidth, Height: props.OverlayHeight, Horizontal: 0.5, Vertical: 0.5, Child: dialog}
+	} else {
+		panel.Left = max(float32(0), (props.OverlayWidth-props.Width)/2)
+		panel.Top = max(float32(0), (props.OverlayHeight-props.Height)/2)
+	}
+	overlay := woxwidget.Stack{Width: props.OverlayWidth, Height: props.OverlayHeight, Children: []woxwidget.StackChild{
+		{Child: woxwidget.Gesture{ID: backdropID, OnTap: props.OnBackdrop, OnScroll: func(woxui.Point) {}, Child: woxwidget.Container{Width: props.OverlayWidth, Height: props.OverlayHeight, Color: backdrop}}},
+		panel,
 	}}
+	// An unkeyed stack inherits the Stateful key, making bounds lookups by
+	// dialog ID ambiguous between the panel and the full-window overlay.
+	return woxwidget.Keyed{Key: key + "-overlay", Child: overlay}
 }

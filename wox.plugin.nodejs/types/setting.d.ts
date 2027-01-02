@@ -10,6 +10,7 @@ import { Platform } from "./index.js"
  * - `label`: Informational label
  * - `newline`: Line break
  * - `table`: Data table display
+ * - `woxview`: Modal settings dialog, requires Wox 2.5.5 or later
  * - `dynamic`: Dynamically loaded setting
  *
  * @example
@@ -17,7 +18,7 @@ import { Platform } from "./index.js"
  * const settingType: PluginSettingDefinitionType = "textbox"
  * ```
  */
-export type PluginSettingDefinitionType = "head" | "textbox" | "checkbox" | "select" | "label" | "newline" | "table" | "dynamic"
+export type PluginSettingDefinitionType = "hotkey" | "head" | "textbox" | "password" | "dirPath" | "filePath" | "checkbox" | "select" | "label" | "newline" | "table" | "dynamic" | "woxview"
 
 /**
  * Visual styling properties for a setting element.
@@ -121,6 +122,11 @@ export interface PluginSettingDefinitionItem {
  * ```
  */
 export interface MetadataCommand {
+  /** Input-query debounce in milliseconds. Omit to inherit the trigger/plugin default; 0 runs immediately. */
+  DebounceMs?: number
+  Aliases?: string[]
+  /** Suffix template: Wox inserts the matched command prefix. */
+  QueryHint?: import("./index.js").QueryHint
   /**
    * The command keyword.
    *
@@ -172,6 +178,17 @@ export interface PluginQueryRequirements {
   AnyQuery?: PluginQueryRequirement[]
   QueryWithoutCommand?: PluginQueryRequirement[]
   QueryWithCommand?: Record<string, PluginQueryRequirement[]>
+}
+
+/** A single file path with an optional native picker extension filter. */
+export interface PluginSettingValueFilePath extends PluginSettingDefinitionValue {
+  Key: string
+  Label: string
+  DefaultValue?: string
+  Tooltip?: string
+  /** Extensions without dots, e.g. ["png", "jpg"]. Empty accepts all files. */
+  Extensions?: string[]
+  Validators?: PluginSettingValidator[]
 }
 
 /**
@@ -398,6 +415,8 @@ export interface PluginSettingValueNewline extends PluginSettingDefinitionValue 
  * ```
  */
 export interface PluginSettingValueSelect extends PluginSettingDefinitionValue {
+  /** Show dropdown search. Defaults to false. */
+  Filterable?: boolean
   /**
    * Unique key for storing this setting.
    */
@@ -455,6 +474,177 @@ export interface PluginSettingValueSelectOption {
    * Internal value for this option.
    */
   Value: string
+}
+
+/**
+ * Column type for an editable settings table.
+ */
+export type PluginSettingValueTableColumnType = "text" | "textList" | "queryVariable" | "queryVariableList" | "checkbox" | "dirPath" | "filePath" | "hotkey" | "select" | "selectAIModel" | "woxImage"
+
+/**
+ * A collapsible section in the table add/edit dialog.
+ *
+ * Columns reference this group by `Key`. Title and collapse live here so they
+ * are not duplicated on every column.
+ */
+export interface PluginSettingValueTableGroup {
+  /**
+   * Group id referenced by `PluginSettingValueTableColumn.Group`.
+   */
+  Key: string
+  /**
+   * Section title. Supports i18n keys.
+   */
+  Title: string
+  /**
+   * Optional help text for the section header.
+   */
+  Tooltip?: string
+  /**
+   * When true, the section starts collapsed in the add/edit dialog.
+   */
+  CollapsedByDefault?: boolean
+}
+
+/**
+ * One column in an editable settings table.
+ */
+export interface PluginSettingValueTableColumn {
+  Scope?: "local" | "global"
+  AllowedHotkeyKinds?: import("./hotkey.js").HotkeyKind[]
+  /**
+   * Row-object field name stored for this column.
+   */
+  Key: string
+  /**
+   * Column and editor label. Supports i18n keys.
+   */
+  Label: string
+  /**
+   * Optional help text in the add/edit dialog.
+   */
+  Tooltip?: string
+  /**
+   * Preferred list-column width in pixels.
+   */
+  Width?: number
+  /**
+   * Editor control type for this column.
+   */
+  Type: PluginSettingValueTableColumnType
+  /** Extension filter for filePath columns, e.g. ["png", "jpg"]. */
+  Extensions?: string[]
+  /**
+   * Validation rules for the add/edit dialog.
+   */
+  Validators?: PluginSettingValidator[]
+  /**
+   * Options for `select` columns.
+   */
+  SelectOptions?: PluginSettingValueSelectOption[]
+  /**
+   * Maximum lines for text-like columns.
+   */
+  TextMaxLines?: number
+  /**
+   * Hide this column in the table list, but keep it in the add/edit dialog.
+   */
+  HideInTable?: boolean
+  /**
+   * Hide this column in the add/edit dialog, but keep it in the table list.
+   */
+  HideInUpdate?: boolean
+  /**
+   * `{wox:...}` picker set for `queryVariable` and `queryVariableList`.
+   */
+  QueryVariableKind?: string
+  /** Literal placeholders offered by this text field. */
+  VariableOptions?: { Value: string; Label: string; Description: string; Icon: string }[]
+  /**
+   * `PluginSettingValueTableGroup.Key`. Empty keeps the field ungrouped at the top.
+   */
+  Group?: string
+  /**
+   * Map blank editor text to persisted integer 0, and the reverse on load.
+   */
+  EmptyAsZero?: boolean
+}
+
+/**
+ * Editable table of structured rows.
+ *
+ * Ungrouped columns stay at the top of the add/edit dialog. Declared `Groups`
+ * appear below in array order and can start collapsed.
+ *
+ * @example
+ * ```typescript
+ * const table: PluginSettingValueTable = {
+ *   Key: "sites",
+ *   Title: "Sites",
+ *   DefaultValue: "[]",
+ *   Groups: [{ Key: "advanced", Title: "Advanced", CollapsedByDefault: true }],
+ *   Columns: [
+ *     { Key: "name", Label: "Name", Type: "text" },
+ *     { Key: "injectCss", Label: "Inject CSS", Type: "text", HideInTable: true, Group: "advanced" }
+ *   ]
+ * }
+ * ```
+ */
+export interface PluginSettingValueTable extends PluginSettingDefinitionValue {
+  HotkeyIdentityField?: string
+  HotkeyDisabledField?: string
+  /**
+   * Unique key for storing the JSON row list.
+   */
+  Key: string
+  /**
+   * Default JSON array of rows.
+   */
+  DefaultValue?: string
+  /**
+   * Table title. Supports i18n keys.
+   */
+  Title?: string
+  /**
+   * Optional help text for the table.
+   */
+  Tooltip?: string
+  /**
+   * Column definitions, including editor-only fields.
+   */
+  Columns: PluginSettingValueTableColumn[]
+  /**
+   * Named collapsible sections in the add/edit dialog.
+   */
+  Groups?: PluginSettingValueTableGroup[]
+  /**
+   * Column key used for the default sort.
+   */
+  SortColumnKey?: string
+  /**
+   * Default sort direction.
+   */
+  SortOrder?: "asc" | "desc"
+  /**
+   * Optional column used when table search is open.
+   */
+  SearchColumnKey?: string
+  /**
+   * Max table height in pixels. `<= 0` uses the UI default.
+   */
+  MaxHeight?: number
+  /**
+   * Render the table directly in settings instead of behind a separate editor row.
+   */
+  InlineTable?: boolean
+  /**
+   * Show a search control that filters rows.
+   */
+  EnableSearch?: boolean
+  /**
+   * @deprecated Wox ignores plugin-provided pixel styling. Let Wox own setting layout.
+   */
+  Style?: PluginSettingValueStyle
 }
 
 /**
@@ -551,3 +741,23 @@ export interface PluginSettingValidatorIsNumber extends PluginSettingValidatorVa
  * ```
  */
 export interface PluginSettingValidatorNotEmpty extends PluginSettingValidatorValue {}
+
+/** Global scope opts a recorded setting into Wox-managed registration. */
+export interface PluginSettingValueHotkey extends PluginSettingDefinitionValue {
+  Key: string
+  Label: string
+  DefaultValue: string
+  Tooltip?: string
+  Scope?: "local" | "global"
+  AllowedHotkeyKinds?: import("./hotkey.js").HotkeyKind[]
+}
+
+/** Settings dialog entry (Wox >= 2.5.5). Key is a route, never a stored value. */
+export interface PluginSettingValueWoxView extends PluginSettingDefinitionValue {
+  Key: string
+  Label: string
+  Tooltip?: string
+  ActionLabel?: string
+  /** Preferred width in logical units: 440, 640 (default), or 880. */
+  Size?: "small" | "medium" | "large"
+}

@@ -1,6 +1,6 @@
 {
   "name": "@wox-launcher/wox-plugin",
-  "version": "0.0.133",
+  "version": "0.0.167",
   "description": "All nodejs plugin for Wox should use types in this package",
   "repository": {
     "type": "git",
@@ -15,6 +15,7 @@
   ],
   "scripts": {
     "build": "node ./scripts/clean.mjs && tsc",
+    "test": "tsc && node --test tests/*.test.mjs && tsc --noEmit --strict --target es2020 --module nodenext --moduleResolution nodenext --allowJs --checkJs tests/woxview.types.ts tests/woxview-session.types.ts tests/woxview.singlefile.js tests/result-actions.types.ts tests/query-response.types.ts tests/widget.types.ts",
     "clean": "node ./scripts/clean.mjs",
     "clean:all": "npm run clean && (rm -r ./node_modules || true)",
     "lint": "eslint --ext .ts --fix src/**/*.ts",
@@ -28,5 +29,5 @@
     "prettier": "3.3.2",
     "typescript": "^5.4.5"
   },
-  "packageManager": "pnpm@11.9.0"
+  "packageManager": "pnpm@12.6.0"
 }

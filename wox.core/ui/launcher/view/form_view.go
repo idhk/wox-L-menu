@@ -19,7 +19,7 @@ type FormPanelProps struct {
 	KeepVisibleKey woxwidget.Key
 	CancelLabel    string
 	SaveLabel      string
-	Theme          woxcomponent.Theme
+	Theme          woxcomponent.ControlTheme
 	OnCancel       func()
 	OnSave         func()
 }
@@ -42,7 +42,7 @@ func FormPanel(props FormPanelProps) woxwidget.Widget {
 		woxcomponent.WoxButton(woxcomponent.ButtonProps{ID: "form-save", Label: props.SaveLabel, Variant: woxcomponent.ButtonPrimary, OnTap: props.OnSave, Theme: props.Theme}),
 	}}}
 	return woxwidget.Container{
-		Width: props.Width, Radius: 12, Color: props.Theme.ActionBackground,
+		Width: props.Width, Radius: 12, Floating: true, Color: props.Theme.Surface, BorderColor: props.Theme.Border, BorderWidth: 1,
 		Padding: padding,
 		Child:   woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 10, Children: []woxwidget.Widget{body, buttons}},
 	}
@@ -54,7 +54,7 @@ type FormStaticFieldProps struct {
 	Height float32
 	Value  string
 	Kind   string
-	Theme  woxcomponent.Theme
+	Theme  woxcomponent.ControlTheme
 }
 
 const (
@@ -79,7 +79,7 @@ type FormStatsFieldProps struct {
 	Height float32
 	Title  string
 	Rows   []FormStatsRow
-	Theme  woxcomponent.Theme
+	Theme  woxcomponent.ControlTheme
 }
 
 // FormStatsField builds a full-width read-only summary card for plugin settings.
@@ -94,18 +94,18 @@ func FormStatsField(props FormStatsFieldProps) woxwidget.Widget {
 			Child: woxwidget.Flex{
 				Axis: woxwidget.Horizontal, CrossAxisAlignment: woxwidget.CrossAxisCenter,
 				Children: []woxwidget.Widget{
-					woxwidget.Text{Value: row.Label, Style: woxui.TextStyle{Size: woxcomponent.SettingsHelpFontSize}, Color: props.Theme.ResultSubtitle},
+					woxwidget.Text{Value: row.Label, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsHelpFontSize)}, Color: props.Theme.TextSecondary},
 					woxwidget.Expanded{Child: woxwidget.Painter{}},
-					woxwidget.Text{Value: row.Value, Style: woxui.TextStyle{Size: woxcomponent.SettingsControlFontSize}, Color: props.Theme.ResultTitle},
+					woxwidget.Text{Value: row.Value, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsControlFontSize)}, Color: props.Theme.Text},
 				},
 			},
 		})
 	}
 	card := woxwidget.Container{
-		Width: innerWidth, Radius: formStatsCardRadius, Color: props.Theme.QueryBackground,
-		BorderColor: props.Theme.PreviewSplit, BorderWidth: 1, Padding: woxwidget.UniformInsets(formStatsCardPadding),
+		Width: innerWidth, Radius: formStatsCardRadius, Color: props.Theme.InputBackground,
+		BorderColor: props.Theme.Border, BorderWidth: 1, Padding: woxwidget.UniformInsets(formStatsCardPadding),
 		Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: formStatsTitleGap, Children: []woxwidget.Widget{
-			woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: woxcomponent.SettingsLabelFontSize, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle},
+			woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsLabelFontSize), Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text},
 			woxwidget.Flex{Axis: woxwidget.Vertical, Gap: formStatsRowGap, Children: rows},
 		}},
 	}
@@ -142,24 +142,24 @@ type FormServiceFieldProps struct {
 	Detail      string
 	Error       string
 	Actions     []FormServiceAction
-	Theme       woxcomponent.Theme
+	Theme       woxcomponent.ControlTheme
 	OnOpenLink  func(string)
 }
 
 // FormServiceField builds the same label/control/help layout used by switch rows.
 func FormServiceField(props FormServiceFieldProps) woxwidget.Widget {
 	row := []woxwidget.Widget{
-		woxwidget.Text{Value: props.Status, Style: woxui.TextStyle{Size: woxcomponent.SettingsControlFontSize, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle},
+		woxwidget.Text{Value: props.Status, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsControlFontSize), Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text},
 	}
 	if tag := formServiceVersionLabel(props.Detail); tag != "" {
-		row = append(row, woxcomponent.WoxTag(tag, props.Theme.ResultSubtitle))
+		row = append(row, woxcomponent.WoxTag(tag, props.Theme.TextSecondary, props.Theme))
 	} else if detail := strings.TrimSpace(props.Detail); detail != "" {
-		row = append(row, woxwidget.Text{Value: detail, Style: woxui.TextStyle{Size: woxcomponent.SettingsHelpFontSize}, Color: props.Theme.ResultSubtitle})
+		row = append(row, woxwidget.Text{Value: detail, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsHelpFontSize)}, Color: props.Theme.TextSecondary})
 	}
 	row = append(row, woxwidget.Expanded{Child: woxwidget.Painter{}})
 	for _, action := range props.Actions {
 		row = append(row, woxcomponent.WoxButton(woxcomponent.ButtonProps{
-			ID: "service-action-" + action.ID, Label: action.Label, Variant: woxcomponent.ButtonOutline, Disabled: !action.Enabled, OnTap: action.OnTap, Theme: props.Theme,
+			ID: "service-action-" + action.ID, Label: action.Label, Variant: woxcomponent.ButtonSecondary, Disabled: !action.Enabled, OnTap: action.OnTap, Theme: props.Theme,
 		}))
 	}
 	control := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 8, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: row}
@@ -167,12 +167,12 @@ func FormServiceField(props FormServiceFieldProps) woxwidget.Widget {
 		control = woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: []woxwidget.Widget{
 			control,
 			woxwidget.Semantics{Role: woxui.AccessibilityRoleText, Label: props.Error, LiveRegion: woxui.AccessibilityLiveRegionPolite, Child: woxwidget.Text{
-				Value: props.Error, Style: woxui.TextStyle{Size: woxcomponent.SettingsHelpFontSize}, Color: props.Theme.ErrorText,
+				Value: props.Error, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsHelpFontSize)}, Color: props.Theme.Error,
 			}},
 		}}
 	}
 	return woxwidget.Semantics{Role: woxui.AccessibilityRoleGroup, Label: props.Title, Description: props.Description, Child: formFieldLayout(
-		props.ID, props.Title, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink,
+		props.ID, props.Title, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink, nil,
 	)}
 }
 
@@ -226,22 +226,36 @@ func FormStaticField(props FormStaticFieldProps) woxwidget.Widget {
 		return woxwidget.Painter{Width: props.Width, Height: height}
 	}
 	if props.Kind == "head" {
-		// Plugin forms pack fields tightly, so add the same lead-in other
-		// settings pages get from 64-high rows or an explicit spacer.
+		// Compact form fields already supply one content gap before the divider.
 		return woxwidget.Container{
 			Width:   props.Width,
-			Padding: woxwidget.Insets{Top: woxcomponent.SectionHeaderLead},
+			Padding: woxwidget.Insets{Top: props.Theme.Scaled(woxcomponent.SettingsSectionGap) - props.Theme.Scaled(woxcomponent.SettingsContentGap)},
 			Child: woxcomponent.WoxSectionHeader(woxcomponent.SectionHeaderProps{
 				Label: props.Value, Width: props.Width, Theme: props.Theme,
 			}),
 		}
 	}
-	style := woxui.TextStyle{Size: 12}
-	color := props.Theme.ActionHeader
+	style := woxui.TextStyle{Size: props.Theme.Scaled(12)}
+	color := props.Theme.TextSecondary
 	padding := woxwidget.Insets{Top: 8}
 	if props.Kind == "unsupported" {
-		style = woxui.TextStyle{Size: 11}
+		style = woxui.TextStyle{Size: props.Theme.Scaled(11)}
 		padding.Top = 10
+	}
+	if props.Kind == "label" && props.Height <= 0 {
+		// Allow dynamic status labels in plugin settings to wrap instead of overflowing horizontally.
+		padding.Bottom = 4
+		return woxwidget.Container{
+			Width:   props.Width,
+			Padding: padding,
+			Child: woxwidget.TextBlock{
+				Value:         props.Value,
+				Width:         props.Width,
+				MinLineHeight: props.Theme.Scaled(18),
+				Style:         style,
+				Color:         color,
+			},
+		}
 	}
 	height := props.Height
 	if height <= 0 {
@@ -260,7 +274,7 @@ type FormModelFieldProps struct {
 	Height      float32
 	LabelWidth  float32
 	Focused     bool
-	Theme       woxcomponent.Theme
+	Theme       woxcomponent.ControlTheme
 	OnTap       func(woxui.Rect)
 	OnOpenLink  func(string)
 }
@@ -269,10 +283,10 @@ type FormModelFieldProps struct {
 func FormModelField(props FormModelFieldProps) woxwidget.Widget {
 	controlWidth := formFieldControlWidth(props.Width, props.LabelWidth)
 	control := woxcomponent.WoxDropdown(woxcomponent.DropdownProps{
-		ID: props.ID, Label: props.Label, Value: props.Value, Width: controlWidth, Height: woxcomponent.SettingsControlHeight, Outline: formFieldOutline(props.Focused, props.Theme),
-		Foreground: props.Theme.ActionText, Secondary: props.Theme.ActionHeader, Theme: props.Theme, OnTapBounds: props.OnTap,
+		ID: props.ID, Label: props.Label, Value: props.Value, Width: controlWidth, Height: woxcomponent.SettingsControlHeight, Outline: formDropdownOutline(props.Focused, props.Theme),
+		Foreground: props.Theme.Text, Secondary: props.Theme.TextSecondary, Theme: props.Theme, OnTapBounds: props.OnTap,
 	})
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink)
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink, nil)
 }
 
 // FormAppFieldProps contains one application selector row.
@@ -284,7 +298,7 @@ type FormAppFieldProps struct {
 	Width   float32
 	Height  float32
 	Focused bool
-	Theme   woxcomponent.Theme
+	Theme   woxcomponent.ControlTheme
 	OnTap   func()
 }
 
@@ -294,14 +308,25 @@ func FormAppField(props FormAppFieldProps) woxwidget.Widget {
 	value := woxwidget.Gesture{ID: props.ID, OnTap: props.OnTap, Child: woxwidget.Container{
 		Width: fieldWidth, Height: 42, Radius: 8, Color: formFieldBackground(props.Focused, props.Theme), Padding: woxwidget.Insets{Left: 12, Top: 7, Right: 12},
 		Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 3, Children: []woxwidget.Widget{
-			woxwidget.Text{Value: props.Name, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ActionText},
-			woxwidget.Text{Value: props.Detail, Style: woxui.TextStyle{Size: 9}, Color: props.Theme.ActionHeader},
+			woxwidget.Text{Value: props.Name, Style: woxui.TextStyle{Size: props.Theme.Scaled(12), Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text},
+			woxwidget.Text{Value: props.Detail, Style: woxui.TextStyle{Size: props.Theme.Scaled(9)}, Color: props.Theme.TextSecondary},
 		}},
 	}}
 	return woxwidget.Container{Width: props.Width, Height: props.Height, Padding: woxwidget.Insets{Top: 7}, Child: woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 10, Children: []woxwidget.Widget{
 		formFieldLabel(props.Label, 132, 42, 11, props.Theme, woxui.FontWeightRegular), value,
 	}}}
 }
+
+// HotkeyStatusPlacement puts recording/conflict text relative to the recorder.
+type HotkeyStatusPlacement uint8
+
+const (
+	// HotkeyStatusAuto keeps the side hint: left in Settings, right in ordinary forms.
+	HotkeyStatusAuto HotkeyStatusPlacement = iota
+	HotkeyStatusLeft
+	HotkeyStatusRight
+	HotkeyStatusBelow
+)
 
 // FormHotkeyFieldProps contains one Flutter-parity hotkey recorder row.
 type FormHotkeyFieldProps struct {
@@ -312,6 +337,8 @@ type FormHotkeyFieldProps struct {
 	Labels             []string
 	Placeholder        string
 	Status             string
+	FieldError         string
+	StatusPlacement    HotkeyStatusPlacement
 	Width              float32
 	Height             float32
 	LabelWidth         float32
@@ -322,9 +349,10 @@ type FormHotkeyFieldProps struct {
 	Hold               bool
 	HoldPrefix         string
 	Window             *woxui.Window
-	Theme              woxcomponent.Theme
+	Theme              woxcomponent.ControlTheme
 	OnTap              func()
 	OnFocusChange      func(bool)
+	OnKey              func(woxui.KeyEvent) bool
 	OnOpenLink         func(string)
 }
 
@@ -335,8 +363,8 @@ func FormHotkeyField(props FormHotkeyFieldProps) woxwidget.Widget {
 		description = strings.TrimSpace(description + " " + props.Status)
 	}
 	recorder, recorderWidth := woxcomponent.WoxHotkeyRecorder(woxcomponent.HotkeyRecorderProps{
-		ID: props.ID, Labels: props.Labels, Placeholder: props.Placeholder, Focused: props.Recording, Error: props.Error, Hold: props.Hold, HoldPrefix: props.HoldPrefix,
-		Window: props.Window, Theme: props.Theme, OnFocusChange: props.OnFocusChange,
+		ID: props.ID, Labels: props.Labels, Placeholder: props.Placeholder, Focused: props.Recording, Error: props.Error || props.FieldError != "", Hold: props.Hold, HoldPrefix: props.HoldPrefix,
+		Window: props.Window, Theme: props.Theme, OnFocusChange: props.OnFocusChange, OnKey: props.OnKey,
 	})
 	recorder = woxwidget.Semantics{
 		Key: woxwidget.Key(props.ID), AutomationID: props.ID, Role: woxui.AccessibilityRoleButton, Label: props.Label, Description: description,
@@ -359,14 +387,15 @@ func FormHotkeyField(props FormHotkeyFieldProps) woxwidget.Widget {
 	}
 	controlChildren := []woxwidget.StackChild{recorderChild}
 	settingsLabelWidth := props.LabelWidth
+	showStatus := (props.Recording || props.Error) && props.Status != ""
+	placement := resolveHotkeyStatusPlacement(props)
 	if props.SettingsLayout {
 		const (
-			gap                   = float32(32)
-			edgeInset             = float32(2)
+			edgeInset             = woxcomponent.SettingsFieldInset
 			minimumLabelWidth     = float32(180)
-			preferredControlWidth = float32(280)
+			preferredControlWidth = woxcomponent.SettingsChoiceControlWidth
 		)
-		availableWidth := max(float32(0), props.Width-gap-edgeInset*2)
+		availableWidth := woxcomponent.SettingsFieldColumnsWidth(props.Width)
 		if availableWidth < minimumLabelWidth {
 			settingsLabelWidth = availableWidth
 		} else {
@@ -374,80 +403,155 @@ func FormHotkeyField(props FormHotkeyFieldProps) woxwidget.Widget {
 		}
 		// The settings field reserves a 2px inset on both sides, so keep the
 		// responsive label, gap, and recorder column inside the field's content width.
-		controlWidth = max(float32(0), props.Width-settingsLabelWidth-gap-edgeInset*2)
+		controlWidth = max(float32(0), availableWidth-settingsLabelWidth)
 		controlChildren[0] = woxwidget.StackChild{Right: edgeInset, AnchorRight: true, Child: recorderSlot}
 	}
-	if (props.Recording || props.Error) && props.Status != "" && controlWidth > recorderWidth+statusGap {
-		statusColor := props.Theme.ResultSubtitle
-		if props.Error {
-			statusColor = props.Theme.ErrorText
-		}
-		if props.SettingsLayout {
-			const labelGap = float32(32)
-			recorderLeft := controlWidth - 2 - recorderWidth
+	if showStatus && placement != HotkeyStatusBelow && controlWidth > recorderWidth+statusGap {
+		status := hotkeyStatusText(props.Theme, props.Status, props.Error)
+		if props.SettingsLayout && placement == HotkeyStatusLeft {
+			const labelGap = woxcomponent.SettingsLabelControlGap
+			recorderLeft := controlWidth - woxcomponent.SettingsFieldInset - recorderWidth
 			hintLeft := -settingsLabelWidth - labelGap
 			hintWidth := max(float32(0), recorderLeft-statusGap-hintLeft)
 			// Flutter positions the hint from its actual render box. Clip Go's wider overflow area before the recorder so fallback glyphs cannot outpaint measured text bounds.
 			controlChildren = append(controlChildren, woxwidget.StackChild{Left: hintLeft, Child: woxwidget.Align{Width: hintWidth, Height: woxcomponent.SettingsControlHeight, Vertical: 0.5, Child: woxwidget.Clip{
-				Width: hintWidth, Height: 22, Child: woxwidget.Align{Width: hintWidth, Height: 22, Horizontal: 1, Vertical: 0.5, Child: woxwidget.Text{
-					Value: props.Status, Style: woxui.TextStyle{Size: 12}, Color: statusColor,
-				}},
+				Width: hintWidth, Height: 22, Child: woxwidget.Align{Width: hintWidth, Height: 22, Horizontal: 1, Vertical: 0.5, Child: status},
 			}}})
-		} else if props.AlignRecorderRight {
+		} else if placement == HotkeyStatusLeft {
 			hintWidth := max(float32(0), controlWidth-recorderWidth-statusGap)
 			controlChildren = append(controlChildren, woxwidget.StackChild{Left: 0, Child: woxwidget.Align{Width: hintWidth, Height: woxcomponent.SettingsControlHeight, Vertical: 0.5, Child: woxwidget.Clip{
-				Width: hintWidth, Height: 22, Child: woxwidget.Text{Value: props.Status, Style: woxui.TextStyle{Size: 12}, Color: statusColor},
+				Width: hintWidth, Height: 22, Child: status,
 			}}})
 		} else {
 			statusWidth := max(float32(0), controlWidth-recorderWidth-statusGap)
-			controlChildren = append(controlChildren, woxwidget.StackChild{Left: recorderWidth + statusGap, Child: woxwidget.Align{Width: statusWidth, Height: woxcomponent.SettingsControlHeight, Vertical: 0.5, Child: woxwidget.Text{
-				Value: props.Status, Style: woxui.TextStyle{Size: 12}, Color: statusColor,
-			}}})
+			controlChildren = append(controlChildren, woxwidget.StackChild{Left: recorderWidth + statusGap, Child: woxwidget.Align{Width: statusWidth, Height: woxcomponent.SettingsControlHeight, Vertical: 0.5, Child: status}})
 		}
 	}
-	control := woxwidget.Stack{Width: controlWidth, Height: woxcomponent.SettingsControlHeight, Children: controlChildren}
+	var control woxwidget.Widget = woxwidget.Stack{Width: controlWidth, Height: woxcomponent.SettingsControlHeight, Children: controlChildren}
 	if props.SettingsLayout {
-		const gap = float32(32)
 		return woxcomponent.WoxSettingField(woxcomponent.SettingFieldProps{
-			Label: props.Label, Description: props.Description, Width: props.Width, Height: woxcomponent.SettingsRowHeight, LabelWidth: settingsLabelWidth, Gap: gap,
-			Padding: woxwidget.Insets{Left: 2, Top: 5, Right: 2, Bottom: 5},
-			Child:   control, Theme: props.Theme,
+			Label: props.Label, Description: props.Description, Width: props.Width, LabelWidth: settingsLabelWidth,
+			Child: control, Theme: props.Theme,
 		})
 	}
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink)
+	if showStatus && placement == HotkeyStatusBelow {
+		status := hotkeyStatusText(props.Theme, props.Status, props.Error)
+		control = woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: []woxwidget.Widget{
+			control,
+			woxwidget.TextBlock{
+				Value: props.Status, Width: controlWidth, LineHeight: props.Theme.Scaled(18),
+				Style: status.Style, Color: status.Color,
+			},
+		}}
+	}
+	control = formFieldControlWithError(props.ID, props.FieldError, control, props.Theme)
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink, props.Window)
+}
+
+// resolveHotkeyStatusPlacement maps Auto onto the legacy Settings-left / form-right hint.
+func resolveHotkeyStatusPlacement(props FormHotkeyFieldProps) HotkeyStatusPlacement {
+	if props.StatusPlacement != HotkeyStatusAuto {
+		return props.StatusPlacement
+	}
+	if props.SettingsLayout || props.AlignRecorderRight {
+		return HotkeyStatusLeft
+	}
+	return HotkeyStatusRight
+}
+
+// hotkeyStatusText keeps ordinary recording guidance quiet and makes conflicts stand out.
+func hotkeyStatusText(theme woxcomponent.ControlTheme, value string, isError bool) woxwidget.Text {
+	text := woxwidget.Text{Value: value, Style: woxui.TextStyle{Size: theme.Scaled(woxcomponent.SettingsHelpFontSize), Weight: woxui.FontWeightRegular}, Color: theme.TextSecondary}
+	if isError {
+		text.Color = theme.Error
+		text.Style.Weight = woxui.FontWeightSemibold
+	} else if text.Color.A == 0 {
+		text.Color = theme.Text
+	}
+	return text
 }
 
 // FormSwitchFieldProps contains one Flutter-style plugin boolean row.
 type FormSwitchFieldProps struct {
+	Stacked     bool
+	Window      *woxui.Window
 	ID          string
 	Label       string
 	Description string
+	Suffix      string
+	Error       string
 	Width       float32
 	Height      float32
 	LabelWidth  float32
 	Checked     bool
-	Theme       woxcomponent.Theme
+	Theme       woxcomponent.ControlTheme
 	OnChange    func(bool)
 	OnOpenLink  func(string)
 }
 
+// FormButtonFieldProps is one settings row whose control is a button.
+type FormButtonFieldProps struct {
+	ID          string
+	Label       string
+	Description string
+	ButtonID    string
+	ButtonLabel string
+	Disabled    bool
+	Width       float32
+	Height      float32
+	LabelWidth  float32
+	Theme       woxcomponent.ControlTheme
+	OnTap       func()
+	OnOpenLink  func(string)
+}
+
+// FormButtonField places a title on the left and a button on the right, with help text under the button.
+func FormButtonField(props FormButtonFieldProps) woxwidget.Widget {
+	button := woxcomponent.WoxButton(woxcomponent.ButtonProps{
+		ID: props.ButtonID, Label: props.ButtonLabel, Variant: woxcomponent.ButtonSecondary,
+		Disabled: props.Disabled, IntrinsicWidth: true, Height: woxcomponent.SettingsControlHeight,
+		Theme: props.Theme, OnTap: props.OnTap,
+	})
+	control := woxwidget.Flex{Axis: woxwidget.Horizontal, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{button}}
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink, nil)
+}
+
 // FormSwitchField builds a real switch instead of exposing the boolean as text.
 func FormSwitchField(props FormSwitchFieldProps) woxwidget.Widget {
-	control := woxcomponent.WoxSwitch(woxcomponent.SwitchProps{ID: props.ID, Label: props.Label, Value: props.Checked, OnChange: props.OnChange, Theme: props.Theme})
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, 22, props.Theme, props.OnOpenLink)
+	var control woxwidget.Widget = woxcomponent.WoxSwitch(woxcomponent.SwitchProps{ID: props.ID, Label: props.Label, Value: props.Checked, OnChange: props.OnChange, Theme: props.Theme})
+	if strings.TrimSpace(props.Suffix) != "" {
+		control = woxwidget.Flex{
+			Axis:               woxwidget.Horizontal,
+			Gap:                8,
+			CrossAxisAlignment: woxwidget.CrossAxisCenter,
+			Children: []woxwidget.Widget{
+				control,
+				woxcomponent.WoxTag(props.Suffix, props.Theme.TextSecondary, props.Theme),
+			},
+		}
+	}
+	control = formFieldControlWithError(props.ID, props.Error, control, props.Theme)
+	if props.Stacked {
+		return stackedFormField(props.ID, props.Label, nil, false, props.Description, props.Width, control, props.Theme, props.OnOpenLink, props.Window)
+	}
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, 24, props.Theme, props.OnOpenLink, nil)
 }
 
 // FormSelectFieldProps contains one outlined form dropdown.
 type FormSelectFieldProps struct {
+	Stacked     bool
+	Window      *woxui.Window
 	ID          string
 	Label       string
 	Description string
+	Error       string
 	Value       string
+	Leading     *woxui.Image
 	Width       float32
 	Height      float32
 	LabelWidth  float32
 	Focused     bool
-	Theme       woxcomponent.Theme
+	Theme       woxcomponent.ControlTheme
 	OnTap       func()
 	OnChoiceTap func(woxui.Rect)
 	OnOpenLink  func(string)
@@ -456,11 +560,20 @@ type FormSelectFieldProps struct {
 // FormSelectField builds an expanded dropdown with the same value and indicator split as Flutter.
 func FormSelectField(props FormSelectFieldProps) woxwidget.Widget {
 	controlWidth := formFieldControlWidth(props.Width, props.LabelWidth)
+	controlHeight := woxcomponent.SettingsControlHeight
+	if props.Stacked {
+		controlWidth = props.Width
+		controlHeight = props.Theme.Scaled(controlHeight)
+	}
 	control := woxcomponent.WoxDropdown(woxcomponent.DropdownProps{
-		ID: props.ID, Label: props.Label, Value: props.Value, Width: controlWidth, Height: woxcomponent.SettingsControlHeight, Outline: formFieldOutline(props.Focused, props.Theme),
-		Foreground: props.Theme.ActionText, Secondary: props.Theme.ActionHeader, Theme: props.Theme, OnTap: props.OnTap, OnTapBounds: props.OnChoiceTap,
+		ID: props.ID, Label: props.Label, Value: props.Value, Leading: props.Leading, Width: controlWidth, Height: controlHeight, Outline: formDropdownOutline(props.Focused, props.Theme),
+		Foreground: props.Theme.Text, Secondary: props.Theme.TextSecondary, Theme: props.Theme, OnTap: props.OnTap, OnTapBounds: props.OnChoiceTap,
 	})
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, woxcomponent.SettingsControlHeight, props.Theme, props.OnOpenLink)
+	control = formFieldControlWithError(props.ID, props.Error, control, props.Theme)
+	if props.Stacked {
+		return stackedFormField(props.ID, props.Label, nil, false, props.Description, props.Width, control, props.Theme, props.OnOpenLink, props.Window)
+	}
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, controlHeight, props.Theme, props.OnOpenLink, nil)
 }
 
 // FormAIModelFieldProps contains Flutter's two-part provider/model selector state.
@@ -468,6 +581,7 @@ type FormAIModelFieldProps struct {
 	ID                 string
 	Label              string
 	Description        string
+	Error              string
 	Provider           string
 	Model              string
 	ModelNameHint      string
@@ -475,18 +589,21 @@ type FormAIModelFieldProps struct {
 	ModelIcon          *woxui.Image
 	EditIcon           *woxui.Image
 	ListIcon           *woxui.Image
+	ManageIcon         *woxui.Image
+	ManageLabel        string
 	ModelsAvailable    bool
 	Width              float32
 	Height             float32
 	LabelWidth         float32
 	Focused            bool
 	Window             *woxui.Window
-	Theme              woxcomponent.Theme
+	Theme              woxcomponent.ControlTheme
 	OnProviderTap      func(woxui.Rect)
 	OnModelTap         func(woxui.Rect)
 	OnModelNameChanged func(string)
 	OnFinishEdit       func(string)
 	OnEditModeChanged  func(bool)
+	OnManageModels     func()
 	OnOpenLink         func(string)
 }
 
@@ -526,84 +643,116 @@ func (s *formAIModelFieldState) Build(context woxwidget.StateContext, widget any
 	selectorsWidth := max(float32(0), controlWidth-editWidth-gap)
 	providerWidth := max(float32(90), (selectorsWidth-gap)/3)
 	modelWidth := max(float32(120), selectorsWidth-gap-providerWidth)
-	outline := formFieldOutline(props.Focused, props.Theme)
+	outline := formDropdownOutline(props.Focused, props.Theme)
 
 	provider := woxcomponent.WoxDropdown(woxcomponent.DropdownProps{
 		ID: props.ID + "-provider", Label: props.Label + " provider", Value: props.Provider, Leading: props.ProviderIcon,
-		Width: providerWidth, Height: formAIModelControlHeight, Outline: outline, Foreground: props.Theme.ActionText, Secondary: props.Theme.ActionHeader,
+		Width: providerWidth, Height: formAIModelControlHeight, Outline: outline, Foreground: props.Theme.Text, Secondary: props.Theme.TextSecondary,
 		Theme: props.Theme, OnTapBounds: props.OnProviderTap,
 	})
 	var model woxwidget.Widget
 	if s.editing {
 		model = woxcomponent.WoxTextField(woxcomponent.TextFieldProps{
 			ID: props.ID + "-name", Label: props.Label, Hint: props.ModelNameHint, Width: modelWidth, Height: formAIModelControlHeight, Radius: 4,
-			Padding: woxwidget.Insets{Left: 10, Top: 6, Right: 9, Bottom: 6}, Transparent: true, BorderColor: outline, BorderWidth: 1,
+			Padding: woxwidget.Insets{Left: 10, Top: 6, Right: 9, Bottom: 6}, Transparent: true, BorderColor: formFieldOutline(props.Focused, props.Theme), BorderWidth: 1,
 			Style: woxui.TextStyle{Size: 13}, Controller: s.controller, FocusNode: s.focusNode, Autofocus: true, MaxLines: 1, Window: props.Window, Theme: props.Theme,
 			OnChanged: props.OnModelNameChanged,
 		})
 	} else {
 		model = woxcomponent.WoxDropdown(woxcomponent.DropdownProps{
 			ID: props.ID + "-model", Label: props.Label + " model", Value: props.Model, Leading: props.ModelIcon,
-			Width: modelWidth, Height: formAIModelControlHeight, Outline: outline, Foreground: props.Theme.ActionText, Secondary: props.Theme.ActionHeader,
+			Width: modelWidth, Height: formAIModelControlHeight, Outline: outline, Foreground: props.Theme.Text, Secondary: props.Theme.TextSecondary,
 			Theme: props.Theme, OnTapBounds: props.OnModelTap,
 		})
 	}
 
-	icon := props.EditIcon
-	buttonLabel := "Edit model name"
-	if s.editing {
-		icon = props.ListIcon
-		buttonLabel = "Choose a configured model"
-	}
-	toggleEditing := func() {
-		if s.editing && props.OnFinishEdit != nil {
-			props.OnFinishEdit(s.controller.Text())
-		}
-		if props.OnEditModeChanged != nil {
-			props.OnEditModeChanged(!s.editing)
-		}
-		context.SetState(func() { s.editing = !s.editing })
-	}
-	hoverBackground := props.Theme.ResultSubtitle
+	hoverBackground := props.Theme.TextSecondary
 	hoverBackground.A = 26
-	toggle := woxcomponent.WoxIconButton(woxcomponent.IconButtonProps{
-		ID: props.ID + "-edit", Label: buttonLabel, Icon: woxwidget.Image{Source: icon, Width: 18, Height: 18},
-		Width: editWidth, Height: formAIModelControlHeight, Radius: 4, HoverBackground: hoverBackground, FocusRingColor: props.Theme.Cursor,
-		Disabled: !props.ModelsAvailable || props.Model == "", OnTap: toggleEditing,
-	})
-	control := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: gap, Children: []woxwidget.Widget{provider, model, toggle}}
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, control, formAIModelControlHeight, props.Theme, props.OnOpenLink)
+	var action woxwidget.Widget
+	// With no selected model the edit-name control is dead. Offer AI settings instead
+	// so the paperclip/link next to "Not selected" actually does something.
+	if props.OnManageModels != nil && !s.editing && (props.Model == "" || !props.ModelsAvailable) {
+		label := props.ManageLabel
+		if label == "" {
+			label = "Open AI settings"
+		}
+		action = woxcomponent.WoxIconButton(woxcomponent.IconButtonProps{
+			ID: props.ID + "-manage", Label: label, Icon: woxwidget.Image{Source: props.ManageIcon, Width: 18, Height: 18},
+			Width: editWidth, Height: formAIModelControlHeight, Radius: 4, HoverBackground: hoverBackground, FocusRingColor: props.Theme.Focus,
+			OnTap: props.OnManageModels,
+		})
+	} else {
+		icon := props.EditIcon
+		buttonLabel := "Edit model name"
+		if s.editing {
+			icon = props.ListIcon
+			buttonLabel = "Choose a configured model"
+		}
+		toggleEditing := func() {
+			if s.editing && props.OnFinishEdit != nil {
+				props.OnFinishEdit(s.controller.Text())
+			}
+			if props.OnEditModeChanged != nil {
+				props.OnEditModeChanged(!s.editing)
+			}
+			context.SetState(func() { s.editing = !s.editing })
+		}
+		action = woxcomponent.WoxIconButton(woxcomponent.IconButtonProps{
+			ID: props.ID + "-edit", Label: buttonLabel, Icon: woxwidget.Image{Source: icon, Width: 18, Height: 18},
+			Width: editWidth, Height: formAIModelControlHeight, Radius: 4, HoverBackground: hoverBackground, FocusRingColor: props.Theme.Focus,
+			Disabled: !props.ModelsAvailable || props.Model == "", OnTap: toggleEditing,
+		})
+	}
+	control := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: gap, Children: []woxwidget.Widget{provider, model, action}}
+	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, formFieldControlWithError(props.ID, props.Error, control, props.Theme), formAIModelControlHeight, props.Theme, props.OnOpenLink, props.Window)
 }
 
 func (s *formAIModelFieldState) Dispose() {}
 
+// Form field label icon metrics for rows that display a leading icon beside the label.
+const (
+	FormFieldLabelIconSize = float32(20)
+	FormFieldLabelIconGap  = float32(8)
+)
+
 // FormTextFieldProps contains one editable form row.
 type FormTextFieldProps struct {
-	ID          string
-	Label       string
-	Description string
-	Suffix      string
-	Width       float32
-	Height      float32
-	LabelWidth  float32
-	State       woxui.TextEditingState
-	Controller  *woxwidget.TextEditingController
-	Focused     bool
-	Protected   bool
-	MaxLines    int
-	Window      *woxui.Window
-	Theme       woxcomponent.Theme
-	OnFocus     func()
-	OnChanged   func(string)
-	OnKey       func(woxui.KeyEvent) bool
-	OnBrowse    func()
-	BrowseLabel string
-	OnOpenLink  func(string)
+	Stepper      woxcomponent.NumberStepper
+	Stacked      bool
+	ID           string
+	Label        string
+	LabelIcon    *woxui.Image
+	RichRuns     []woxcomponent.TextFieldRichRun
+	Disabled     bool
+	HasLabelIcon bool
+	Description  string
+	Error        string
+	Suffix       string
+	Width        float32
+	Height       float32
+	LabelWidth   float32
+	State        woxui.TextEditingState
+	Controller   *woxwidget.TextEditingController
+	Focused      bool
+	Protected    bool
+	MaxLines     int
+	Window       *woxui.Window
+	Theme        woxcomponent.ControlTheme
+	OnFocus      func()
+	OnBlur       func()
+	OnChanged    func(string)
+	OnKey        func(woxui.KeyEvent) bool
+	OnBrowse     func()
+	BrowseLabel  string
+	OnOpenLink   func(string)
 }
 
 // FormTextField builds a shared text input row with an optional directory picker.
 func FormTextField(props FormTextFieldProps) woxwidget.Widget {
 	fieldWidth := formFieldControlWidth(props.Width, props.LabelWidth)
+	if props.Stacked {
+		fieldWidth = props.Width
+	}
 	inputWidth := fieldWidth
 	browseLabel := props.BrowseLabel
 	browseWidth := float32(0)
@@ -616,31 +765,49 @@ func FormTextField(props FormTextFieldProps) woxwidget.Widget {
 	}
 	suffixWidth := float32(0)
 	if props.Suffix != "" {
-		suffixWidth = formSuffixWidth(props.Window, props.Suffix)
+		suffixWidth = formSuffixWidth(props.Window, props.Suffix, props.Theme)
 		inputWidth = max(float32(60), inputWidth-suffixWidth-8)
 	}
-	fieldHeight := woxcomponent.SettingsControlHeight
-	if props.MaxLines > 1 {
-		fieldHeight = 14 + float32(min(props.MaxLines, 8))*20
+	controlHeight := woxcomponent.SettingsControlHeight
+	lineHeight := float32(20)
+	padding := woxwidget.Insets{Left: 10, Top: 6, Right: 9, Bottom: 6}
+	if props.Stacked {
+		controlHeight = props.Theme.Scaled(controlHeight)
+		lineHeight = props.Theme.Scaled(lineHeight)
+		padding.Top, padding.Bottom = props.Theme.Scaled(6), props.Theme.Scaled(6)
 	}
-	input := woxcomponent.WoxTextField(woxcomponent.TextFieldProps{
+	fieldHeight := controlHeight
+	if props.MaxLines > 1 {
+		fieldHeight = padding.Top + padding.Bottom + 2 + float32(min(props.MaxLines, 8))*lineHeight
+	}
+	field := woxcomponent.TextFieldProps{
 		ID: props.ID, Label: props.Label, Width: inputWidth, Height: fieldHeight, Radius: 4,
-		Padding: woxwidget.Insets{Left: 10, Top: 6, Right: 9, Bottom: 6}, Transparent: true,
+		Padding: padding, LineHeight: lineHeight, Transparent: true,
 		BorderColor: formFieldOutline(props.Focused, props.Theme), BorderWidth: 1,
-		Style: woxui.TextStyle{Size: 13}, Value: props.State.Text, Controller: props.Controller, Focused: props.Focused, Protected: props.Protected,
+		Style: woxui.TextStyle{Size: woxcomponent.SettingsControlFontSize}, Value: props.State.Text, Controller: props.Controller, Focused: props.Focused, Protected: props.Protected,
+		RichRuns: props.RichRuns, Disabled: props.Disabled,
 		MaxLines: props.MaxLines, Window: props.Window, Theme: props.Theme, OnChanged: props.OnChanged, OnKey: props.OnKey,
 		OnFocusChange: func(focused bool) {
 			if focused && props.OnFocus != nil {
 				props.OnFocus()
 			}
+			if !focused && props.OnBlur != nil {
+				props.OnBlur()
+			}
 		},
-	})
+	}
+	var input woxwidget.Widget
+	if props.Stepper.Next != nil {
+		input = woxcomponent.WoxNumberField(field, props.Stepper)
+	} else {
+		input = woxcomponent.WoxTextField(field)
+	}
 	var valueField woxwidget.Widget = input
 	if props.Suffix != "" {
 		valueField = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 8, Children: []woxwidget.Widget{
 			input,
 			woxwidget.Align{Width: suffixWidth, Height: fieldHeight, Vertical: 0.5, Child: woxwidget.Text{
-				Value: props.Suffix, Style: woxui.TextStyle{Size: woxcomponent.SettingsControlFontSize}, Color: props.Theme.ActionText,
+				Value: props.Suffix, Style: woxui.TextStyle{Size: props.Theme.Scaled(woxcomponent.SettingsControlFontSize)}, Color: props.Theme.Text,
 			}},
 		}}
 	}
@@ -648,12 +815,34 @@ func FormTextField(props FormTextFieldProps) woxwidget.Widget {
 		valueField = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 8, Children: []woxwidget.Widget{
 			valueField,
 			woxcomponent.WoxButton(woxcomponent.ButtonProps{
-				ID: props.ID + "-browse", Label: browseLabel, Width: browseWidth,
-				Variant: woxcomponent.ButtonOutline, OnTap: props.OnBrowse, Theme: props.Theme,
+				ID: props.ID + "-browse", Label: browseLabel, Width: browseWidth, Height: controlHeight,
+				Variant: woxcomponent.ButtonSecondary, OnTap: props.OnBrowse, Theme: props.Theme,
 			}),
 		}}
 	}
-	return formFieldLayout(props.ID, props.Label, props.Description, props.Width, props.Height, props.LabelWidth, valueField, fieldHeight, props.Theme, props.OnOpenLink)
+	valueField = formFieldControlWithError(props.ID, props.Error, valueField, props.Theme)
+	if props.Stacked {
+		return stackedFormField(props.ID, props.Label, props.LabelIcon, props.HasLabelIcon, props.Description, props.Width, valueField, props.Theme, props.OnOpenLink, props.Window)
+	}
+	return formFieldLayoutWithIcon(props.ID, props.Label, props.LabelIcon, props.HasLabelIcon, props.Description, props.Width, props.Height, props.LabelWidth, valueField, fieldHeight, props.Theme, props.OnOpenLink, props.Window)
+}
+
+// stackedFormField keeps the label, control and validation together even when the help spans a whole viewport.
+func stackedFormField(id, label string, labelIcon *woxui.Image, hasLabelIcon bool, description string, width float32, control woxwidget.Widget, theme woxcomponent.ControlTheme, onOpenLink func(string), window *woxui.Window) woxwidget.Widget {
+	var children []woxwidget.Widget
+	if label != "" {
+		children = append(children, formRowLabel(label, labelIcon, hasLabelIcon, width, theme.Scaled(24), woxui.FontWeightMedium, theme))
+	}
+	// Give the scroll target its own node so an omitted label cannot replace the input's focus key.
+	group := woxwidget.Keyed{Key: woxwidget.Key(id + "-control"), Child: woxwidget.Flex{
+		Axis: woxwidget.Vertical, Gap: theme.Scaled(woxcomponent.SettingsDescriptionGap), Children: append(children, control),
+	}}
+	if strings.TrimSpace(description) == "" {
+		return group
+	}
+	return woxwidget.Flex{Axis: woxwidget.Vertical, Gap: theme.Scaled(8), Children: []woxwidget.Widget{
+		group, woxcomponent.WoxFormHelp(id+"-description", description, width, theme, window, onOpenLink),
+	}}
 }
 
 // formBrowseButtonWidth sizes the directory picker so the path field and button share one full control row.
@@ -662,8 +851,8 @@ func formBrowseButtonWidth(label string) float32 {
 }
 
 // formSuffixWidth sizes a unit label so translated suffixes such as "items" stay visible.
-func formSuffixWidth(window *woxui.Window, suffix string) float32 {
-	style := woxui.TextStyle{Size: woxcomponent.SettingsControlFontSize}
+func formSuffixWidth(window *woxui.Window, suffix string, theme woxcomponent.ControlTheme) float32 {
+	style := woxui.TextStyle{Size: theme.Scaled(woxcomponent.SettingsControlFontSize)}
 	if window != nil {
 		if metrics, err := window.MeasureText(suffix, style); err == nil && metrics.Size.Width > 0 {
 			return metrics.Size.Width
@@ -674,13 +863,36 @@ func formSuffixWidth(window *woxui.Window, suffix string) float32 {
 		if r <= 0x7F {
 			width += 8
 		} else {
-			width += woxcomponent.SettingsControlFontSize
+			width += theme.Scaled(woxcomponent.SettingsControlFontSize)
 		}
 	}
 	return max(float32(1), width)
 }
 
-func formFieldLayout(id, label, description string, width, height, labelWidth float32, control woxwidget.Widget, controlHeight float32, theme woxcomponent.Theme, onOpenLink func(string)) woxwidget.Widget {
+// formFieldControlWithError places a field-scoped validation message under the control.
+func formFieldControlWithError(id, message string, control woxwidget.Widget, theme woxcomponent.ControlTheme) woxwidget.Widget {
+	if strings.TrimSpace(message) == "" {
+		return control
+	}
+	errorText := woxwidget.TextBlock{
+		Value: message, MinLineHeight: theme.Scaled(16),
+		Style: woxui.TextStyle{Size: theme.Scaled(woxcomponent.SettingsHelpFontSize)}, Color: theme.Error,
+	}
+	if id != "" {
+		errorTextWidget := woxwidget.Semantics{
+			AutomationID: id + "-error", Role: woxui.AccessibilityRoleText, Label: message, Value: message,
+			LiveRegion: woxui.AccessibilityLiveRegionPolite, Child: errorText,
+		}
+		return woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: []woxwidget.Widget{control, errorTextWidget}}
+	}
+	return woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: []woxwidget.Widget{control, errorText}}
+}
+
+func formFieldLayout(id, label, description string, width, height, labelWidth float32, control woxwidget.Widget, controlHeight float32, theme woxcomponent.ControlTheme, onOpenLink func(string), window *woxui.Window) woxwidget.Widget {
+	return formFieldLayoutWithIcon(id, label, nil, false, description, width, height, labelWidth, control, controlHeight, theme, onOpenLink, window)
+}
+
+func formFieldLayoutWithIcon(id, label string, labelIcon *woxui.Image, hasLabelIcon bool, description string, width, height, labelWidth float32, control woxwidget.Widget, controlHeight float32, theme woxcomponent.ControlTheme, onOpenLink func(string), window *woxui.Window) woxwidget.Widget {
 	if labelWidth <= 0 {
 		labelWidth = 132
 	}
@@ -688,27 +900,52 @@ func formFieldLayout(id, label, description string, width, height, labelWidth fl
 	rightChildren := []woxwidget.Widget{control}
 	if description != "" {
 		var descriptionWidget woxwidget.Widget = woxwidget.TextBlock{
-			Value: description, LineHeight: 18,
-			Style: woxui.TextStyle{Size: 11}, Color: theme.ResultSubtitle,
+			Value: description, MinLineHeight: theme.Scaled(18),
+			Style: woxui.TextStyle{Size: theme.Scaled(11)}, Color: theme.TextSecondary,
 		}
 		if onOpenLink != nil {
 			markdownTheme := theme
-			markdownTheme.PreviewText = theme.ResultSubtitle
+			markdownTheme.BodyText = theme.TextSecondary
 			descriptionWidget = woxcomponent.WoxMarkdown(woxcomponent.MarkdownProps{
 				ID: id + "-description", Document: woxcomponent.ParseMarkdown(description), Width: formFieldControlWidth(width, labelWidth),
-				FontSize: 11, BlockGap: 4, ExcludeLinkFocus: true, Theme: markdownTheme, OnOpenLink: onOpenLink,
+				FontSize: theme.Scaled(11), BlockGap: 4, ExcludeLinkFocus: true, Theme: markdownTheme, Window: window, OnOpenLink: onOpenLink,
 			})
 		}
 		rightChildren = append(rightChildren, descriptionWidget)
 	}
 	padding := woxwidget.Insets{}
 	if height <= 0 {
-		padding.Bottom = 10
+		padding.Bottom = theme.Scaled(woxcomponent.SettingsContentGap)
 	}
+	// Center the first label line on the control and let wrapped lines grow the row.
+	labelHeight := theme.Scaled(min(controlHeight, woxcomponent.SettingsControlHeight))
+	labelWidget := formRowLabel(label, labelIcon, hasLabelIcon, labelWidth, labelHeight, woxui.FontWeightRegular, theme)
 	return woxwidget.Container{Width: width, Height: height, Padding: padding, Child: woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: gap, Children: []woxwidget.Widget{
-		formFieldLabel(label, labelWidth, controlHeight, 6, theme, woxui.FontWeightRegular),
-		woxwidget.Expanded{Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: rightChildren}},
+		labelWidget,
+		woxwidget.Expanded{Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: theme.Scaled(woxcomponent.SettingsDescriptionGap), Children: rightChildren}},
 	}}}
+}
+
+// formRowLabel keeps the first line aligned with the icon while long names wrap.
+func formRowLabel(label string, icon *woxui.Image, reserveIcon bool, width, height float32, weight woxui.FontWeight, theme woxcomponent.ControlTheme) woxwidget.Widget {
+	text := woxwidget.TextBlock{Width: width, MinLineHeight: height, AlignmentY: 0.5, Value: label,
+		Style: woxui.TextStyle{Size: theme.Scaled(woxcomponent.SettingsLabelFontSize), Weight: weight}, Color: theme.Text}
+	if !reserveIcon && icon == nil {
+		return text
+	}
+	size, gap := theme.Scaled(FormFieldLabelIconSize), FormFieldLabelIconGap
+	text.Width = max(0, width-size-gap)
+	// Reserve the same slot while the plugin icon is decoding.
+	var leading woxwidget.Widget = woxwidget.Painter{Width: size, Height: size}
+	if icon != nil {
+		leading = woxwidget.Image{Source: icon, Width: size, Height: size, Fit: woxwidget.ImageFitContain}
+	}
+	return woxwidget.Container{Width: width, Child: woxwidget.Flex{
+		Axis: woxwidget.Horizontal, Gap: gap, CrossAxisAlignment: woxwidget.CrossAxisStart,
+		Children: []woxwidget.Widget{
+			woxwidget.Align{Width: size, Height: height, Horizontal: 0.5, Vertical: 0.5, Child: leading}, text,
+		},
+	}}
 }
 
 func formFieldControlWidth(width, labelWidth float32) float32 {
@@ -718,22 +955,30 @@ func formFieldControlWidth(width, labelWidth float32) float32 {
 	return max(float32(0), width-labelWidth-12)
 }
 
-func formFieldLabel(label string, width, height, top float32, theme woxcomponent.Theme, weight woxui.FontWeight) woxwidget.Widget {
+func formFieldLabel(label string, width, height, top float32, theme woxcomponent.ControlTheme, weight woxui.FontWeight) woxwidget.Widget {
 	return woxwidget.Container{Width: width, Height: height, Padding: woxwidget.Insets{Top: top}, Child: woxwidget.Text{
-		Value: label, Style: woxui.TextStyle{Size: 13, Weight: weight}, Color: theme.ActionText,
+		Value: label, Style: woxui.TextStyle{Size: theme.Scaled(13), Weight: weight}, Color: theme.Text,
 	}}
 }
 
-func formFieldOutline(focused bool, theme woxcomponent.Theme) woxui.Color {
+// Only override the shared dropdown chrome while the form owns keyboard focus.
+func formDropdownOutline(focused bool, theme woxcomponent.ControlTheme) woxui.Color {
 	if focused {
-		return settingsColorAlpha(theme.ActionText, 220)
+		return formFieldOutline(true, theme)
 	}
-	return settingsColorAlpha(theme.ResultSubtitle, 190)
+	return woxui.Color{}
 }
 
-func formFieldBackground(focused bool, theme woxcomponent.Theme) woxui.Color {
+func formFieldOutline(focused bool, theme woxcomponent.ControlTheme) woxui.Color {
 	if focused {
-		return theme.SelectedBackground
+		return settingsColorAlpha(theme.Text, 220)
 	}
-	return theme.QueryBackground
+	return settingsColorAlpha(theme.Text, 80)
+}
+
+func formFieldBackground(focused bool, theme woxcomponent.ControlTheme) woxui.Color {
+	if focused {
+		return theme.SelectionBackground
+	}
+	return theme.InputBackground
 }

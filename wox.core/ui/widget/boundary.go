@@ -30,6 +30,8 @@ type animationDependencyKind uint8
 const (
 	animationDependencyFloat animationDependencyKind = iota
 	animationDependencyLoop
+	animationDependencyFrame
+	animationDependencyTimeline
 )
 
 type animationDependency struct {
@@ -72,36 +74,52 @@ func (u dynamicUse) matches(ctx context) bool {
 }
 
 type boundaryState[T BoundaryProps[T]] struct {
-	hasCache     bool
-	props        T
-	constraints  constraints
-	node         *node
-	dynamic      dynamicUse
-	repaints     uint64
-	repaintTimes []time.Time
-	reusedAt     uint64
-	cache        boundaryCache
+	hasCache         bool
+	hasViewportSlots bool
+	props            T
+	constraints      constraints
+	node             *node
+	dynamic          dynamicUse
+	repaints         uint64
+	repaintTimes     []time.Time
+	reusedAt         uint64
+	cache            boundaryCache
 }
 
 type boundaryCache struct {
 	hit                 bool
 	node                *node
 	identityValid       bool
-	identityRootPath    string
+	identityRootKey     nodeIdentityKey
 	identityEntries     []boundaryIdentityEntry
 	identityDiagnostics []string
 	identityReuses      uint64
 	// nestedOwners keeps descendant Boundary owners alive on a parent cache hit
 	// so sweepIdentities does not walk every cached identity entry.
-	nestedOwners  []*identityOwner
-	a11yValid     bool
-	a11yOrigin    woxui.Point
-	a11yRootID    woxui.AccessibilityNodeID
-	a11yNodes     []woxui.AccessibilityNode
-	a11yRootIDs   []woxui.AccessibilityNodeID
-	a11yReuses    uint64
-	globalBounds  woxui.Rect
-	identityOwner identityOwner
+	nestedOwners     []*identityOwner
+	a11yValid        bool
+	a11yOrigin       woxui.Point
+	a11yRootID       woxui.AccessibilityNodeID
+	a11yNodes        []woxui.AccessibilityNode
+	a11yRootIDs      []woxui.AccessibilityNodeID
+	a11yReuses       uint64
+	globalBounds     woxui.Rect
+	paintBounds      woxui.Rect
+	paintTransformed bool
+	identityOwner    identityOwner
+}
+
+type nodeIdentityKey struct {
+	parentID  woxui.AccessibilityNodeID
+	kind      string
+	key       Key
+	index     int
+	duplicate bool
+}
+
+type siblingIdentityKey struct {
+	key  Key
+	kind string
 }
 
 type identityOwner struct {
@@ -115,7 +133,7 @@ type identityBinding struct {
 }
 
 type boundaryIdentityEntry struct {
-	path   string
+	key    nodeIdentityKey
 	node   *node
 	parent *node
 	id     woxui.AccessibilityNodeID
@@ -151,11 +169,11 @@ func (w boundaryLayout[T]) layout(ctx context, available constraints) *node {
 	if w.element != nil {
 		w.element.boundary = &state.cache
 	}
-	oldBounds := state.cache.globalBounds
+	oldBounds := state.cache.paintBounds
 	if oldBounds == (woxui.Rect{}) && state.node != nil {
 		oldBounds = state.node.bounds
 	}
-	cacheHit := !incrementalDisabled() && state.hasCache && state.node != nil && !w.dirty && state.constraints == available && w.boundary.Props.Equal(state.props) && state.dynamic.matches(ctx)
+	cacheHit := !ctx.incrementalDisabledFor() && state.hasCache && state.node != nil && !w.dirty && state.constraints == available && w.boundary.Props.Equal(state.props) && state.dynamic.matches(ctx)
 	if cacheHit && ctx.elements != nil && state.reusedAt == ctx.elements.generation {
 		ctx.elements.diagnostics = append(ctx.elements.diagnostics, fmt.Sprintf("boundary %q reused the same cached subtree more than once in frame %d", boundaryLabel(w.boundary), ctx.elements.generation))
 		cacheHit = false
@@ -182,6 +200,9 @@ func (w boundaryLayout[T]) layout(ctx context, available constraints) *node {
 		if ctx.dynamic != nil {
 			ctx.dynamic.merge(state.dynamic)
 		}
+		if state.hasViewportSlots && ctx.viewportPass != nil {
+			ctx.viewportPass.hasSlots = true
+		}
 		ctx.damage.add(oldBounds, state.node, false)
 		return state.node
 	}
@@ -189,6 +210,10 @@ func (w boundaryLayout[T]) layout(ctx context, available constraints) *node {
 	probe := dynamicUse{}
 	buildContext := ctx
 	buildContext.dynamic = &probe
+	var probeViewport viewportPass
+	if ctx.viewportPass != nil {
+		buildContext.viewportPass = &probeViewport
+	}
 	var result *node
 	if w.boundary.Build == nil {
 		if ctx.elements != nil {
@@ -215,6 +240,12 @@ func (w boundaryLayout[T]) layout(ctx context, available constraints) *node {
 	state.cache.a11yValid = false
 	result.boundary = &state.cache
 	state.dynamic = probe
+	if ctx.viewportPass != nil {
+		state.hasViewportSlots = probeViewport.hasSlots
+		if probeViewport.hasSlots {
+			ctx.viewportPass.hasSlots = true
+		}
+	}
 	state.repaints++
 	if ctx.work != nil {
 		ctx.work.boundaryBuilds++

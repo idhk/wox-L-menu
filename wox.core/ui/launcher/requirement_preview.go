@@ -2,10 +2,8 @@ package launcher
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -15,6 +13,7 @@ import (
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 type queryRequirementPreviewRequirement struct {
@@ -34,25 +33,25 @@ type queryRequirementPreviewData struct {
 
 type requirementFormState struct {
 	formFieldsState
-	key        string
-	pluginID   string
-	pluginName string
-	title      string
-	message    string
-	saving     bool
-	error      string
-	revision   uint64
+	key         string
+	pluginID    string
+	title       string
+	message     string
+	saving      bool
+	error       string
+	fieldErrors map[string]string
+	revision    uint64
 }
 
 type requirementFormSnapshot struct {
 	formFieldsSnapshot
 	key         string
 	pluginID    string
-	pluginName  string
 	title       string
 	message     string
 	saving      bool
 	error       string
+	fieldErrors map[string]string
 	modelsError string
 }
 
@@ -62,73 +61,77 @@ type aiModel struct {
 	ProviderAlias string `json:"ProviderAlias"`
 }
 
-// buildRequirementPreview adapts requirement state and form rows to the pure preview view.
+// buildRequirementPreview uses the actual viewport after the launcher has applied its height limit.
 func (a *App) buildRequirementPreview(result queryResult, preview queryPreview, palette uiPalette, width, height float32) woxwidget.Widget {
-	form, err := a.requirementFormSnapshotFor(result, preview)
-	if err != nil {
-		return previewview.RequirementPreviewView(previewview.RequirementPreviewProps{Width: width, Height: height, Theme: palette.componentTheme(), FatalError: err.Error()})
-	}
-	errorMessage := form.error
-	if errorMessage == "" && form.modelsError != "" && hasFormDefinitionType(form.definitions, "selectAIModel") {
-		errorMessage = "Unable to load AI models: " + form.modelsError
-	}
-	callbacks := formFieldCallbacks{
-		idPrefix: "requirement-form", focus: a.focusRequirementFormField, change: a.changeRequirementFormChoice,
-		setText: a.setRequirementFormText, onKey: a.onRequirementFormKey, openTable: a.openRequirementFormTable,
-	}
-	rows := make([]woxwidget.Widget, 0, len(form.definitions))
-	for index, definition := range form.definitions {
-		rows = append(rows, woxwidget.Keyed{Key: formFieldRowKey("requirement-form", index), Child: a.buildFormField(form.formFieldsSnapshot, callbacks, palette, index, definition, width-36, 0)})
-	}
-	return previewview.RequirementPreviewView(previewview.RequirementPreviewProps{
-		Width: width, Height: height, Theme: palette.componentTheme(), Title: form.title, Message: form.message, PluginName: form.pluginName,
-		Error: errorMessage, SaveLabel: a.translate("i18n:ui_save"), Saving: form.saving, Rows: rows,
-		KeepVisibleKey: formFieldsKeepVisibleKey("requirement-form", form.formFieldsSnapshot),
-		OnSubmit:       a.submitRequirementForm,
-	})
+	props := a.requirementPreviewProps(result, preview, palette, width, height)
+	return previewview.QueryFormPreviewView(props)
 }
 
-// requirementPreviewDataAndKey validates the payload and derives its stable controller identity.
-func requirementPreviewDataAndKey(result queryResult, preview queryPreview) (queryRequirementPreviewData, string, error) {
-	var data queryRequirementPreviewData
-	if err := json.Unmarshal([]byte(preview.PreviewData), &data); err != nil {
-		return queryRequirementPreviewData{}, "", fmt.Errorf("decode requirement settings: %w", err)
+// requirementPreviewProps builds the same rows for window measurement and rendering.
+func (a *App) requirementPreviewProps(result queryResult, preview queryPreview, palette uiPalette, width, height float32) previewview.QueryFormPreviewProps {
+	props := a.queryFormProps(requirementFormID, palette, width, height)
+	form, err := a.requirements.requirementFormSnapshotFor(result, preview)
+	if err != nil {
+		props.FatalError = a.language.translate("i18n:ui_preview_unavailable")
+		return props
 	}
-	if data.PluginID == "" {
-		return queryRequirementPreviewData{}, "", fmt.Errorf("requirement settings are missing PluginId")
+	props.Title, props.Message = form.title, form.message
+	props.Error = form.error
+	if props.Error == "" && form.modelsError != "" && hasFormDefinitionType(form.definitions, "selectAIModel") {
+		props.Error = fmt.Sprintf(a.language.translate("i18n:plugin_query_requirement_models_error"), form.modelsError)
 	}
-	hash := sha256.Sum256([]byte(preview.PreviewData))
-	return data, fmt.Sprintf("%s|%s|%x", result.QueryID, result.ID, hash), nil
+	props.OnOpenLink = a.requirements.openRequirementFormLink
+	callbacks := formFieldCallbacks{
+		focus: a.requirements.focusRequirementFormField, change: a.requirements.changeRequirementFormChoice,
+		setText: a.requirements.setRequirementFormText, onKey: a.requirements.onRequirementFormKey, openTable: a.openRequirementFormTable,
+		openLink: props.OnOpenLink, pickPath: a.requirements.pickRequirementFormPath, fieldErrors: form.fieldErrors,
+	}
+	a.populateQueryForm(&props, form.formFieldsSnapshot, callbacks, form.saving, a.requirements.submitRequirementForm)
+	return props
+}
+
+// openRequirementFormLink opens Markdown links from query-requirement help text.
+func (a *requirementController) openRequirementFormLink(target string) {
+	if a.window() == nil {
+		return
+	}
+	if err := a.window().OpenExternalURL(target); err != nil {
+		ctx := a.lifecycleCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		util.GetLogger().Error(ctx, fmt.Sprintf("open query requirement link failed: %s", diagnostic.ErrorKind(err)))
+	}
 }
 
 // activateRequirementPreview prepares form state and optional model data before rendering.
-func (a *App) activateRequirementPreview(result queryResult, preview queryPreview) error {
-	data, key, err := requirementPreviewDataAndKey(result, preview)
-	if err != nil {
-		return err
-	}
-	changed := a.requirementForm != nil && a.requirementForm.key != key
-	if changed {
-		a.deactivateRequirementForm()
-	}
-
+func (a *requirementController) activateRequirementPreview(result queryResult, preview queryPreview) error {
+	key := queryFormPreviewKey(result, preview)
 	if a.requirementForm == nil || a.requirementForm.key != key {
+		a.deactivateRequirementForm()
+		a.requirementForm = nil
+		var data queryRequirementPreviewData
+		if err := json.Unmarshal([]byte(preview.PreviewData), &data); err != nil {
+			return fmt.Errorf("decode requirement settings: %w", err)
+		}
+		if data.PluginID == "" {
+			return fmt.Errorf("requirement settings are missing PluginId")
+		}
 		fields := newFormFieldsState(data.SettingDefinitions, data.Values, false)
 		a.requirementForm = &requirementFormState{
 			formFieldsState: fields,
 			key:             key,
 			pluginID:        data.PluginID,
-			pluginName:      data.PluginName,
 			title:           data.Title,
 			message:         data.Message,
 		}
 	}
-	if models := a.aiSettings.Models(); len(models) > 0 {
+	if models := a.aiSettings().Models(); len(models) > 0 {
 		applyAIModelOptionsLocked(&a.requirementForm.formFieldsState, models)
 	}
-	requestModels := hasFormDefinitionType(a.requirementForm.definitions, "selectAIModel") && !a.aiSettings.ModelsLoaded() && !a.aiSettings.ModelsLoading()
+	requestModels := hasFormDefinitionType(a.requirementForm.definitions, "selectAIModel") && !a.aiSettings().ModelsLoaded() && !a.aiSettings().ModelsLoading()
 	if requestModels {
-		a.aiSettings.SetModelsLoading(true)
+		a.aiSettings().SetModelsLoading(true)
 	}
 
 	if requestModels {
@@ -138,15 +141,11 @@ func (a *App) activateRequirementPreview(result queryResult, preview queryPrevie
 }
 
 // requirementFormSnapshotFor returns only the state prepared by the lifecycle coordinator.
-func (a *App) requirementFormSnapshotFor(result queryResult, preview queryPreview) (*requirementFormSnapshot, error) {
-	_, key, err := requirementPreviewDataAndKey(result, preview)
-	if err != nil {
-		return nil, err
-	}
-	if a.requirementForm == nil || a.requirementForm.key != key {
+func (a *requirementController) requirementFormSnapshotFor(result queryResult, preview queryPreview) (*requirementFormSnapshot, error) {
+	if a.requirementForm == nil || a.requirementForm.key != queryFormPreviewKey(result, preview) {
 		return nil, fmt.Errorf("requirement settings are not ready")
 	}
-	return snapshotRequirementFormLocked(a.requirementForm, a.aiSettings.ModelsError()), nil
+	return snapshotRequirementFormLocked(a.requirementForm, a.aiSettings().ModelsError()), nil
 }
 
 func snapshotRequirementFormLocked(state *requirementFormState, modelsError string) *requirementFormSnapshot {
@@ -157,11 +156,11 @@ func snapshotRequirementFormLocked(state *requirementFormState, modelsError stri
 		formFieldsSnapshot: snapshotFormFieldsLocked(&state.formFieldsState),
 		key:                state.key,
 		pluginID:           state.pluginID,
-		pluginName:         state.pluginName,
 		title:              state.title,
 		message:            state.message,
 		saving:             state.saving,
 		error:              state.error,
+		fieldErrors:        cloneFormTableFieldErrors(state.fieldErrors),
 		modelsError:        modelsError,
 	}
 }
@@ -183,35 +182,39 @@ func hasFormDefinitionType(definitions []formDefinition, definitionType string) 
 func (a *App) loadAIModels() {
 	a.aiSettings.LoadAIModels(context.Background(), a.services, a.sessionID, func(models []aiModel) {
 		if models == nil {
-			log.Printf("load AI models for requirement form: see controller error")
-			_ = a.window.Invalidate()
+			util.GetLogger().Warn(a.lifecycleCtx, "load AI models for requirement form failed")
+			a.invalidateChatSurfaces()
 			return
 		}
-		if a.requirementForm != nil {
-			applyAIModelOptionsLocked(&a.requirementForm.formFieldsState, models)
+		if a.requirements.requirementForm != nil {
+			applyAIModelOptionsLocked(&a.requirements.requirementForm.formFieldsState, models)
 		}
 		if pluginForm := a.pluginSettings.Form(); pluginForm != nil {
 			applyAIModelOptionsLocked(&pluginForm.formFieldsState, models)
 		}
-		for _, tableEditor := range []*formTableEditorState{a.launcherTableEditor, a.settingsTableEditor} {
+		for _, tableEditor := range []*formTableEditorState{a.formTables.launcherEditor, a.formTables.settingsEditor} {
 			if tableEditor != nil && tableEditor.rowForm != nil {
 				applyAIModelOptionsLocked(tableEditor.rowForm, models)
+				a.formTables.refreshAICommandFields(tableEditor, "")
 			}
 		}
-		if a.chatPreview != nil && (a.chatPreview.panel == "models" || a.chatPreview.panel == chatCommandPanel) {
-			a.chatPreview.panelSelected = 0
-			if a.chatPreview.panel == "models" {
-				for index, model := range models {
-					if model == a.chatPreview.chat.Model {
-						a.chatPreview.panelSelected = index
+		if a.formTables.settingsEditor != nil {
+			a.settingsWindow.invalidateSettingsWindow()
+		}
+		if a.chat.chatPreview != nil && (a.chat.chatPreview.panel == "models" || a.chat.chatPreview.panel == chatCommandPanel) {
+			a.chat.chatPreview.panelSelected = 0
+			if a.chat.chatPreview.panel == "models" {
+				for index, item := range a.chat.commandPaletteItems() {
+					if item.current {
+						a.chat.chatPreview.panelSelected = index
 						break
 					}
 				}
 			}
-			a.chatPreview.panelScroll = 0
-			a.chatPreview.panelViewport = 0
+			a.chat.chatPreview.panelScroll = 0
+			a.chat.chatPreview.panelViewport = 0
 		}
-		_ = a.window.Invalidate()
+		a.invalidateChatSurfaces()
 	})
 }
 
@@ -259,55 +262,63 @@ func aiModelLabel(model aiModel) string {
 	return provider + " / " + model.Name
 }
 
-// onRequirementFormKey keeps navigation and editing inside the inline form while it owns focus.
-func (a *App) onRequirementFormKey(event woxui.KeyEvent) bool {
+// Single-line editors can submit on Enter. Other controls own Enter for editing or selection.
+func (state *requirementFormState) singleLineFieldFocused() bool {
+	if !state.active || state.focused < 0 || state.focused >= len(state.definitions) {
+		return false
+	}
+	field := state.definitions[state.focused]
+	return formDefinitionTextEditable(field) && (field.Type != "textbox" || field.Value.MaxLines <= 1)
+}
+
+// focusFirstRequirementField starts editing without validating or discarding a draft.
+func (a *requirementController) focusFirstRequirementField() {
 	state := a.requirementForm
-	active := state != nil && state.active
-	focused := -1
+	if state == nil || state.saving || state.active {
+		return
+	}
+	if index := nextQueryFormField(state.definitions, -1, 1); index >= 0 {
+		a.requestRequirementFieldFocus(index)
+	}
+}
+
+// Keep the controller and native input target in sync for keyboard navigation and validation.
+func (a *requirementController) requestRequirementFieldFocus(index int) {
+	requestQueryFormFocus(a.host(), requirementFormID, a.focusRequirementFormField, index)
+}
+
+// onRequirementFormKey keeps navigation and editing inside the inline form while it owns focus.
+func (a *requirementController) onRequirementFormKey(event woxui.KeyEvent) bool {
+	if !event.Down || event.Composing {
+		return false
+	}
+	state := a.requirementForm
+	if state == nil {
+		return false
+	}
+	if event.Key == woxui.KeyEnter && (event.Modifiers.HasPrimary() || event.Modifiers == 0 && state.singleLineFieldFocused()) {
+		if !event.Repeat {
+			a.submitRequirementForm()
+		}
+		return true
+	}
+	if !state.active {
+		return false
+	}
+	focused := state.focused
 	fieldType := ""
 	multiline := false
-	if active {
-		focused = state.focused
-		if focused >= 0 && focused < len(state.definitions) {
-			fieldType = state.definitions[focused].Type
-			multiline = fieldType == "textbox" && state.definitions[focused].Value.MaxLines > 1
-		}
-	}
-	if !active {
-		return false
+	if focused >= 0 && focused < len(state.definitions) {
+		fieldType = state.definitions[focused].Type
+		multiline = fieldType == "textbox" && state.definitions[focused].Value.MaxLines > 1
 	}
 	if event.Key == woxui.KeyEscape {
 		a.deactivateRequirementForm()
 		return true
 	}
-	if event.Key == woxui.KeyEnter && event.Modifiers.HasPrimary() {
-		a.submitRequirementForm()
-		return true
-	}
-	textEditable := fieldType == "textbox" || fieldType == "password" || fieldType == "dirPath"
+	textEditable := fieldType == "textbox" || fieldType == "password" || fieldType == "dirPath" || fieldType == "filePath"
 	if textEditable {
-		switch event.Key {
-		case woxui.KeyTab:
-			delta := 1
-			if event.Modifiers&woxui.KeyModifierShift != 0 {
-				delta = -1
-			}
-			a.moveRequirementFormFocus(delta)
-			return true
-		case woxui.KeyArrowDown:
-			if !multiline {
-				a.moveRequirementFormFocus(1)
-				return true
-			}
-		case woxui.KeyArrowUp:
-			if !multiline {
-				a.moveRequirementFormFocus(-1)
-				return true
-			}
-		case woxui.KeyEnter:
-			return !multiline
-		}
-		return false
+		return queryFormTextKey(event, multiline, a.moveRequirementFormFocus)
 	}
 	switch event.Key {
 	case woxui.KeyTab, woxui.KeyArrowDown:
@@ -353,13 +364,13 @@ func (a *App) onRequirementFormKey(event woxui.KeyEvent) bool {
 }
 
 // onRequirementFormTextInput forwards committed and composing input from every native backend.
-func (a *App) onRequirementFormTextInput(_ woxui.TextInputEvent) bool {
+func (a *requirementController) onRequirementFormTextInput(_ woxui.TextInputEvent) bool {
 	state := a.requirementForm
 	active := state != nil && state.active
 	return active
 }
 
-func (a *App) editRequirementFormKey(event woxui.KeyEvent) {
+func (a *requirementController) editRequirementFormKey(event woxui.KeyEvent) {
 	if state := a.requirementForm; state != nil && state.active && state.editor != nil && state.focused >= 0 && state.focused < len(state.definitions) {
 		_, changed := handleFormEditorKey(state.editor, state.definitions[state.focused], event)
 		if changed {
@@ -367,29 +378,20 @@ func (a *App) editRequirementFormKey(event woxui.KeyEvent) {
 			state.error = ""
 		}
 	}
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
-func (a *App) moveRequirementFormFocus(delta int) {
+func (a *requirementController) moveRequirementFormFocus(delta int) {
 	state := a.requirementForm
 	if state == nil || len(state.definitions) == 0 {
 		return
 	}
-	syncFormFieldsEditorLocked(&state.formFieldsState)
-	index := state.focused
-	for step := 0; step < len(state.definitions); step++ {
-		index = (index + delta + len(state.definitions)) % len(state.definitions)
-		if formDefinitionFocusable(state.definitions[index]) {
-			setFormFieldsFocusLocked(&state.formFieldsState, index)
-			break
-		}
+	if index := nextQueryFormField(state.definitions, state.focused, delta); index >= 0 {
+		a.requestRequirementFieldFocus(index)
 	}
-	textInput := state.editor != nil
-	a.updateFormTextInput(textInput)
-	_ = a.window.Invalidate()
 }
 
-func (a *App) focusRequirementFormField(index int) {
+func (a *requirementController) focusRequirementFormField(index int) {
 	state := a.requirementForm
 	if state == nil || index < 0 || index >= len(state.definitions) || !formDefinitionFocusable(state.definitions[index]) || state.saving {
 		return
@@ -399,32 +401,60 @@ func (a *App) focusRequirementFormField(index int) {
 	state.error = ""
 	textInput := state.editor != nil
 	a.updateFormTextInput(textInput)
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
-func (a *App) changeRequirementFormChoice(index, delta int) {
+func (a *requirementController) changeRequirementFormChoice(index, delta int) {
 	state := a.requirementForm
 	if state == nil || !state.active || state.saving {
 		return
 	}
 	changeFormFieldsChoiceLocked(&state.formFieldsState, index, delta)
 	state.error = ""
+	if state.fieldErrors != nil && index >= 0 && index < len(state.definitions) {
+		delete(state.fieldErrors, state.definitions[index].Value.Key)
+	}
 	a.updateFormTextInput(false)
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
-func (a *App) setRequirementFormText(index int, value string) {
+func (a *requirementController) setRequirementFormText(index int, value string) {
 	changed := a.requirementForm != nil && !a.requirementForm.saving && setFormFieldsTextLocked(&a.requirementForm.formFieldsState, index, value)
 	if changed {
 		a.requirementForm.error = ""
+		if a.requirementForm.fieldErrors != nil && index >= 0 && index < len(a.requirementForm.definitions) {
+			delete(a.requirementForm.fieldErrors, a.requirementForm.definitions[index].Value.Key)
+		}
 	}
 	if changed {
-		_ = a.window.Invalidate()
+		_ = a.window().Invalidate()
+	}
+}
+
+// pickRequirementFormPath fills a required path without saving the form prematurely.
+func (a *requirementController) pickRequirementFormPath(index int) {
+	state := a.requirementForm
+	if state == nil || !state.active || state.saving || index < 0 || index >= len(state.definitions) {
+		return
+	}
+	definition := state.definitions[index]
+	if definition.Type != "filePath" && definition.Type != "dirPath" {
+		return
+	}
+	path, err := a.window().PickFile(formPathDialogOptions(definition))
+	if a.requirementForm != state {
+		return
+	}
+	if err != nil {
+		state.error = err.Error()
+		_ = a.window().Invalidate()
+	} else if path != "" {
+		a.setRequirementFormText(index, path)
 	}
 }
 
 // deactivateRequirementForm returns IME ownership to the launcher query without losing edits.
-func (a *App) deactivateRequirementForm() {
+func (a *requirementController) deactivateRequirementForm() {
 	wasActive := a.requirementForm != nil && a.requirementForm.active
 	if wasActive {
 		syncFormFieldsEditorLocked(&a.requirementForm.formFieldsState)
@@ -434,7 +464,7 @@ func (a *App) deactivateRequirementForm() {
 		return
 	}
 	a.restoreQueryTextInput()
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
 // validateFormFieldErrors returns the first failing validator message for each field key.
@@ -480,6 +510,18 @@ func isAbsoluteHTTPURL(value string) bool {
 	return strings.EqualFold(parsed.Scheme, "http") || strings.EqualFold(parsed.Scheme, "https")
 }
 
+func firstFormFieldErrorIndex(definitions []formDefinition, errors map[string]string) int {
+	if len(errors) == 0 {
+		return -1
+	}
+	for index, definition := range definitions {
+		if errors[definition.Value.Key] != "" {
+			return index
+		}
+	}
+	return -1
+}
+
 // validateFormFields implements the validator subset shared by core query requirements.
 func validateFormFields(definitions []formDefinition, values map[string]string) string {
 	errors := validateFormFieldErrors(definitions, values)
@@ -522,7 +564,7 @@ func editableFormKeys(definitions []formDefinition) []string {
 	keys := make([]string, 0, len(definitions))
 	seen := make(map[string]struct{})
 	for _, definition := range definitions {
-		if definition.Type != "textbox" && definition.Type != "dirPath" && definition.Type != "checkbox" && definition.Type != "select" && definition.Type != "selectAIModel" && definition.Type != "table" && definition.Type != "dictationModel" && definition.Type != "ocrModel" && definition.Type != "dictationHotkey" {
+		if !formDefinitionValueEditable(definition) {
 			continue
 		}
 		key := definition.Value.Key
@@ -539,19 +581,23 @@ func editableFormKeys(definitions []formDefinition) []string {
 }
 
 // submitRequirementForm validates and persists the compact form before issuing a fresh query ID.
-func (a *App) submitRequirementForm() {
+func (a *requirementController) submitRequirementForm() {
 	state := a.requirementForm
-	if state == nil || state.saving {
+	if state == nil || state.saving || len(state.definitions) == 0 {
 		return
 	}
 	syncFormFieldsEditorLocked(&state.formFieldsState)
-	if validationKey := validateFormFields(state.definitions, state.values); validationKey != "" {
+	if fieldErrors := a.translateFormTableFieldErrors(validateFormFieldErrors(state.definitions, state.values)); len(fieldErrors) > 0 {
 		formKey := state.key
-		validationMessage := a.translate(validationKey)
 		if a.requirementForm != nil && a.requirementForm.key == formKey {
-			a.requirementForm.error = validationMessage
+			a.requirementForm.fieldErrors = fieldErrors
+			a.requirementForm.error = ""
+			if index := firstFormFieldErrorIndex(state.definitions, fieldErrors); index >= 0 {
+				// Keep the editor bound to the focused field before the next value sync.
+				a.requestRequirementFieldFocus(index)
+			}
 		}
-		_ = a.window.Invalidate()
+		_ = a.window().Invalidate()
 		return
 	}
 	values := make(map[string]string, len(state.values))
@@ -561,13 +607,13 @@ func (a *App) submitRequirementForm() {
 	keys := editableFormKeys(state.definitions)
 	state.saving = true
 	state.error = ""
+	state.fieldErrors = nil
 	state.active = false
 	state.revision++
 	revision := state.revision
-	formKey := state.key
 	pluginID := state.pluginID
 	a.restoreQueryTextInput()
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 
 	util.Go(a.lifecycleCtx, "save query requirement settings", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -577,38 +623,24 @@ func (a *App) submitRequirementForm() {
 			updates[key] = values[key]
 		}
 		saveErr := a.services.UpdatePluginSettings(ctx, a.sessionID, pluginID, updates)
-		refreshQuery := false
 		if dispatchErr := a.runOnUI("apply query requirement settings", func() {
-			current := a.requirementForm != nil && a.requirementForm.key == formKey && a.requirementForm.revision == revision
-			if current {
-				a.requirementForm.saving = false
-				if saveErr != nil {
-					a.requirementForm.error = saveErr.Error()
-				}
-			}
-			if saveErr == nil {
-				query := a.query
-				query.QueryID = newID()
-				a.setQuery(query)
-				if err := a.applyWindowBounds(); err != nil {
-					log.Printf("resize launcher after requirement settings: %v", err)
-				}
-				refreshQuery = true
+			// A different query may have replaced this form during the save.
+			if a.requirementForm != state || state.revision != revision {
 				return
 			}
-			_ = a.window.Invalidate()
+			state.saving = false
+			if saveErr == nil {
+				a.restartQueryOnUI()
+				return
+			}
+			state.error = saveErr.Error()
+			_ = a.window().Invalidate()
 		}); dispatchErr != nil {
-			log.Printf("dispatch query requirement settings: %v", dispatchErr)
+			util.GetLogger().Warn(a.lifecycleCtx, "dispatch query requirement settings failed: "+diagnostic.ErrorKind(dispatchErr))
 			return
 		}
 		if saveErr != nil {
-			log.Printf("save query requirement settings: %v", saveErr)
-			return
-		}
-		if refreshQuery {
-			if err := a.sendCurrentQuery(); err != nil {
-				log.Printf("refresh query after requirement settings: %v", err)
-			}
+			util.GetLogger().Warn(a.lifecycleCtx, "save query requirement settings failed: "+diagnostic.ErrorKind(saveErr))
 		}
 	})
 }

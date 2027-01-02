@@ -4,204 +4,95 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"strconv"
 	"strings"
+	"wox/util/calc"
 
 	"github.com/shopspring/decimal"
 )
 
-var functions = map[string]interface{}{
-	"abs":         math.Abs,
-	"acos":        math.Acos,
-	"acosh":       math.Acosh,
-	"asin":        math.Asin,
-	"asinh":       math.Asinh,
-	"atan":        math.Atan,
-	"atan2":       math.Atan2,
-	"atanh":       math.Atanh,
-	"cbrt":        math.Cbrt,
-	"ceil":        math.Ceil,
-	"copysign":    math.Copysign,
-	"cos":         math.Cos,
-	"cosh":        math.Cosh,
-	"dim":         math.Dim,
-	"erf":         math.Erf,
-	"erfc":        math.Erfc,
-	"erfcinv":     math.Erfcinv, // Go 1.10+
-	"erfinv":      math.Erfinv,  // Go 1.10+
-	"exp":         math.Exp,
-	"exp2":        math.Exp2,
-	"expm1":       math.Expm1,
-	"fma":         math.FMA, // Go 1.14+
-	"floor":       math.Floor,
-	"gamma":       math.Gamma,
-	"hypot":       math.Hypot,
-	"j0":          math.J0,
-	"j1":          math.J1,
-	"log":         math.Log,
-	"log10":       math.Log10,
-	"log1p":       math.Log1p,
-	"log2":        math.Log2,
-	"logb":        math.Logb,
-	"max":         math.Max,
-	"min":         math.Min,
-	"mod":         math.Mod,
-	"nan":         math.NaN,
-	"nextafter":   math.Nextafter,
-	"pow":         math.Pow,
-	"remainder":   math.Remainder,
-	"round":       math.Round,       // Go 1.10+
-	"roundtoeven": math.RoundToEven, // Go 1.10+
-	"sin":         math.Sin,
-	"sinh":        math.Sinh,
-	"sqrt":        math.Sqrt,
-	"tan":         math.Tan,
-	"tanh":        math.Tanh,
-	"trunc":       math.Trunc,
-	"y0":          math.Y0,
-	"y1":          math.Y1,
+var functions = calc.Functions
+
+// value is an intermediate result. rounded marks values that went through an
+// approximate operation, so that an exact power does not expose their rounding error.
+type value struct {
+	number  *big.Rat
+	rounded bool
 }
 
-const calculatorResultPrecision = 16
-
-func call(funcName string, args []*big.Rat) (*big.Rat, error) {
-	f, ok := functions[funcName]
-	if !ok {
-		return nil, fmt.Errorf("unknown function %s", funcName)
-	}
-	floatArgs := make([]float64, len(args))
-	for i, arg := range args {
-		floatArgs[i], _ = arg.Float64()
-	}
-	switch f := f.(type) {
-	case func() float64:
-		return ratFromFloat(f())
-	case func(float64) float64:
-		if funcName == "tan" {
-			x := floatArgs[0]
-			result := f(x)
-			if result == 1 || result == -1 {
-				result = f(math.Nextafter(x, 0))
-			}
-			if math.Abs(result-1) < 1e-12 {
-				result = 1
-			} else if math.Abs(result+1) < 1e-12 {
-				result = -1
-			}
-			return ratFromFloat(result)
-		}
-		return ratFromFloat(f(floatArgs[0]))
-	case func(float64, float64) float64:
-		return ratFromFloat(f(floatArgs[0], floatArgs[1]))
-	case func(float64, float64, float64) float64:
-		return ratFromFloat(f(floatArgs[0], floatArgs[1], floatArgs[2]))
-	default:
-		return nil, fmt.Errorf("invalid function %s", funcName)
-	}
-}
-
-func calculate(n *node) (*big.Rat, error) {
+func calculate(n *node) (value, error) {
 	switch n.kind {
-	case addNode:
+	case addNode, subNode, mulNode, divNode, powNode:
 		left, err := calculate(n.left)
 		if err != nil {
-			return nil, err
+			return value{}, err
 		}
 		right, err := calculate(n.right)
 		if err != nil {
-			return nil, err
+			return value{}, err
 		}
-		return new(big.Rat).Add(left, right), nil
-	case subNode:
-		left, err := calculate(n.left)
-		if err != nil {
-			return nil, err
+		if n.kind == powNode {
+			return power(left, right)
 		}
-		right, err := calculate(n.right)
-		if err != nil {
-			return nil, err
-		}
-		return new(big.Rat).Sub(left, right), nil
-	case mulNode:
-		left, err := calculate(n.left)
-		if err != nil {
-			return nil, err
-		}
-		right, err := calculate(n.right)
-		if err != nil {
-			return nil, err
-		}
-		return new(big.Rat).Mul(left, right), nil
-	case divNode:
-		left, err := calculate(n.left)
-		if err != nil {
-			return nil, err
-		}
-		right, err := calculate(n.right)
-		if err != nil {
-			return nil, err
-		}
-		if right.Sign() == 0 {
-			return nil, fmt.Errorf("division by zero")
-		}
-		return new(big.Rat).Quo(left, right), nil
-	case powNode:
-		left, err := calculate(n.left)
-		if err != nil {
-			return nil, err
-		}
-		right, err := calculate(n.right)
-		if err != nil {
-			return nil, err
-		}
-		// Use math.Pow for power calculation
-		leftFloat, _ := left.Float64()
-		rightFloat, _ := right.Float64()
-		return ratFromFloat(math.Pow(leftFloat, rightFloat))
+		result, err := calc.Arithmetic(string(n.kind), left.number, right.number)
+		return value{number: result, rounded: left.rounded || right.rounded}, err
 	case numNode:
-		return ratFromDecimal(n.val)
+		result, err := calc.RatFromDecimal(n.val)
+		return value{number: result, rounded: n.rounded}, err
 	case funcNode:
-		var args []*big.Rat
+		var args []value
 		for _, arg := range n.args {
 			val, err := calculate(arg)
 			if err != nil {
-				return nil, err
+				return value{}, err
 			}
 			args = append(args, val)
 		}
+		if n.funcName == "pow" {
+			return power(args[0], args[1])
+		}
 		return call(n.funcName, args)
 	}
-	return nil, fmt.Errorf("unknown node type: %s", n.kind)
+	return value{}, fmt.Errorf("unknown node type: %s", n.kind)
 }
 
-// ratFromDecimal converts a decimal value to an exact rational value.
-func ratFromDecimal(value decimal.Decimal) (*big.Rat, error) {
-	result, ok := new(big.Rat).SetString(value.String())
-	if !ok {
-		return nil, fmt.Errorf("invalid decimal value: %s", value)
-	}
-	return result, nil
+func power(base, exponent value) (value, error) {
+	result, exact, err := calc.Power(base.number, exponent.number, !base.rounded && !exponent.rounded)
+	return value{number: result, rounded: !exact}, err
 }
 
-// ratFromFloat converts an approximate function result into a rational value without adding another float conversion.
-func ratFromFloat(value float64) (*big.Rat, error) {
-	if math.IsNaN(value) || math.IsInf(value, 0) {
-		return nil, fmt.Errorf("invalid numeric result: %v", value)
+func call(funcName string, args []value) (value, error) {
+	// calc.Call converts arguments to float64, so functions that return one of them skip it.
+	switch funcName {
+	case "abs":
+		return value{number: new(big.Rat).Abs(args[0].number), rounded: args[0].rounded}, nil
+	case "min", "max":
+		left, right := args[0], args[1]
+		cmp := left.number.Cmp(right.number)
+		// Prefer an exact operand on ties so argument order cannot change a later power.
+		if cmp == 0 && left.rounded {
+			return right, nil
+		}
+		if (funcName == "min" && cmp > 0) || (funcName == "max" && cmp < 0) {
+			return right, nil
+		}
+		return left, nil
 	}
-	result, ok := new(big.Rat).SetString(strconv.FormatFloat(value, 'f', -1, 64))
-	if !ok {
-		return nil, fmt.Errorf("invalid numeric result: %v", value)
-	}
-	return result, nil
-}
 
-// decimalFromRat applies the calculator's display precision only after exact arithmetic is complete.
-func decimalFromRat(value *big.Rat) (decimal.Decimal, error) {
-	result, err := decimal.NewFromString(value.FloatString(calculatorResultPrecision))
-	if err != nil {
-		return decimal.Zero, err
+	rounded := true
+	switch funcName {
+	case "ceil", "floor", "round", "roundtoeven", "trunc":
+		if args[0].number.IsInt() {
+			return args[0], nil
+		}
+		// The result is a nearby integer, so only the argument can be inexact.
+		rounded = args[0].rounded || !calc.SurvivesFloat(args[0].number)
 	}
-	return result, nil
+	numbers := make([]*big.Rat, len(args))
+	for i, arg := range args {
+		numbers[i] = arg.number
+	}
+	result, err := calc.Call(funcName, numbers)
+	return value{number: result, rounded: rounded}, err
 }
 
 func Calculate(expr string, thousandsSep, decimalSep string) (decimal.Decimal, error) {
@@ -244,5 +135,5 @@ func Calculate(expr string, thousandsSep, decimalSep string) (decimal.Decimal, e
 	if err != nil {
 		return decimal.Zero, err
 	}
-	return decimalFromRat(result)
+	return calc.DecimalFromRat(result.number)
 }

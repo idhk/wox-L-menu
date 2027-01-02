@@ -5,13 +5,13 @@ import (
 	"image/color"
 	"image/draw"
 	"math"
-	"os"
 	"strconv"
+	"strings"
 	"sync"
 
+	woxwidget "wox/ui/widget"
+
 	"golang.org/x/image/font"
-	"golang.org/x/image/font/gofont/gobold"
-	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 )
@@ -41,16 +41,20 @@ var (
 
 var (
 	screenshotEditorFontOnce sync.Once
-	screenshotEditorFont     *opentype.Font
+	screenshotEditorFonts    []*opentype.Font
 	recordingKeycapFontOnce  sync.Once
 	recordingKeycapFont      *opentype.Font
 )
 
 type screenshotEditorAnnotation struct {
-	tool         screenshotEditorTool
-	rect         Rect
-	start        Point
-	end          Point
+	tool  screenshotEditorTool
+	rect  Rect
+	start Point
+	end   Point
+	// arrowBend is the curve midpoint's offset from the endpoint chord, in logical units.
+	arrowBend Point
+	// cornerRadius is shared by all rectangle corners, in the annotation's logical coordinates.
+	cornerRadius float32
 	text         string
 	points       []Point
 	color        Color
@@ -59,25 +63,95 @@ type screenshotEditorAnnotation struct {
 	measuredSize float32
 	mosaicRadius float32
 	number       int
+	strokeRadius float32
+	flatCap      bool
+	// paintOrder separates visual stacking from creation order, which remains the undo history.
+	paintOrder    uint64
+	eraserPreview *screenshotEditorEraserPreview
 }
 
-func drawScreenshotEditorAnnotations(displayList *DisplayList, annotations []screenshotEditorAnnotation, source *Image, frame Size, uiScale float32) {
+func (annotation screenshotEditorAnnotation) hasLabelMetrics(fontSize float32) bool {
+	return annotation.textSize.Width > 0 && annotation.textSize.Height > 0 && math.Abs(float64(annotation.measuredSize-fontSize)) < 0.01
+}
+
+// measureLabel shares native line metrics between the live editor and offscreen
+// export. A newly committed label may be exported before its first preview frame.
+func (annotation *screenshotEditorAnnotation) measureLabel(window *Window, uiScale float32) {
+	if window == nil || (annotation.tool != screenshotEditorToolText && annotation.tool != screenshotEditorToolNumber) {
+		return
+	}
+	fontSize := screenshotEditorAnnotationRenderedFontSize(*annotation, uiScale)
+	var label string
+	if annotation.tool == screenshotEditorToolNumber {
+		label, fontSize = screenshotEditorNumberLabel(*annotation, uiScale)
+	}
+	if annotation.hasLabelMetrics(fontSize) {
+		return
+	}
+	style := TextStyle{Size: fontSize, Weight: FontWeightSemibold}
+	if annotation.tool == screenshotEditorToolNumber {
+		if metrics, err := window.MeasureText(label, style); err == nil {
+			annotation.textSize = metrics.Size
+			annotation.measuredSize = fontSize
+		}
+		return
+	}
+	if annotation.text == "" {
+		return
+	}
+	lines := strings.Split(annotation.text, "\n")
+	lineHeight := screenshotEditorTextLineHeight(fontSize)
+	width, height := float32(24), lineHeight
+	for _, line := range lines {
+		metrics, err := window.MeasureText(line, style)
+		if err != nil {
+			return
+		}
+		width = max(width, metrics.Size.Width)
+		// Include any fallback glyphs extending below the anchored baseline.
+		height = max(height, fontSize+metrics.Size.Height-metrics.Baseline)
+	}
+	annotation.textSize = Size{Width: width, Height: height + float32(len(lines)-1)*lineHeight}
+	annotation.measuredSize = fontSize
+}
+
+func drawScreenshotEditorAnnotations(displayList *DisplayList, window woxwidget.HostServices, annotations []screenshotEditorAnnotation, source *Image, frame Size, uiScale float32) {
 	strokeWidth := screenshotEditorAnnotationPreviewStroke(uiScale)
-	for _, annotation := range annotations {
+	for _, annotation := range screenshotEditorPaintOrder(annotations) {
 		annotationColor := screenshotEditorAnnotationDrawColor(annotation)
 		switch annotation.tool {
 		case screenshotEditorToolRect:
-			displayList.StrokeRoundedRect(annotation.rect, 0, strokeWidth, annotationColor)
+			displayList.StrokeRoundedRect(annotation.rect, screenshotEditorRectCornerRadius(annotation), strokeWidth, annotationColor)
 		case screenshotEditorToolEllipse:
 			drawScreenshotEditorEllipse(displayList, annotation.rect, strokeWidth, annotationColor)
 		case screenshotEditorToolArrow:
-			drawScreenshotEditorArrow(displayList, annotation.start, annotation.end, strokeWidth, annotationColor)
+			drawScreenshotEditorArrow(displayList, annotation, strokeWidth, annotationColor)
 		case screenshotEditorToolText:
 			fontSize := screenshotEditorAnnotationRenderedFontSize(annotation, uiScale)
 			textSize := screenshotEditorAnnotationTextSize(annotation, fontSize)
-			displayList.DrawText(annotation.text, Rect{X: annotation.start.X, Y: annotation.start.Y, Width: max(float32(480), textSize.Width+8*uiScale), Height: max(fontSize+12, textSize.Height)}, TextStyle{Size: fontSize, Weight: FontWeightSemibold}, annotationColor)
+			lines := strings.Split(annotation.text, "\n")
+			lineHeight := screenshotEditorTextLineHeight(fontSize)
+			for row, line := range lines {
+				rect := Rect{
+					X: annotation.start.X, Y: annotation.start.Y + float32(row)*lineHeight,
+					Width: max(float32(480), textSize.Width+8*uiScale), Height: max(fontSize+12, textSize.Height-float32(len(lines)-1)*lineHeight),
+				}
+				style := TextStyle{Size: fontSize, Weight: FontWeightSemibold}
+				if window != nil {
+					if metrics, err := window.MeasureText(line, style); err == nil && metrics.Baseline > 0 {
+						// Fallback fonts change the native ascent as scripts change. Anchor every line
+						// at fontSize instead of moving existing glyphs during editing.
+						rect.Y = rect.Y + fontSize - metrics.Baseline
+					}
+				}
+				displayList.DrawText(line, rect, style, annotationColor)
+			}
 		case screenshotEditorToolNumber:
 			drawScreenshotEditorNumber(displayList, annotation, uiScale)
+		case screenshotEditorToolBrush:
+			drawScreenshotEditorBrush(displayList, annotation, uiScale)
+		case screenshotEditorToolEraser:
+			drawScreenshotEditorEraser(displayList, annotation, source, frame, uiScale)
 		case screenshotEditorToolMosaic:
 			drawScreenshotEditorMosaicPreview(displayList, annotation.points, screenshotEditorAnnotationMosaicRadius(annotation), source, frame)
 		}
@@ -94,9 +168,12 @@ func drawScreenshotEditorAnnotationHandles(displayList *DisplayList, annotation 
 	case screenshotEditorToolRect, screenshotEditorToolEllipse:
 		points = screenshotEditorRectHandlePoints(annotation.rect)
 	case screenshotEditorToolArrow:
-		points = []Point{annotation.start, annotation.end}
+		points = []Point{annotation.start, screenshotEditorArrowMiddle(annotation), annotation.end}
 	case screenshotEditorToolText:
 		drawScreenshotEditorTextFrame(displayList, screenshotEditorTextFrame(annotation, uiScale), uiScale)
+		return
+	case screenshotEditorToolBrush, screenshotEditorToolHighlighter:
+		drawScreenshotEditorTextFrame(displayList, screenshotEditorAnnotationBounds(annotation, uiScale), uiScale)
 		return
 	case screenshotEditorToolNumber:
 		bounds := screenshotEditorNumberBounds(annotation, uiScale)
@@ -111,6 +188,9 @@ func drawScreenshotEditorAnnotationHandles(displayList *DisplayList, annotation 
 		handleRect := Rect{X: point.X - 5*uiScale, Y: point.Y - 5*uiScale, Width: 10 * uiScale, Height: 10 * uiScale}
 		displayList.StrokeRoundedRect(handleRect, 5*uiScale, 1.5*uiScale, Color{R: 255, G: 255, B: 255, A: 255})
 	}
+	if annotation.tool == screenshotEditorToolRect {
+		drawScreenshotEditorRectRadiusHandles(displayList, annotation, uiScale)
+	}
 }
 
 // drawScreenshotEditorNumber renders a compact filled marker with its sequence centered in white.
@@ -118,14 +198,14 @@ func drawScreenshotEditorNumber(displayList *DisplayList, annotation screenshotE
 	bounds := screenshotEditorNumberBounds(annotation, uiScale)
 	label, fontSize, textRect := screenshotEditorNumberTextLayout(annotation, uiScale)
 	displayList.FillRoundedRect(bounds, bounds.Width/2, screenshotEditorAnnotationDrawColor(annotation))
-	displayList.DrawText(label, textRect, TextStyle{Size: fontSize, Weight: FontWeightSemibold}, Color{R: 255, G: 255, B: 255, A: 255})
+	displayList.DrawText(label, textRect, TextStyle{Size: fontSize, Weight: FontWeightSemibold, CenterInk: true}, Color{R: 255, G: 255, B: 255, A: 255})
 }
 
 // screenshotEditorNumberTextLayout centers the measured platform line box on the marker center.
 func screenshotEditorNumberTextLayout(annotation screenshotEditorAnnotation, uiScale float32) (string, float32, Rect) {
 	label, fontSize := screenshotEditorNumberLabel(annotation, uiScale)
 	textSize := annotation.textSize
-	if textSize.Width <= 0 || textSize.Height <= 0 || math.Abs(float64(annotation.measuredSize-fontSize)) >= 0.01 {
+	if !annotation.hasLabelMetrics(fontSize) {
 		textSize = Size{Width: screenshotEditorEstimatedTextWidth(label, fontSize), Height: fontSize}
 	}
 	return label, fontSize, Rect{
@@ -137,15 +217,15 @@ func screenshotEditorNumberTextLayout(annotation screenshotEditorAnnotation, uiS
 // screenshotEditorNumberLabel scales down three-digit markers so the sequence remains inside its circle.
 func screenshotEditorNumberLabel(annotation screenshotEditorAnnotation, uiScale float32) (string, float32) {
 	label := strconv.Itoa(annotation.number)
-	fontSize := screenshotEditorNumberFontSize * max(float32(1), uiScale)
+	fontSize := screenshotEditorAnnotationRenderedFontSize(annotation, uiScale)
 	if len(label) >= 3 {
-		fontSize = 11 * max(float32(1), uiScale)
+		fontSize *= 11 / screenshotEditorNumberFontSize
 	}
 	return label, fontSize
 }
 
 func screenshotEditorNumberBounds(annotation screenshotEditorAnnotation, uiScale float32) Rect {
-	diameter := screenshotEditorNumberDiameter * max(float32(1), uiScale)
+	diameter := screenshotEditorNumberDiameter * screenshotEditorAnnotationRenderedFontSize(annotation, uiScale) / screenshotEditorNumberFontSize
 	return Rect{X: annotation.start.X - diameter/2, Y: annotation.start.Y - diameter/2, Width: diameter, Height: diameter}
 }
 
@@ -184,7 +264,7 @@ func drawScreenshotEditorTextFrame(displayList *DisplayList, frame Rect, uiScale
 func screenshotEditorAnnotationContains(annotation screenshotEditorAnnotation, point Point, uiScale float32) bool {
 	switch annotation.tool {
 	case screenshotEditorToolRect:
-		return screenshotEditorRectContains(annotation.rect, point)
+		return screenshotEditorRoundedRectContains(annotation.rect, screenshotEditorRectCornerRadius(annotation), point)
 	case screenshotEditorToolEllipse:
 		radiusX, radiusY := annotation.rect.Width/2, annotation.rect.Height/2
 		if radiusX <= 0 || radiusY <= 0 {
@@ -194,7 +274,7 @@ func screenshotEditorAnnotationContains(annotation screenshotEditorAnnotation, p
 		dx, dy := (point.X-centerX)/radiusX, (point.Y-centerY)/radiusY
 		return dx*dx+dy*dy <= 1
 	case screenshotEditorToolArrow:
-		return screenshotEditorDistanceToSegment(point, annotation.start, annotation.end) <= screenshotEditorAnnotationStroke
+		return screenshotEditorArrowDistance(annotation, point) <= 6*max(float32(1), uiScale)
 	case screenshotEditorToolText:
 		fontSize := screenshotEditorAnnotationRenderedFontSize(annotation, uiScale)
 		textSize := screenshotEditorAnnotationTextSize(annotation, fontSize)
@@ -203,6 +283,8 @@ func screenshotEditorAnnotationContains(annotation screenshotEditorAnnotation, p
 		bounds := screenshotEditorNumberBounds(annotation, uiScale)
 		radius := bounds.Width / 2
 		return math.Hypot(float64(point.X-annotation.start.X), float64(point.Y-annotation.start.Y)) <= float64(radius)
+	case screenshotEditorToolBrush, screenshotEditorToolHighlighter:
+		return screenshotEditorStrokeContains(annotation.points, point, screenshotEditorStrokeRadius(annotation, uiScale)+3*max(float32(1), uiScale))
 	case screenshotEditorToolMosaic:
 		radius := screenshotEditorAnnotationMosaicRadius(annotation)
 		for _, brushPoint := range annotation.points {
@@ -244,9 +326,10 @@ func screenshotEditorAnnotationAtMatching(annotations []screenshotEditorAnnotati
 		center := Point{X: bounds.X + bounds.Width/2, Y: bounds.Y + bounds.Height/2}
 		distance := float32(math.Hypot(float64(point.X-center.X), float64(point.Y-center.Y)))
 		if annotation.tool == screenshotEditorToolArrow {
-			distance = screenshotEditorDistanceToSegment(point, annotation.start, annotation.end)
+			distance = screenshotEditorArrowDistance(annotation, point)
 		}
-		if area < bestArea || (area == bestArea && (distance < bestDistance || (distance == bestDistance && index > bestIndex))) {
+		onTop := bestIndex < 0 || annotation.paintOrder >= annotations[bestIndex].paintOrder
+		if area < bestArea || (area == bestArea && (distance < bestDistance || (distance == bestDistance && onTop))) {
 			bestIndex = index
 			bestArea = area
 			bestDistance = distance
@@ -260,14 +343,14 @@ func screenshotEditorAnnotationBounds(annotation screenshotEditorAnnotation, uiS
 	case screenshotEditorToolRect, screenshotEditorToolEllipse:
 		return annotation.rect
 	case screenshotEditorToolArrow:
-		return normalizeScreenshotEditorRect(Rect{X: annotation.start.X, Y: annotation.start.Y, Width: annotation.end.X - annotation.start.X, Height: annotation.end.Y - annotation.start.Y}, Size{Width: math.MaxFloat32, Height: math.MaxFloat32})
+		return screenshotEditorArrowBounds(annotation)
 	case screenshotEditorToolText:
 		fontSize := screenshotEditorAnnotationRenderedFontSize(annotation, uiScale)
 		textSize := screenshotEditorAnnotationTextSize(annotation, fontSize)
 		return Rect{X: annotation.start.X, Y: annotation.start.Y, Width: textSize.Width, Height: textSize.Height}
 	case screenshotEditorToolNumber:
 		return screenshotEditorNumberBounds(annotation, uiScale)
-	case screenshotEditorToolMosaic:
+	case screenshotEditorToolMosaic, screenshotEditorToolBrush, screenshotEditorToolHighlighter, screenshotEditorToolEraser:
 		if len(annotation.points) == 0 {
 			return Rect{}
 		}
@@ -277,20 +360,52 @@ func screenshotEditorAnnotationBounds(annotation screenshotEditorAnnotation, uiS
 			right, bottom = max(right, point.X), max(bottom, point.Y)
 		}
 		radius := screenshotEditorAnnotationMosaicRadius(annotation)
+		if annotation.tool != screenshotEditorToolMosaic {
+			radius = screenshotEditorStrokeRadius(annotation, uiScale)
+		}
 		return Rect{X: left - radius, Y: top - radius, Width: right - left + 2*radius, Height: bottom - top + 2*radius}
 	default:
 		return Rect{}
 	}
 }
 
+// screenshotEditorAnnotationDirtyRect includes the dashed text frame or handle padding so a move can repaint only that region.
+func screenshotEditorAnnotationDirtyRect(annotation screenshotEditorAnnotation, uiScale float32) Rect {
+	scale := max(float32(1), uiScale)
+	bounds := screenshotEditorAnnotationBounds(annotation, uiScale)
+	if annotation.tool == screenshotEditorToolText {
+		bounds = screenshotEditorTextFrame(annotation, uiScale)
+	}
+	padding := 12 * scale
+	return Rect{X: bounds.X - padding, Y: bounds.Y - padding, Width: bounds.Width + 2*padding, Height: bounds.Height + 2*padding}
+}
+
+func unionScreenshotEditorRects(left, right Rect) Rect {
+	if left.Width <= 0 || left.Height <= 0 {
+		return right
+	}
+	if right.Width <= 0 || right.Height <= 0 {
+		return left
+	}
+	x := min(left.X, right.X)
+	y := min(left.Y, right.Y)
+	return Rect{
+		X: x, Y: y,
+		Width:  max(left.X+left.Width, right.X+right.Width) - x,
+		Height: max(left.Y+left.Height, right.Y+right.Height) - y,
+	}
+}
+
 func screenshotEditorAnnotationTextSize(annotation screenshotEditorAnnotation, renderedFontSize float32) Size {
-	if annotation.textSize.Width > 0 && annotation.textSize.Height > 0 && math.Abs(float64(annotation.measuredSize-renderedFontSize)) < 0.01 {
+	if annotation.hasLabelMetrics(renderedFontSize) {
 		return annotation.textSize
 	}
-	return Size{
-		Width:  max(float32(24), screenshotEditorEstimatedTextWidth(annotation.text, renderedFontSize)),
-		Height: renderedFontSize + 8,
+	lines := strings.Split(annotation.text, "\n")
+	width := float32(24)
+	for _, line := range lines {
+		width = max(width, screenshotEditorEstimatedTextWidth(line, renderedFontSize))
 	}
+	return Size{Width: width, Height: float32(len(lines)) * screenshotEditorTextLineHeight(renderedFontSize)}
 }
 
 func screenshotEditorDistanceToSegment(point, start, end Point) float32 {
@@ -320,14 +435,17 @@ func drawScreenshotEditorEllipse(displayList *DisplayList, rect Rect, width floa
 	}
 }
 
-func drawScreenshotEditorArrow(displayList *DisplayList, start, end Point, width float32, color Color) {
-	angle := math.Atan2(float64(end.Y-start.Y), float64(end.X-start.X))
-	headLength := float32(14) * width / screenshotEditorAnnotationStroke
-	left := Point{X: end.X - headLength*float32(math.Cos(angle-math.Pi/6)), Y: end.Y - headLength*float32(math.Sin(angle-math.Pi/6))}
-	right := Point{X: end.X - headLength*float32(math.Cos(angle+math.Pi/6)), Y: end.Y - headLength*float32(math.Sin(angle+math.Pi/6))}
-	base := Point{X: (left.X + right.X) / 2, Y: (left.Y + right.Y) / 2}
-	drawScreenshotEditorLine(displayList, start, base, width, color)
-	displayList.FillConvexPolygon([]Point{end, left, right}, color)
+// drawScreenshotEditorArrow joins sampled curve segments smoothly and keeps the head on the end tangent.
+func drawScreenshotEditorArrow(displayList *DisplayList, annotation screenshotEditorAnnotation, width float32, color Color) {
+	shaft, head := screenshotEditorArrowGeometry(annotation, width, 0.25/max(float32(1), displayList.RasterScale))
+	for index := 1; index < len(shaft); index++ {
+		drawScreenshotEditorLine(displayList, shaft[index-1], shaft[index], width, color)
+		if index < len(shaft)-1 {
+			point := shaft[index]
+			displayList.FillRoundedRect(Rect{X: point.X - width/2, Y: point.Y - width/2, Width: width, Height: width}, width/2, color)
+		}
+	}
+	displayList.FillConvexPolygon(head[:], color)
 }
 
 func drawScreenshotEditorLine(displayList *DisplayList, start, end Point, width float32, color Color) {
@@ -377,64 +495,104 @@ func drawScreenshotEditorMosaicPreview(displayList *DisplayList, points []Point,
 	}
 }
 
-// renderScreenshotEditorAnnotations composites editor marks into the captured desktop pixels.
+// renderScreenshotEditorAnnotations composites editor marks into the selected crop only.
+// The returned RGBA keeps the source-pixel rectangle so annotation and cursor coordinates
+// stay in capture space without a second full-desktop copy.
 func renderScreenshotEditorAnnotations(source image.Image, annotations []screenshotEditorAnnotation, selection Rect, frame Size, uiScale float32) (*image.RGBA, error) {
+	output, _, err := compositeScreenshotEditorAnnotations(source, annotations, selection, frame, uiScale)
+	return output, err
+}
+
+// compositeScreenshotEditorAnnotations also returns the scene without ink from earlier
+// highlighters. The extra crop is only needed when a screenshot mixes markers and other tools.
+func compositeScreenshotEditorAnnotations(source image.Image, annotations []screenshotEditorAnnotation, selection Rect, frame Size, uiScale float32) (*image.RGBA, image.Image, error) {
 	bounds := source.Bounds()
-	output := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
-	draw.Draw(output, output.Bounds(), source, bounds.Min, draw.Src)
-	if len(annotations) == 0 {
-		return output, nil
+	clip, err := screenshotEditorPixelSelection(bounds, selection, frame)
+	if err != nil {
+		return nil, nil, err
 	}
+	output := image.NewRGBA(clip)
+	copyScreenshotCapture(output, source, clip.Min)
 	scaleX := float32(bounds.Dx()) / frame.Width
 	scaleY := float32(bounds.Dy()) / frame.Height
 	previewScale := max(float32(1), uiScale)
-	strokeWidth := screenshotEditorAnnotationStroke * previewScale * scaleX
-	clip, err := screenshotEditorPixelSelection(bounds, selection, frame)
-	if err != nil {
-		return nil, err
-	}
-	for _, annotation := range annotations {
-		drawColor := screenshotEditorAnnotationDrawColor(annotation)
-		pixelColor := color.RGBA{R: drawColor.R, G: drawColor.G, B: drawColor.B, A: drawColor.A}
-		switch annotation.tool {
-		case screenshotEditorToolRect:
-			rect := screenshotEditorScaleRect(annotation.rect, scaleX, scaleY)
-			drawScreenshotEditorPixelLine(output, clip, rect.Min, image.Pt(rect.Max.X, rect.Min.Y), strokeWidth, pixelColor)
-			drawScreenshotEditorPixelLine(output, clip, image.Pt(rect.Max.X, rect.Min.Y), rect.Max, strokeWidth, pixelColor)
-			drawScreenshotEditorPixelLine(output, clip, rect.Max, image.Pt(rect.Min.X, rect.Max.Y), strokeWidth, pixelColor)
-			drawScreenshotEditorPixelLine(output, clip, image.Pt(rect.Min.X, rect.Max.Y), rect.Min, strokeWidth, pixelColor)
-		case screenshotEditorToolEllipse:
-			drawScreenshotEditorPixelEllipse(output, clip, screenshotEditorScaleRect(annotation.rect, scaleX, scaleY), strokeWidth, pixelColor)
-		case screenshotEditorToolArrow:
-			drawScreenshotEditorPixelArrow(output, clip, screenshotEditorScalePoint(annotation.start, scaleX, scaleY), screenshotEditorScalePoint(annotation.end, scaleX, scaleY), strokeWidth, pixelColor)
-		case screenshotEditorToolText:
-			drawScreenshotEditorPixelText(output, clip, annotation.text, screenshotEditorScalePoint(annotation.start, scaleX, scaleY), screenshotEditorAnnotationRenderedFontSize(annotation, previewScale)*scaleY, pixelColor)
-		case screenshotEditorToolNumber:
-			drawScreenshotEditorPixelNumber(output, clip, annotation, previewScale, scaleX, scaleY, pixelColor)
-		case screenshotEditorToolMosaic:
-			drawScreenshotEditorPixelMosaic(output, clip, annotation.points, screenshotEditorAnnotationMosaicRadius(annotation), scaleX, scaleY)
+	var clean *image.RGBA
+	highlighted := false
+	for index, annotation := range screenshotEditorPaintOrder(annotations) {
+		if annotation.tool == screenshotEditorToolHighlighter {
+			if !highlighted && index > 0 {
+				clean = image.NewRGBA(clip)
+				copy(clean.Pix, output.Pix)
+			}
+			inkUnderlay := source
+			if clean != nil {
+				inkUnderlay = clean
+			}
+			paintScreenshotEditorHighlighter(output, source, inkUnderlay, annotation, bounds.Min, previewScale, scaleX, scaleY)
+			highlighted = true
+			continue
+		}
+		if highlighted && clean == nil {
+			clean = image.NewRGBA(clip)
+			copyScreenshotCapture(clean, source, clip.Min)
+		}
+		if annotation.tool == screenshotEditorToolText || annotation.tool == screenshotEditorToolNumber {
+			paintScreenshotEditorLabel(output, clean, annotation, bounds.Min, previewScale, scaleX, scaleY)
+			continue
+		}
+		paintScreenshotEditorPixelAnnotation(output, source, annotation, previewScale, scaleX, scaleY)
+		if clean != nil {
+			paintScreenshotEditorPixelAnnotation(clean, source, annotation, previewScale, scaleX, scaleY)
 		}
 	}
-	return output, nil
+	if clean != nil {
+		return output, clean, nil
+	}
+	if highlighted {
+		return output, source, nil
+	}
+	return output, output, nil
 }
 
-// drawScreenshotEditorPixelNumber preserves the marker's logical size and centered label in the exported image.
+// paintScreenshotEditorPixelAnnotation applies an ordinary mark to either composite.
+func paintScreenshotEditorPixelAnnotation(output *image.RGBA, source image.Image, annotation screenshotEditorAnnotation, previewScale, scaleX, scaleY float32) {
+	clip := output.Bounds()
+	drawColor := screenshotEditorAnnotationDrawColor(annotation)
+	pixelColor := color.RGBA{R: drawColor.R, G: drawColor.G, B: drawColor.B, A: drawColor.A}
+	switch annotation.tool {
+	case screenshotEditorToolRect:
+		drawScreenshotEditorPixelRect(output, clip, annotation, screenshotEditorAnnotationPreviewStroke(previewScale), scaleX, scaleY, pixelColor)
+	case screenshotEditorToolEllipse:
+		strokeWidth := screenshotEditorAnnotationStroke * previewScale * scaleX
+		drawScreenshotEditorPixelEllipse(output, clip, screenshotEditorScaleRect(annotation.rect, scaleX, scaleY), strokeWidth, pixelColor)
+	case screenshotEditorToolArrow:
+		drawScreenshotEditorPixelArrow(output, clip, annotation, screenshotEditorAnnotationPreviewStroke(previewScale), scaleX, scaleY, pixelColor)
+	case screenshotEditorToolBrush:
+		paintScreenshotEditorStroke(output, clip, annotation.points, screenshotEditorStrokeRadius(annotation, previewScale), scaleX, scaleY, func(int, int) color.RGBA { return pixelColor })
+	case screenshotEditorToolEraser:
+		paintScreenshotEditorStroke(output, clip, annotation.points, screenshotEditorStrokeRadius(annotation, previewScale), scaleX, scaleY, func(x, y int) color.RGBA { return color.RGBAModel.Convert(source.At(x, y)).(color.RGBA) })
+	case screenshotEditorToolMosaic:
+		drawScreenshotEditorPixelMosaic(output, clip, annotation.points, screenshotEditorAnnotationMosaicRadius(annotation), scaleX, scaleY)
+	}
+}
+
+// drawScreenshotEditorPixelNumber is the fallback badge for headless exports.
 func drawScreenshotEditorPixelNumber(target *image.RGBA, clip image.Rectangle, annotation screenshotEditorAnnotation, previewScale, scaleX, scaleY float32, fill color.RGBA) {
 	center := screenshotEditorScalePoint(annotation.start, scaleX, scaleY)
-	diameter := screenshotEditorNumberDiameter * previewScale * min(scaleX, scaleY)
+	diameter := screenshotEditorNumberBounds(annotation, previewScale).Width * min(scaleX, scaleY)
 	drawScreenshotEditorPixelLine(target, clip, center, center, diameter, fill)
-	label := strconv.Itoa(annotation.number)
-	fontSize := screenshotEditorNumberFontSize * previewScale * scaleY
-	if len(label) >= 3 {
-		fontSize = 11 * previewScale * scaleY
-	}
-	drawScreenshotEditorPixelCenteredText(target, clip, label, center, fontSize, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	label, fontSize := screenshotEditorNumberLabel(annotation, previewScale)
+	drawScreenshotEditorPixelCenteredText(target, clip, label, center, fontSize*scaleY, color.RGBA{R: 255, G: 255, B: 255, A: 255})
 }
 
 // drawScreenshotEditorPixelCenteredText centers the actual glyph ink rather than its nominal font box.
 func drawScreenshotEditorPixelCenteredText(target *image.RGBA, clip image.Rectangle, text string, center image.Point, size float32, textColor color.RGBA) {
-	parsed := screenshotEditorExportFont()
-	if parsed == nil {
+	drawScreenshotEditorPixelCenteredTextWithFont(target, clip, text, center, size, textColor, screenshotEditorExportFont())
+}
+
+// drawScreenshotEditorPixelCenteredTextWithFont paints text with a caller-chosen face, still centering glyph ink.
+func drawScreenshotEditorPixelCenteredTextWithFont(target *image.RGBA, clip image.Rectangle, text string, center image.Point, size float32, textColor color.RGBA, parsed *opentype.Font) {
+	if text == "" || parsed == nil {
 		return
 	}
 	face, err := opentype.NewFace(parsed, &opentype.FaceOptions{Size: float64(size), DPI: 72, Hinting: font.HintingFull})
@@ -457,11 +615,19 @@ func renderScreenshotEditorCursor(target *image.RGBA, cursorPixel Point, selecti
 	if target == nil || frame.Width <= 0 || frame.Height <= 0 {
 		return nil
 	}
-	scaleX := float32(target.Bounds().Dx()) / frame.Width
-	scaleY := float32(target.Bounds().Dy()) / frame.Height
 	clip, err := screenshotEditorPixelSelection(target.Bounds(), selection, frame)
 	if err != nil {
 		return err
+	}
+	scaleX := float32(target.Bounds().Dx()) / frame.Width
+	scaleY := float32(target.Bounds().Dy()) / frame.Height
+	return paintScreenshotEditorCursor(target, clip, cursorPixel, scaleX, scaleY, captured)
+}
+
+// paintScreenshotEditorCursor draws the pointer in source-pixel space using an explicit clip.
+func paintScreenshotEditorCursor(target *image.RGBA, clip image.Rectangle, cursorPixel Point, scaleX, scaleY float32, captured *screenshotEditorCapturedCursor) error {
+	if target == nil {
+		return nil
 	}
 	width := max(1, int(math.Round(float64(screenshotEditorCursorWidth*scaleX))))
 	height := max(1, int(math.Round(float64(screenshotEditorCursorHeight*scaleY))))
@@ -489,6 +655,20 @@ func renderScreenshotEditorCursor(target *image.RGBA, cursorPixel Point, selecti
 	}
 	draw.Draw(target, destination, cursor, image.Pt(destination.Min.X-left, destination.Min.Y-top), draw.Over)
 	return nil
+}
+
+// copyScreenshotCapture fills dst from origin using a packed BGRA fast path when available.
+func copyScreenshotCapture(dst *image.RGBA, src image.Image, origin image.Point) {
+	if dst == nil || src == nil {
+		return
+	}
+	if writer, ok := src.(interface {
+		WriteRGBA(dst *image.RGBA, origin image.Point)
+	}); ok {
+		writer.WriteRGBA(dst, origin)
+		return
+	}
+	draw.Draw(dst, dst.Bounds(), src, origin, draw.Src)
 }
 
 func screenshotEditorScalePoint(point Point, scaleX, scaleY float32) image.Point {
@@ -538,14 +718,13 @@ func drawScreenshotEditorPixelEllipse(target *image.RGBA, clip, rect image.Recta
 	}
 }
 
-func drawScreenshotEditorPixelArrow(target *image.RGBA, clip image.Rectangle, start, end image.Point, width float32, color color.RGBA) {
-	angle := math.Atan2(float64(end.Y-start.Y), float64(end.X-start.X))
-	headLength := float64(width) * 14 / float64(screenshotEditorAnnotationStroke)
-	left := image.Pt(int(math.Round(float64(end.X)-headLength*math.Cos(angle-math.Pi/6))), int(math.Round(float64(end.Y)-headLength*math.Sin(angle-math.Pi/6))))
-	right := image.Pt(int(math.Round(float64(end.X)-headLength*math.Cos(angle+math.Pi/6))), int(math.Round(float64(end.Y)-headLength*math.Sin(angle+math.Pi/6))))
-	base := image.Pt((left.X+right.X)/2, (left.Y+right.Y)/2)
-	drawScreenshotEditorPixelLine(target, clip, start, base, width, color)
-	drawScreenshotEditorPixelTriangle(target, clip, end, left, right, color)
+// drawScreenshotEditorPixelArrow maps the same logical curve and head to the capture's actual pixels.
+func drawScreenshotEditorPixelArrow(target *image.RGBA, clip image.Rectangle, annotation screenshotEditorAnnotation, width, scaleX, scaleY float32, color color.RGBA) {
+	shaft, head := screenshotEditorArrowGeometry(annotation, width, 0.25/max(scaleX, scaleY))
+	for index := 1; index < len(shaft); index++ {
+		drawScreenshotEditorPixelLine(target, clip, screenshotEditorScalePoint(shaft[index-1], scaleX, scaleY), screenshotEditorScalePoint(shaft[index], scaleX, scaleY), width*scaleX, color)
+	}
+	drawScreenshotEditorPixelTriangle(target, clip, screenshotEditorScalePoint(head[0], scaleX, scaleY), screenshotEditorScalePoint(head[1], scaleX, scaleY), screenshotEditorScalePoint(head[2], scaleX, scaleY), color)
 }
 
 func drawScreenshotEditorPixelTriangle(target *image.RGBA, clip image.Rectangle, first, second, third image.Point, color color.RGBA) {
@@ -568,7 +747,7 @@ func drawScreenshotEditorPixelTriangle(target *image.RGBA, clip image.Rectangle,
 }
 
 func drawScreenshotEditorPixelText(target *image.RGBA, clip image.Rectangle, text string, position image.Point, size float32, color color.RGBA) {
-	drawScreenshotEditorPixelTextWithFont(target, clip, text, position, size, color, screenshotEditorExportFont())
+	drawScreenshotEditorPixelTextWithFonts(target, clip, text, position, size, color, screenshotEditorExportFonts())
 }
 
 // drawScreenshotEditorPixelTextWithFont lets encoded overlays choose a video-friendly weight.
@@ -589,23 +768,15 @@ func drawScreenshotEditorPixelTextWithFont(target *image.RGBA, clip image.Rectan
 	drawer.DrawString(text)
 }
 
-// recordingKeycapExportFont returns the cached bold face used only by encoded key hints.
+// recordingKeycapExportFont returns the cached bold system face used only by encoded key hints.
 func recordingKeycapExportFont() *opentype.Font {
 	recordingKeycapFontOnce.Do(func() {
-		recordingKeycapFont, _ = opentype.Parse(gobold.TTF)
+		recordingKeycapFont = loadFirstSystemOpenTypeFont(screenshotEditorFallbackFontPaths(true))
+		if recordingKeycapFont == nil {
+			recordingKeycapFont = screenshotEditorExportFont()
+		}
 	})
 	return recordingKeycapFont
-}
-
-func screenshotEditorExportFont() *opentype.Font {
-	screenshotEditorFontOnce.Do(func() {
-		data, err := os.ReadFile("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")
-		if err != nil {
-			data = goregular.TTF
-		}
-		screenshotEditorFont, _ = opentype.Parse(data)
-	})
-	return screenshotEditorFont
 }
 
 func drawScreenshotEditorPixelMosaic(target *image.RGBA, clip image.Rectangle, points []Point, logicalRadius, scaleX, scaleY float32) {
@@ -631,13 +802,20 @@ func drawScreenshotEditorPixelMosaic(target *image.RGBA, clip image.Rectangle, p
 
 func screenshotEditorAnnotationDrawColor(annotation screenshotEditorAnnotation) Color {
 	if annotation.color.A == 0 {
+		if annotation.tool == screenshotEditorToolHighlighter {
+			return screenshotEditorHighlighterColor
+		}
 		return screenshotEditorAnnotationColor
 	}
 	return annotation.color
 }
 
+// screenshotEditorAnnotationFontSize preserves each tool's original size when the annotation has no explicit override.
 func screenshotEditorAnnotationFontSize(annotation screenshotEditorAnnotation) float32 {
 	if annotation.fontSize <= 0 {
+		if annotation.tool == screenshotEditorToolNumber {
+			return screenshotEditorNumberFontSize
+		}
 		return screenshotEditorTextFontSize
 	}
 	return annotation.fontSize

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"time"
+	"wox/util/diagnostic"
 
 	"wox/util"
 )
@@ -13,7 +14,7 @@ func (s *Scanner) startupRestore(ctx context.Context) {
 
 	persistedFileCount, persistedEntryCount, err := s.db.SearchIndexCounts(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch startup restore failed to load persisted sqlite counts: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch startup restore failed to load persisted sqlite counts: "+diagnostic.ErrorKind(err))
 		s.scanAllRootsWithReason(ctx, "startup_restore_fallback")
 		s.refreshChangeFeed(ctx)
 		return
@@ -30,9 +31,9 @@ func (s *Scanner) startupRestore(ctx context.Context) {
 		persistedFileCount,
 	))
 
-	roots, err := s.listPolicyAllowedRoots(ctx)
+	roots, err := s.listRoots(ctx)
 	if err != nil {
-		util.GetLogger().Warn(ctx, "filesearch startup restore failed to load roots: "+err.Error())
+		util.GetLogger().Warn(ctx, "filesearch startup restore failed to load roots: "+diagnostic.ErrorKind(err))
 		s.refreshChangeFeed(ctx)
 		return
 	}
@@ -65,33 +66,41 @@ func (s *Scanner) startupRestore(ctx context.Context) {
 			// production should not rescan SQLite just to feed disabled snapshot logs.
 			snapshot, err := s.db.SearchIndexSnapshot(ctx)
 			if err == nil {
-				logSQLiteIndexSnapshot(ctx, "startup_restore_complete", snapshot, true)
+				logColumnIndexSnapshot(ctx, "startup_restore_complete", snapshot, true)
 			}
 		}
 		return
 	}
 
+	now := time.Now()
+	recoveryCount := 0
 	for _, root := range reconcileRoots {
-		s.enqueueDirtyWithContext(ctx, DirtySignal{
-			Kind:          DirtySignalKindRoot,
-			RootID:        root.ID,
-			Path:          root.Path,
-			PathIsDir:     true,
-			PathTypeKnown: true,
-			At:            time.Now(),
-		})
+		if root.LastFullScanAt > 0 || root.LastReconcileAt > 0 {
+			// An indexed root with stale or broken history used to get a whole-root
+			// reconcile on every launch. Directory mtimes still record what changed
+			// while Wox was offline, so a relist of changed directories repairs it.
+			s.requestHistoryRecovery(ctx, root.ID, "startup restore", now)
+			recoveryCount++
+			continue
+		}
+		s.enqueueRootReconcile(ctx, root)
 	}
 
-	util.GetLogger().Info(ctx, fmt.Sprintf("filesearch startup restore queued selective reconcile: roots=%d", len(reconcileRoots)))
-	if err := s.processDirtyQueue(ctx, time.Now().Add(2*s.dirtyDebounceWindow())); err != nil {
-		util.GetLogger().Warn(ctx, "filesearch startup restore failed to process selective reconcile: "+err.Error())
+	util.GetLogger().Info(ctx, fmt.Sprintf(
+		"filesearch startup restore queued selective repair: roots=%d history_recoveries=%d root_reconciles=%d",
+		len(reconcileRoots),
+		recoveryCount,
+		len(reconcileRoots)-recoveryCount,
+	))
+	if err := s.processDirtyQueue(ctx, now.Add(2*s.dirtyDebounceWindow())); err != nil {
+		util.GetLogger().Warn(ctx, "filesearch startup restore failed to process selective reconcile: "+diagnostic.ErrorKind(err))
 	}
 	if shouldCollectFileSearchDiagnosticSnapshot() {
 		// Optimization: selective reconcile already calls the real dirty flush path.
 		// Keep the completion snapshot available for dev triage, but avoid another
 		// expensive fts5vocab pass when diagnostic logging is disabled.
 		if snapshot, err := s.db.SearchIndexSnapshot(ctx); err == nil {
-			logSQLiteIndexSnapshot(ctx, "startup_restore_complete", snapshot, true)
+			logColumnIndexSnapshot(ctx, "startup_restore_complete", snapshot, true)
 		}
 	}
 }
@@ -114,11 +123,11 @@ func (s *Scanner) clearStartupTransientMissingPathErrors(ctx context.Context, ro
 		}
 		root.UpdatedAt = util.GetSystemTimestamp()
 		if err := s.updateRootStateAndCache(ctx, root); err != nil {
-			util.GetLogger().Warn(ctx, "filesearch startup restore failed to clear transient root error: "+err.Error())
+			util.GetLogger().Warn(ctx, "filesearch startup restore failed to clear transient root error: "+diagnostic.ErrorKind(err))
 			continue
 		}
 		roots[index] = root
-		util.GetLogger().Info(ctx, fmt.Sprintf("filesearch startup restore cleared transient root error: root=%s path=%s", root.ID, root.Path))
+		util.GetLogger().Info(ctx, fmt.Sprintf("filesearch startup restore cleared transient root error: root=%s pathKind=%s", root.ID, diagnostic.PathKind(root.Path)))
 	}
 	return roots
 }
@@ -158,10 +167,15 @@ func rootNeedsStartupReconcile(root RootRecord, now time.Time) bool {
 		return true
 	}
 
-	if root.FeedType == RootFeedTypeFallback || root.FeedType == "" {
-		// Fallback degraded can be left behind by a transient dirty subtree that
-		// disappeared during reconcile. Use the freshness window for fallback
-		// roots so every debug restart does not immediately rescan the whole tree.
+	if root.FeedType == RootFeedTypeFallback {
+		// The fallback feed reports history loss itself once its watches are
+		// registered, which covers offline changes without a startup pass.
+		return false
+	}
+
+	if root.FeedType == "" {
+		// Roots without a recorded feed type have no cursor to trust. Use the
+		// freshness window so every debug restart does not relist them again.
 		return fallbackRootNeedsStartupReconcile(root, now)
 	}
 

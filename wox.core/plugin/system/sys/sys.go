@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
 	"wox/plugin"
 	"wox/setting"
@@ -21,15 +22,17 @@ import (
 	"wox/updater"
 	"wox/util"
 	"wox/util/clipboard"
+	"wox/util/diagnostic"
 	"wox/util/fuzzymatch"
 	"wox/util/notifier"
 	"wox/util/overlay/confettioverlay"
 	"wox/util/timetracking"
+	"wox/wrapped"
 
 	"github.com/google/uuid"
 )
 
-var sysIcon = common.PluginSysIcon
+var sysIcon = icons.Get(icons.PluginSys)
 
 var setVolumeAliases = []string{"set volume", "volume", "音量", "设置音量"}
 
@@ -41,19 +44,25 @@ func init() {
 
 type SysPlugin struct {
 	api                  plugin.API
+	commandsMu           sync.RWMutex
 	commands             []SysCommand
 	commandSearchIndexMu sync.RWMutex
 	commandSearchIndexes map[i18n.LangCode][][]*fuzzymatch.PreparedText
+	// omarchyGuards re-checks Omarchy menu visibility without blocking a query.
+	omarchyGuards *omarchyGuardCache
 }
 
 type SysCommand struct {
-	ID                     string
-	Title                  string
-	SubTitle               string
-	Icon                   common.WoxImage
-	Aliases                []string
-	SupportedOS            []string
-	IsAvailable            func() bool
+	QueryHint   *common.QueryHint
+	ID          string
+	Title       string
+	SubTitle    string
+	Icon        common.WoxImage
+	Aliases     []string
+	SupportedOS []string
+	IsAvailable func() bool
+	// SkipEmptyQuery keeps a large external catalog out of the unfiltered system list.
+	SkipEmptyQuery         bool
 	BuildContextData       func(query plugin.Query) common.ContextData
 	BuildTitle             func(ctx context.Context, query plugin.Query) string
 	BuildSubTitle          func(ctx context.Context, query plugin.Query) string
@@ -64,17 +73,16 @@ type SysCommand struct {
 }
 
 const (
-	sysCommandIDContextKey        = "commandId"
-	sysCommandConfirmedContextKey = "confirmed"
-	sysCommandVolumeContextKey    = "volume"
+	sysCommandIDContextKey     = "commandId"
+	sysCommandVolumeContextKey = "volume"
 )
 
 func (r *SysPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "227f7d64-df08-4e35-ad05-98a26d540d06",
+		Id:            common.SysPluginID,
 		Name:          "i18n:plugin_sys_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/sys.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -90,11 +98,6 @@ func (r *SysPlugin) GetMetadata() plugin.Metadata {
 			"Macos",
 			"Linux",
 		},
-		Features: []plugin.MetadataFeature{
-			{
-				Name: plugin.MetadataFeatureMRU,
-			},
-		},
 	}
 }
 
@@ -107,6 +110,8 @@ func (r *SysPlugin) getMetadataCommands() []plugin.MetadataCommand {
 		}
 		metadataCommands = append(metadataCommands, plugin.MetadataCommand{
 			Command:     command.ID,
+			Aliases:     command.Aliases,
+			QueryHint:   command.QueryHint.Clone(),
 			Description: common.I18nString(command.Title),
 		})
 	}
@@ -120,13 +125,18 @@ func (r *SysPlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	if util.IsDev() {
 		r.commands = append(r.commands, r.buildDevCommands()...)
 	}
+	// Omarchy commands come from the installed menu, so they have to join the
+	// list before the search index is built.
+	r.appendOmarchyCommands(ctx)
+	r.commandsMu.RLock()
 	r.getCommandSearchIndex(ctx)
-
-	r.api.OnMRURestore(ctx, r.handleMRURestore)
+	r.commandsMu.RUnlock()
 }
 
+var wrappedNow = time.Now
+
 func (r *SysPlugin) buildCommands() []SysCommand {
-	return []SysCommand{
+	commands := []SysCommand{
 		{
 			ID:      "confetti",
 			Title:   "i18n:plugin_sys_confetti",
@@ -134,14 +144,14 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 			Aliases: []string{"confetti", "celebrate", "party", "撒花", "庆祝"},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				if err := confettioverlay.Show(); err != nil {
-					r.api.Log(ctx, plugin.LogLevelError, "failed to show confetti: "+err.Error())
+					r.api.Log(ctx, plugin.LogLevelError, "failed to show confetti: "+diagnostic.ErrorKind(err))
 				}
 			},
 		},
 		{
 			ID:          "lock_computer",
 			Title:       "i18n:plugin_sys_lock_computer",
-			Icon:        common.LockIcon,
+			Icon:        icons.Get(icons.ActionLock),
 			Aliases:     []string{"lock screen", "lock computer", "锁屏", "锁定"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -151,17 +161,38 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "empty_trash",
 			Title:       "i18n:plugin_sys_empty_trash",
-			Icon:        common.TrashIcon,
+			Icon:        icons.Get(icons.ActionDelete),
 			Aliases:     []string{"empty recycle bin", "trash", "recycle bin", "清空回收站", "清空废纸篓"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if !r.api.Confirm(ctx, plugin.ConfirmOption{
+					Title:       "i18n:plugin_sys_empty_trash",
+					Message:     "i18n:plugin_sys_empty_trash_warning",
+					Destructive: true,
+				}).Confirmed {
+					return
+				}
 				r.runSystemAction(ctx, "empty_trash", runEmptyTrashCommand)
+			},
+		},
+		{
+			ID:                     "restart_wox",
+			Title:                  "i18n:plugin_sys_restart_wox",
+			Icon:                   icons.Get(icons.ControlRefresh),
+			Aliases:                []string{"restart wox", "relaunch wox", "重启 Wox", "重新启动 Wox"},
+			PreventHideAfterAction: true,
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if err := ui.GetUIManager().RestartApp(ctx); err != nil {
+					util.GetLogger().Error(ctx, fmt.Sprintf("failed to restart Wox: %s", diagnostic.ErrorKind(err)))
+					r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(r.api.GetTranslation(ctx, "plugin_sys_restart_wox_failed"), err.Error())})
+					return
+				}
 			},
 		},
 		{
 			ID:      "quit_wox",
 			Title:   "i18n:plugin_sys_quit_wox",
-			Icon:    common.ExitIcon,
+			Icon:    icons.Get(icons.ActionExit),
 			Aliases: []string{"exit wox", "quit", "退出", "退出 wox"},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				ui.GetUIManager().ExitApp(ctx)
@@ -170,51 +201,57 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:                     "shutdown_computer",
 			Title:                  "i18n:plugin_sys_shutdown_computer",
-			Icon:                   common.ExitIcon,
+			Icon:                   icons.Get(icons.SysShutdown),
 			Aliases:                []string{"shutdown", "shut down", "power off", "关机", "关闭电脑"},
 			PreventHideAfterAction: true,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				r.handleConfirmedSystemCommand(ctx, actionContext, "shutdown_computer")
-			},
+			Action:                 r.powerCommandAction("shutdown_computer", runShutdownCommand),
 		},
 		{
 			ID:                     "restart_computer",
 			Title:                  "i18n:plugin_sys_restart_computer",
-			Icon:                   common.UpdateIcon,
+			Icon:                   icons.Get(icons.ActionUpdate),
 			Aliases:                []string{"restart", "reboot", "重启", "重启电脑"},
 			PreventHideAfterAction: true,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				r.handleConfirmedSystemCommand(ctx, actionContext, "restart_computer")
-			},
+			Action:                 r.powerCommandAction("restart_computer", runRestartCommand),
 		},
 		{
 			ID:                     "open_wox_settings",
 			Title:                  "i18n:plugin_sys_open_wox_settings",
 			PreventHideAfterAction: true,
-			Icon:                   common.WoxIcon,
+			Icon:                   icons.Get(icons.BrandWox),
 			Aliases:                []string{"settings", "wox settings", "打开设置", "wox 设置"},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.DefaultSettingWindowContext)
 			},
 		},
 		{
+			ID:                     "open_widget_settings",
+			Title:                  "i18n:plugin_sys_open_widget_settings",
+			PreventHideAfterAction: true,
+			Icon:                   icons.Get(icons.SysWidgets),
+			Aliases:                []string{"widgets", "widget settings", "manage widgets", "homepage widgets", "小组件", "小组件设置", "管理小组件", "首页小组件"},
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/general/widgets"})
+			},
+		},
+		{
 			ID:         "copy_wox_version",
 			Title:      "i18n:plugin_sys_copy_wox_version",
 			SubTitle:   updater.CURRENT_VERSION,
-			Icon:       common.CopyIcon,
+			Icon:       icons.Get(icons.ActionCopy),
 			Aliases:    []string{"version", "copy version", "复制版本", "wox version"},
 			ActionName: "i18n:plugin_sys_copy",
-			ActionIcon: common.CopyIcon,
+			ActionIcon: icons.Get(icons.ActionCopy),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				if err := clipboard.WriteText(updater.CURRENT_VERSION); err != nil {
-					r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy Wox version: %s", err.Error()))
+					r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy Wox version: %s", diagnostic.ErrorKind(err)))
 				}
 			},
 		},
 		{
 			ID:          "open_system_settings",
 			Title:       "i18n:plugin_sys_open_system_settings",
-			Icon:        common.SettingIcon,
+			Icon:        icons.Get(icons.ActionSettings),
 			Aliases:     []string{"system settings", "settings app", "control panel", "打开系统设置", "系统设置"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isOpenSystemSettingsCommandAvailable,
@@ -224,9 +261,10 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		},
 		{
 			ID:               "set-volume",
+			QueryHint:        &common.QueryHint{Elements: []common.QueryElement{{Id: "volume", Kind: common.QueryElementArgument, Placeholder: "i18n:plugin_sys_set_volume_placeholder", Required: true}}},
 			Title:            "i18n:plugin_sys_set_volume",
 			SubTitle:         "i18n:plugin_sys_set_volume_subtitle",
-			Icon:             sysVolumeIcon,
+			Icon:             icons.Get(icons.SysVolume),
 			Aliases:          setVolumeAliases,
 			SupportedOS:      []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable:      isVolumeCommandAvailable,
@@ -235,7 +273,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				percent, ok := parseVolumeContext(actionContext.ContextData)
 				if !ok {
-					r.api.Notify(ctx, "i18n:plugin_sys_set_volume_invalid")
+					r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_sys_set_volume_invalid"})
 					return
 				}
 				r.runSystemAction(ctx, "set-volume", func() (*exec.Cmd, error) {
@@ -251,7 +289,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "volume-up",
 			Title:       "i18n:plugin_sys_volume_up",
-			Icon:        sysVolumeUpIcon,
+			Icon:        icons.Get(icons.SysVolumeUp),
 			Aliases:     []string{"turn volume up", "volume up", "increase volume", "音量加", "调高音量"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isVolumeCommandAvailable,
@@ -262,7 +300,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "volume-down",
 			Title:       "i18n:plugin_sys_volume_down",
-			Icon:        sysVolumeDownIcon,
+			Icon:        icons.Get(icons.SysVolumeDown),
 			Aliases:     []string{"turn volume down", "volume down", "decrease volume", "音量减", "调低音量"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isVolumeCommandAvailable,
@@ -273,7 +311,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "toggle-mute",
 			Title:       "i18n:plugin_sys_toggle_mute",
-			Icon:        sysMuteIcon,
+			Icon:        icons.Get(icons.SysMute),
 			Aliases:     []string{"mute", "toggle mute", "unmute", "静音", "切换静音"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isVolumeCommandAvailable,
@@ -284,19 +322,27 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:                     "sleep",
 			Title:                  "i18n:plugin_sys_sleep",
-			Icon:                   sysSleepIcon,
+			Icon:                   icons.Get(icons.SysSleep),
 			Aliases:                []string{"sleep computer", "suspend", "睡眠", "电脑睡眠"},
 			SupportedOS:            []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable:            isSleepCommandAvailable,
 			PreventHideAfterAction: true,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				r.handleConfirmedSystemCommand(ctx, actionContext, "sleep")
-			},
+			Action:                 r.powerCommandAction("sleep", runSleepCommand),
+		},
+		{
+			ID:                     "hibernate",
+			Title:                  "i18n:plugin_sys_hibernate",
+			Icon:                   icons.Get(icons.SysHibernate),
+			Aliases:                []string{"hibernate", "hibernate computer", "休眠", "电脑休眠"},
+			SupportedOS:            []string{util.PlatformWindows, util.PlatformLinux},
+			IsAvailable:            isHibernateCommandAvailable,
+			PreventHideAfterAction: true,
+			Action:                 r.powerCommandAction("hibernate", runHibernateCommand),
 		},
 		{
 			ID:          "sleep-displays",
 			Title:       "i18n:plugin_sys_sleep_displays",
-			Icon:        sysDisplaySleepIcon,
+			Icon:        icons.Get(icons.SysDisplaySleep),
 			Aliases:     []string{"sleep displays", "turn off display", "monitor off", "关闭显示器", "显示器睡眠"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isSleepDisplaysCommandAvailable,
@@ -307,41 +353,49 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:                     "log-out",
 			Title:                  "i18n:plugin_sys_log_out",
-			Icon:                   sysLogoutIcon,
+			Icon:                   icons.Get(icons.SysLogout),
 			Aliases:                []string{"logout", "sign out", "log out", "注销", "登出"},
 			SupportedOS:            []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable:            isLogoutCommandAvailable,
 			PreventHideAfterAction: true,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				r.handleConfirmedSystemCommand(ctx, actionContext, "log-out")
-			},
+			Action:                 r.powerCommandAction("log-out", runLogoutCommand),
 		},
 		{
 			ID:          "eject-all-disks",
 			Title:       "i18n:plugin_sys_eject_all_disks",
-			Icon:        sysEjectIcon,
+			Icon:        icons.Get(icons.SysEject),
 			Aliases:     []string{"eject disks", "eject all", "弹出磁盘", "弹出所有磁盘"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS},
 			IsAvailable: isEjectAllDisksCommandAvailable,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if !r.api.Confirm(ctx, plugin.ConfirmOption{
+					Title:   "i18n:plugin_sys_eject_all_disks",
+					Message: "i18n:plugin_sys_eject_all_disks_warning",
+				}).Confirmed {
+					return
+				}
 				r.runSystemAction(ctx, "eject-all-disks", runEjectAllDisksCommand)
 			},
 		},
 		{
 			ID:          "show-desktop",
 			Title:       "i18n:plugin_sys_show_desktop",
-			Icon:        sysDesktopIcon,
+			Icon:        icons.Get(icons.SysDesktop),
 			Aliases:     []string{"desktop", "show desktop", "显示桌面"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isShowDesktopCommandAvailable,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				// Hide before triggering Show Desktop so launcher focus handoff does not cancel it.
+				if r.api != nil {
+					r.api.HideApp(ctx)
+				}
 				r.runSystemAction(ctx, "show-desktop", runShowDesktopCommand)
 			},
 		},
 		{
 			ID:          "show-task-view",
 			Title:       "i18n:plugin_sys_show_task_view",
-			Icon:        sysDesktopIcon,
+			Icon:        icons.Get(icons.SysDesktop),
 			Aliases:     []string{"task view", "window switcher", "virtual desktop", "virtual desktops", "desktops", "任务视图", "虚拟桌面", "窗口选择", "窗口切换"},
 			SupportedOS: []string{util.PlatformWindows},
 			IsAvailable: isShowTaskViewCommandAvailable,
@@ -352,7 +406,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "show-screen-saver",
 			Title:       "i18n:plugin_sys_show_screen_saver",
-			Icon:        sysScreenSaverIcon,
+			Icon:        icons.Get(icons.SysScreenSaver),
 			Aliases:     []string{"screen saver", "screensaver", "显示屏保", "屏幕保护"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isShowScreenSaverCommandAvailable,
@@ -363,18 +417,25 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "quit-all-applications",
 			Title:       "i18n:plugin_sys_quit_all_applications",
-			Icon:        sysQuitAppsIcon,
+			Icon:        icons.Get(icons.SysQuitApps),
 			Aliases:     []string{"quit all apps", "close all apps", "退出所有应用", "关闭所有应用"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS},
 			IsAvailable: isQuitAllApplicationsCommandAvailable,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if !r.api.Confirm(ctx, plugin.ConfirmOption{
+					Title:       "i18n:plugin_sys_quit_all_applications",
+					Message:     "i18n:plugin_sys_quit_all_applications_warning",
+					Destructive: true,
+				}).Confirmed {
+					return
+				}
 				r.runSystemAction(ctx, "quit-all-applications", runQuitAllApplicationsCommand)
 			},
 		},
 		{
 			ID:          "hide-all-apps-except-frontmost",
 			Title:       "i18n:plugin_sys_hide_all_apps_except_frontmost",
-			Icon:        sysHideAppsIcon,
+			Icon:        icons.Get(icons.SysHideApps),
 			Aliases:     []string{"hide all apps", "hide others", "隐藏其他应用", "只显示当前应用"},
 			SupportedOS: []string{util.PlatformMacOS},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -384,7 +445,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "unhide-all-hidden-apps",
 			Title:       "i18n:plugin_sys_unhide_all_hidden_apps",
-			Icon:        sysUnhideAppsIcon,
+			Icon:        icons.Get(icons.SysUnhideApps),
 			Aliases:     []string{"unhide all apps", "show hidden apps", "取消隐藏应用", "显示隐藏应用"},
 			SupportedOS: []string{util.PlatformMacOS},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -394,7 +455,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "toggle-system-appearance",
 			Title:       "i18n:plugin_sys_toggle_system_appearance",
-			Icon:        sysAppearanceIcon,
+			Icon:        icons.Get(icons.SysAppearance),
 			Aliases:     []string{"toggle appearance", "dark mode", "light mode", "切换外观", "深色模式", "浅色模式"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isToggleSystemAppearanceCommandAvailable,
@@ -405,7 +466,7 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 		{
 			ID:          "toggle-hidden-files",
 			Title:       "i18n:plugin_sys_toggle_hidden_files",
-			Icon:        sysHiddenFilesIcon,
+			Icon:        icons.Get(icons.SysHiddenFiles),
 			Aliases:     []string{"hidden files", "show hidden files", "toggle hidden files", "隐藏文件", "显示隐藏文件"},
 			SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 			IsAvailable: isToggleHiddenFilesCommandAvailable,
@@ -420,6 +481,13 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 			Icon:     common.NewWoxImageEmoji("🗑️"),
 			Aliases:  []string{"clear cache", "cache", "清理缓存", "清除缓存"},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if !r.api.Confirm(ctx, plugin.ConfirmOption{
+					Title:       "i18n:plugin_sys_clear_all_cache",
+					Message:     "i18n:plugin_sys_clear_all_cache_subtitle",
+					Destructive: true,
+				}).Confirmed {
+					return
+				}
 				location := util.GetLocation()
 				cacheDirectory := location.GetCacheDirectory()
 
@@ -427,8 +495,8 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 				if _, err := os.Stat(cacheDirectory); err == nil {
 					removeErr := os.RemoveAll(cacheDirectory)
 					if removeErr != nil {
-						r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to remove cache directory: %s", removeErr.Error()))
-						r.api.Notify(ctx, "i18n:plugin_sys_clear_cache_failed")
+						r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to remove cache directory: %s", diagnostic.ErrorKind(removeErr)))
+						r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_sys_clear_cache_failed"})
 						return
 					}
 
@@ -437,20 +505,45 @@ func (r *SysPlugin) buildCommands() []SysCommand {
 					common.ClearConvertIconPathExistenceCache()
 
 					r.api.Log(ctx, plugin.LogLevelInfo, "cache directory cleared successfully")
-					r.api.Notify(ctx, "i18n:plugin_sys_clear_cache_success")
+					r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_sys_clear_cache_success"})
 				}
 			},
 		},
 	}
+
+	for _, meta := range wrapped.RegisteredEditions() {
+		editionMeta := meta
+		commands = append(commands, SysCommand{
+			ID:                     editionMeta.CommandID,
+			Title:                  editionMeta.TitleI18nKey,
+			SubTitle:               editionMeta.SubTitleI18nKey,
+			Icon:                   icons.Get(icons.SysWrapped),
+			Aliases:                editionMeta.Aliases,
+			PreventHideAfterAction: true,
+			IsAvailable: func() bool {
+				return editionMeta.IsAvailableAt(wrappedNow())
+			},
+			Action: func(ctx context.Context, _ plugin.ActionContext) {
+				plugin.GetPluginManager().GetUI().OpenWrappedWindow(ctx, editionMeta.Year)
+			},
+		})
+	}
+	return commands
 }
 
 func (r *SysPlugin) buildDevCommands() []SysCommand {
 	return []SysCommand{
 		{
+			ID: "woxview_showcase", Title: "i18n:plugin_sys_woxview_showcase",
+			SubTitle: "i18n:plugin_sys_woxview_showcase_subtitle", Icon: icons.Get(icons.ActionCPUProfile),
+			Aliases: []string{"woxview", "woxview demo", "woxview showcase"},
+			Action:  func(ctx context.Context, _ plugin.ActionContext) { r.showWoxViewShowcase(ctx) },
+		},
+		{
 			ID:       "open_onboarding",
 			Title:    "Open onboarding",
 			SubTitle: "Open the first-run onboarding window",
-			Icon:     sysOnboardingIcon,
+			Icon:     icons.Get(icons.SysOnboarding),
 			Aliases:  []string{"onboarding", "open onboarding", "first run", "setup guide", "引导", "打开引导"},
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				plugin.GetPluginManager().GetUI().OpenOnboardingWindow(ctx)
@@ -460,7 +553,7 @@ func (r *SysPlugin) buildDevCommands() []SysCommand {
 			ID:                     "toggle_recording_mode",
 			Title:                  "Toggle recording mode",
 			SubTitle:               "Use a normal launcher window level so screen recording tools can capture Wox",
-			Icon:                   common.WoxIcon,
+			Icon:                   icons.Get(icons.BrandWox),
 			Aliases:                []string{"recording mode", "screen recording", "capture wox"},
 			SupportedOS:            []string{util.PlatformMacOS},
 			PreventHideAfterAction: true,
@@ -485,7 +578,7 @@ func (r *SysPlugin) buildDevCommands() []SysCommand {
 			ID:                     "toggle_repaint_debug",
 			Title:                  "Toggle repaint highlights",
 			SubTitle:               "Show rainbow outlines around repainted regions",
-			Icon:                   common.CPUProfileIcon,
+			Icon:                   icons.Get(icons.ActionCPUProfile),
 			Aliases:                []string{"highlight repaints", "repaint debug", "rainbow repaint", "partial refresh", "damage debug", "局部刷新", "重绘调试"},
 			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -503,35 +596,36 @@ func (r *SysPlugin) buildDevCommands() []SysCommand {
 		},
 		{
 			Title: "test notification long",
-			Icon:  common.CPUProfileIcon,
+			Icon:  icons.Get(icons.ActionCPUProfile),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				img, _ := common.WoxIcon.ToImage()
-				notifier.Notify(img, "This is a very long notification message to test the notification system in Wox.\n"+
-					"If you see this message, the notification system is working properly.\n"+
-					"You can customize the duration, appearance, and behavior of notifications as needed.\n"+
-					"Enjoy using Wox!\n"+time.Now().String())
+				img, _ := icons.Get(icons.BrandWox).ToImage()
+				notifier.ShowToastAsync(ctx, notifier.Toast{Icon: img, Message: "This is a very long notification message to test the notification system in Wox.\n" +
+					"If you see this message, the notification system is working properly.\n" +
+					"You can customize the duration, appearance, and behavior of notifications as needed.\n" +
+					"Enjoy using Wox!\n" + time.Now().String()})
 			},
 		},
 
 		{
 			Title: "test notification short",
-			Icon:  common.CPUProfileIcon,
+			Icon:  icons.Get(icons.ActionCPUProfile),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				img, _ := common.WoxIcon.ToImage()
-				notifier.Notify(img, `This is a very short notification.`+time.Now().String())
+				img, _ := icons.Get(icons.BrandWox).ToImage()
+				notifier.ShowToastAsync(ctx, notifier.Toast{Icon: img, Message: `This is a very short notification.` + time.Now().String()})
 			},
 		},
 
 		{
 			Title: "test attention",
-			Icon:  sysAttentionIcon,
+			Icon:  icons.Get(icons.SysAttention),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				now := time.Now().Format(time.RFC3339)
+				attentionIcon := icons.Get(icons.SysAttention)
 				r.api.PushAttention(ctx, plugin.PushAttentionRequest{
 					Key:         "sys_test_attention",
 					Title:       "Test attention " + now,
 					Description: "This is a persistent attention item pushed from the system test command.",
-					Icon:        &sysAttentionIcon,
+					Icon:        &attentionIcon,
 					Action: &plugin.AttentionAction{
 						Type:  plugin.AttentionActionTypeChangeQuery,
 						Query: "attention ",
@@ -541,16 +635,44 @@ func (r *SysPlugin) buildDevCommands() []SysCommand {
 		},
 
 		{
+			ID:                     "test_toolbar_actions",
+			Title:                  "i18n:plugin_sys_test_toolbar_actions",
+			SubTitle:               "i18n:plugin_sys_test_toolbar_actions_subtitle",
+			Icon:                   icons.Get(icons.ActionCPUProfile),
+			Aliases:                []string{"debug toolbar", "test toolbar actions", "toolbar message"},
+			PreventHideAfterAction: true,
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				manager := plugin.GetPluginManager()
+				if instance := manager.GetPluginInstanceById(common.SysPluginID); instance != nil {
+					manager.ShowSessionToolbarMsg(ctx, instance, plugin.ToolbarMsg{
+						Id: "sys-test-toolbar-actions", Title: r.api.GetTranslation(ctx, "plugin_sys_test_toolbar_message"), Icon: sysIcon, IsPersist: true,
+						Actions: []plugin.ToolbarMsgAction{
+							{Id: "first", Name: "i18n:plugin_sys_test_toolbar_first", Hotkey: util.PrimaryHotkey("shift+1"), PreventHideAfterAction: true, Action: func(ctx context.Context, _ plugin.ToolbarMsgActionContext) {
+								r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_sys_test_toolbar_first"})
+							}},
+							{Id: "second", Name: "i18n:plugin_sys_test_toolbar_second", Hotkey: util.PrimaryHotkey("shift+2"), PreventHideAfterAction: true, Action: func(ctx context.Context, _ plugin.ToolbarMsgActionContext) {
+								r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:plugin_sys_test_toolbar_second"})
+							}},
+							{Id: "clear", Name: "i18n:plugin_sys_test_toolbar_clear", Icon: icons.Get(icons.ActionDelete), PreventHideAfterAction: true, Action: func(ctx context.Context, _ plugin.ToolbarMsgActionContext) {
+								manager.ClearToolbarMsg(ctx, instance, "sys-test-toolbar-actions")
+							}},
+						},
+					})
+				}
+			},
+		},
+
+		{
 			ID:                     "test_toolbar_progress",
 			Title:                  "test toolbar progress",
 			SubTitle:               "Preview indeterminate and determinate toolbar progress",
-			Icon:                   common.CPUProfileIcon,
+			Icon:                   icons.Get(icons.ActionCPUProfile),
 			Aliases:                []string{"toolbar progress", "progress animation", "loading animation"},
 			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				toolbarMsgId := uuid.New().String()
 				toolbarUI := plugin.GetPluginManager().GetUI()
-				// Global sys results do not own the wildcard query, so the dev preview targets the action's session directly.
+				// The development preview targets the originating session directly.
 				toolbarUI.ShowToolbarMsg(ctx, plugin.ToolbarMsgUI{
 					Id:            toolbarMsgId,
 					Title:         "Testing indeterminate toolbar progress",
@@ -580,49 +702,26 @@ func (r *SysPlugin) buildDevCommands() []SysCommand {
 		{
 			ID:    "cpu_profiling",
 			Title: "i18n:plugin_sys_performance_cpu_profiling",
-			Icon:  common.CPUProfileIcon,
+			Icon:  icons.Get(icons.ActionCPUProfile),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				cpuProfPath := path.Join(util.GetLocation().GetWoxDataDirectory(), "cpu.prof")
 				f, err := os.Create(cpuProfPath)
 				if err != nil {
-					util.GetLogger().Info(ctx, "failed to create cpu profile file: "+err.Error())
+					util.GetLogger().Info(ctx, "failed to create cpu profile file: "+diagnostic.ErrorKind(err))
 					return
 				}
 
 				util.GetLogger().Info(ctx, "start cpu profile")
 				profileErr := pprof.StartCPUProfile(f)
 				if profileErr != nil {
-					util.GetLogger().Info(ctx, "failed to start cpu profile: "+profileErr.Error())
+					util.GetLogger().Info(ctx, "failed to start cpu profile: "+diagnostic.ErrorKind(profileErr))
 					return
 				}
 
 				time.AfterFunc(30*time.Second, func() {
 					pprof.StopCPUProfile()
-					util.GetLogger().Info(ctx, "cpu profile saved to "+cpuProfPath)
+					util.GetLogger().Info(ctx, "cpu profile saved")
 				})
-			},
-		},
-
-		{
-			ID:    "memory_profiling",
-			Title: "i18n:plugin_sys_performance_memory_profiling",
-			Icon:  common.CPUProfileIcon,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				memoryProfPath := path.Join(util.GetLocation().GetWoxDataDirectory(), "memory.prof")
-				f, err := os.Create(memoryProfPath)
-				if err != nil {
-					util.GetLogger().Info(ctx, "failed to create memory profile file: "+err.Error())
-					return
-				}
-
-				util.GetLogger().Info(ctx, "start memory profile")
-				profileErr := pprof.WriteHeapProfile(f)
-				if profileErr != nil {
-					util.GetLogger().Info(ctx, "failed to start memory profile: "+profileErr.Error())
-					return
-				}
-
-				util.GetLogger().Info(ctx, "memory profile saved to "+memoryProfPath)
 			},
 		},
 	}
@@ -632,7 +731,7 @@ func (r *SysPlugin) fixedVolumeCommand(percent int) SysCommand {
 	return SysCommand{
 		ID:          fmt.Sprintf("set-volume-%d", percent),
 		Title:       fmt.Sprintf("i18n:plugin_sys_set_volume_%d", percent),
-		Icon:        sysVolumeIcon,
+		Icon:        icons.Get(icons.SysVolume),
 		Aliases:     []string{fmt.Sprintf("set volume %d", percent), fmt.Sprintf("volume %d", percent), fmt.Sprintf("音量 %d", percent), fmt.Sprintf("设置音量 %d", percent)},
 		SupportedOS: []string{util.PlatformWindows, util.PlatformMacOS, util.PlatformLinux},
 		IsAvailable: isVolumeCommandAvailable,
@@ -645,6 +744,26 @@ func (r *SysPlugin) fixedVolumeCommand(percent int) SysCommand {
 }
 
 func (r *SysPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
+	r.commandsMu.RLock()
+	defer r.commandsMu.RUnlock()
+	if r.omarchyGuards != nil {
+		r.omarchyGuards.refreshIfStale(ctx)
+	}
+	if query.QueryHint != nil {
+		command, ok := r.findCommand("set-volume")
+		if !ok || !r.isCommandAvailable(command) {
+			return plugin.QueryResponse{}
+		}
+		result := r.buildCommandResult(ctx, query, command, 1000)
+		value := query.QueryHint.Argument("volume")
+		if _, valid := parseVolumePercent(value); !valid {
+			result.Actions = nil
+			if value != "" {
+				result.SubTitle = "i18n:plugin_sys_set_volume_invalid"
+			}
+		}
+		return plugin.NewQueryResponse([]plugin.QueryResult{result})
+	}
 	if query.Command != "" {
 		if command, ok := r.findCommand(query.Command); ok {
 			return plugin.NewQueryResponse([]plugin.QueryResult{r.buildCommandResult(ctx, query, command, 1000)})
@@ -685,20 +804,22 @@ func (r *SysPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 		matchScore := matchResult.Score
 		isTriggerKeywordMatch := slices.Contains(instance.GetTriggerKeywords(), query.Search)
 		if isNameMatch || isTriggerKeywordMatch {
-			pluginIcon := common.SettingIcon
+			pluginIcon := icons.Get(icons.ActionSettings)
 			iconImg, parseErr := common.ParseWoxImage(instance.Metadata.Icon)
 			if parseErr == nil {
 				pluginIcon = common.ConvertRelativePathToAbsolutePath(ctx, iconImg, instance.PluginDirectory)
 			}
 
 			results = append(results, plugin.QueryResult{
-				Title: title,
-				Score: matchScore,
-				Icon:  pluginIcon,
+				Title:       title,
+				IdentityKey: "plugin-settings:" + instance.Metadata.Id,
+				Score:       matchScore,
+				Icon:        pluginIcon,
+				Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"pluginSettingsId": instance.Metadata.Id}},
 				Actions: []plugin.QueryResultAction{
 					{
 						Name: "i18n:plugin_sys_execute",
-						Icon: common.ExecuteRunIcon,
+						Icon: icons.Get(icons.ActionExecute),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{
 								Path:  "/plugin/setting",
@@ -714,7 +835,6 @@ func (r *SysPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 	pluginSettingMatchUs := time.Since(pluginSettingMatchStart).Microseconds()
 	if tracker := timetracking.New("sys_query"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
-		tracker.SetString("search", query.Search)
 		tracker.SetBool("usePinyin", usePinyin)
 		tracker.SetInt("commandCount", len(r.commands))
 		tracker.SetInt("pluginCount", len(pluginInstances))
@@ -765,6 +885,9 @@ func (r *SysPlugin) commandMatches(command SysCommand, search string, candidates
 	}
 
 	if search == "" {
+		if command.SkipEmptyQuery {
+			return false, 0
+		}
 		return true, 100
 	}
 
@@ -780,6 +903,14 @@ func (r *SysPlugin) commandMatches(command SysCommand, search string, candidates
 		return true, bestScore
 	}
 	return false, 0
+}
+
+// ReleasePreparedSearchText drops precomputed system-command text after a long hide.
+// The next query rebuilds it for the current language.
+func (r *SysPlugin) ReleasePreparedSearchText() {
+	r.commandSearchIndexMu.Lock()
+	r.commandSearchIndexes = nil
+	r.commandSearchIndexMu.Unlock()
 }
 
 // getCommandSearchIndex prepares static command candidates once per UI language.
@@ -850,18 +981,70 @@ func (r *SysPlugin) buildCommandResult(ctx context.Context, query plugin.Query, 
 	}
 
 	return plugin.QueryResult{
-		Title:    title,
-		SubTitle: subtitle,
-		Score:    score,
-		Icon:     command.Icon,
-		Actions:  []plugin.QueryResultAction{r.buildCommandAction(command, contextData)},
+		Title:       title,
+		SubTitle:    subtitle,
+		IdentityKey: sysCommandIdentityKey(command, contextData),
+		Score:       score,
+		Icon:        command.Icon,
+		Actions:     []plugin.QueryResultAction{r.buildCommandAction(command, contextData)},
+		Restore:     &plugin.QueryResultRestore{Data: contextData},
 	}
 }
 
-func (r *SysPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData) (*plugin.QueryResult, error) {
-	commandID := mruData.ContextData["commandId"]
+// sysCommandIdentityKey keeps a system command stable across translated titles.
+// Set Volume includes the entered percent so each volume is its own result.
+func sysCommandIdentityKey(command SysCommand, contextData common.ContextData) string {
+	id := strings.TrimSpace(command.ID)
+	if id == "" {
+		return ""
+	}
+	if id == "set-volume" {
+		if volume := strings.TrimSpace(contextData[sysCommandVolumeContextKey]); volume != "" {
+			return id + ":" + volume
+		}
+	}
+	return id
+}
+
+// RestoreQueryResult rebuilds a system command or plugin-settings shortcut from saved restore data.
+func (r *SysPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	if pluginSettingsID := strings.TrimSpace(request.Data["pluginSettingsId"]); pluginSettingsID != "" {
+		for _, instance := range plugin.GetPluginManager().GetPluginInstances() {
+			if instance.Metadata.Id == pluginSettingsID {
+				pluginIcon := icons.Get(icons.ActionSettings)
+				if iconImg, parseErr := common.ParseWoxImage(instance.Metadata.Icon); parseErr == nil {
+					pluginIcon = common.ConvertRelativePathToAbsolutePath(ctx, iconImg, instance.PluginDirectory)
+				}
+				title := fmt.Sprintf(r.api.GetTranslation(ctx, "plugin_sys_open_plugin_settings"), instance.GetName(ctx))
+				return &plugin.QueryResult{
+					Title:       title,
+					IdentityKey: "plugin-settings:" + instance.Metadata.Id,
+					Icon:        pluginIcon,
+					Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"pluginSettingsId": instance.Metadata.Id}},
+					Actions: []plugin.QueryResultAction{
+						{
+							Name: "i18n:plugin_sys_execute",
+							Icon: icons.Get(icons.ActionExecute),
+							Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+								plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{
+									Path:  "/plugin/setting",
+									Param: instance.Metadata.Id,
+								})
+							},
+							PreventHideAfterAction: true,
+						},
+					},
+				}, nil
+			}
+		}
+		return nil, fmt.Errorf("plugin settings target no longer exists: %s", pluginSettingsID)
+	}
+
+	r.commandsMu.RLock()
+	defer r.commandsMu.RUnlock()
+	commandID := request.Data["commandId"]
 	if commandID == "" {
-		return nil, fmt.Errorf("empty commandId in context data")
+		return nil, fmt.Errorf("empty commandId in restore data")
 	}
 
 	// Find the command by ID
@@ -881,10 +1064,12 @@ func (r *SysPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData
 	}
 
 	result := &plugin.QueryResult{
-		Title:    foundCommand.Title,
-		SubTitle: foundCommand.SubTitle,
-		Icon:     foundCommand.Icon,
-		Actions:  []plugin.QueryResultAction{r.buildCommandAction(*foundCommand, mruData.ContextData)},
+		Title:       foundCommand.Title,
+		SubTitle:    foundCommand.SubTitle,
+		IdentityKey: sysCommandIdentityKey(*foundCommand, request.Data),
+		Icon:        foundCommand.Icon,
+		Actions:     []plugin.QueryResultAction{r.buildCommandAction(*foundCommand, request.Data)},
+		Restore:     &plugin.QueryResultRestore{Data: request.Data},
 	}
 
 	return result, nil
@@ -895,11 +1080,13 @@ func (r *SysPlugin) buildCommandAction(command SysCommand, contextData common.Co
 		if _, valid := parseVolumeContext(contextData); !valid {
 			return plugin.QueryResultAction{
 				Name:                   command.Title,
-				Icon:                   command.Icon,
+				Icon:                   icons.Get(icons.ActionVolume),
 				PreventHideAfterAction: true,
 				ContextData:            contextData,
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-					r.api.ChangeQuery(ctx, common.PlainQuery{QueryType: plugin.QueryTypeInput, QueryText: "set volume "})
+					structure := command.QueryHint.Clone()
+					structure.Elements = append([]common.QueryElement{{Id: "command", Kind: common.QueryElementText, Text: "set volume "}}, structure.Elements...)
+					r.api.ChangeQuery(ctx, common.PlainQuery{QueryType: plugin.QueryTypeInput, QueryText: structure.PlainText(), QueryHint: structure})
 				},
 			}
 		}
@@ -911,7 +1098,7 @@ func (r *SysPlugin) buildCommandAction(command SysCommand, contextData common.Co
 	}
 	actionIcon := command.ActionIcon
 	if actionIcon.IsEmpty() {
-		actionIcon = common.ExecuteRunIcon
+		actionIcon = icons.Get(icons.ActionExecute)
 	}
 
 	return plugin.QueryResultAction{
@@ -923,40 +1110,18 @@ func (r *SysPlugin) buildCommandAction(command SysCommand, contextData common.Co
 	}
 }
 
-func (r *SysPlugin) handleConfirmedSystemCommand(ctx context.Context, actionContext plugin.ActionContext, commandID string) {
-	if actionContext.ContextData[sysCommandConfirmedContextKey] == "true" {
-		r.executeConfirmedSystemCommand(ctx, commandID)
-		return
-	}
-
-	updatable := r.api.GetUpdatableResult(ctx, actionContext.ResultId)
-	if updatable == nil {
-		return
-	}
-
-	titleKey, subtitleKey := r.getSystemPowerConfirmationText(commandID)
-	updatedTitle := titleKey
-	updatedSubtitle := subtitleKey
-	updatable.Title = &updatedTitle
-	updatable.SubTitle = &updatedSubtitle
-
-	if updatable.Actions != nil {
-		actions := *updatable.Actions
-		for i := range actions {
-			if actions[i].Id != actionContext.ResultActionId {
-				continue
-			}
-			if actions[i].ContextData == nil {
-				actions[i].ContextData = common.ContextData{}
-			}
-			actions[i].ContextData[sysCommandIDContextKey] = commandID
-			actions[i].ContextData[sysCommandConfirmedContextKey] = "true"
-			actions[i].PreventHideAfterAction = true
+// Ask on every invocation, including commands restored from a shortcut or homepage.
+func (r *SysPlugin) powerCommandAction(commandID string, run func() (*exec.Cmd, error)) func(context.Context, plugin.ActionContext) {
+	return func(ctx context.Context, _ plugin.ActionContext) {
+		title, message := r.getSystemPowerConfirmationText(commandID)
+		if r.api.Confirm(ctx, plugin.ConfirmOption{
+			Title:       title,
+			Message:     message,
+			Destructive: commandID != "sleep" && commandID != "hibernate",
+		}).Confirmed {
+			r.executeConfirmedSystemCommand(ctx, commandID, run)
 		}
-		updatable.Actions = &actions
 	}
-
-	r.api.UpdateResult(ctx, *updatable)
 }
 
 func (r *SysPlugin) getSystemPowerConfirmationText(commandID string) (string, string) {
@@ -965,6 +1130,8 @@ func (r *SysPlugin) getSystemPowerConfirmationText(commandID string) (string, st
 		return "i18n:plugin_sys_restart_confirm_title", "i18n:plugin_sys_restart_confirm_subtitle"
 	case "sleep":
 		return "i18n:plugin_sys_sleep_confirm_title", "i18n:plugin_sys_sleep_confirm_subtitle"
+	case "hibernate":
+		return "i18n:plugin_sys_hibernate_confirm_title", "i18n:plugin_sys_hibernate_confirm_subtitle"
 	case "log-out":
 		return "i18n:plugin_sys_log_out_confirm_title", "i18n:plugin_sys_log_out_confirm_subtitle"
 	default:
@@ -972,44 +1139,57 @@ func (r *SysPlugin) getSystemPowerConfirmationText(commandID string) (string, st
 	}
 }
 
-func (r *SysPlugin) executeConfirmedSystemCommand(ctx context.Context, commandID string) {
-	var err error
-
-	switch commandID {
-	case "restart_computer":
-		_, err = runRestartCommand()
-	case "sleep":
-		_, err = runSleepCommand()
-	case "log-out":
-		_, err = runLogoutCommand()
-	default:
-		_, err = runShutdownCommand()
-	}
-
+// executeConfirmedSystemCommand reports both launch errors and unsuccessful exits.
+func (r *SysPlugin) executeConfirmedSystemCommand(ctx context.Context, commandID string, run func() (*exec.Cmd, error)) {
+	cmd, err := run()
 	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to execute %s: %s", commandID, err.Error()))
-		r.api.Notify(ctx, err.Error())
+		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to execute %s: %s", commandID, diagnostic.ErrorKind(err)))
+		r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
 		return
+	}
+	if cmd != nil && cmd.Process != nil {
+		// The action context may expire before the machine resumes.
+		util.Go(context.Background(), "reap confirmed system command", func() {
+			if waitErr := cmd.Wait(); waitErr != nil {
+				r.api.Log(context.Background(), plugin.LogLevelError, fmt.Sprintf("failed to execute %s: %s", commandID, diagnostic.ErrorKind(waitErr)))
+				r.api.ShowToastMsg(context.Background(), plugin.ShowToastMsgOption{Message: waitErr.Error()})
+			}
+		})
 	}
 }
 
 func (r *SysPlugin) runSystemAction(ctx context.Context, commandID string, action func() (*exec.Cmd, error)) {
-	_, err := action()
+	cmd, err := action()
 	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to execute %s: %s", commandID, err.Error()))
-		r.api.Notify(ctx, err.Error())
+		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to execute %s: %s", commandID, diagnostic.ErrorKind(err)))
+		r.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
+		return
+	}
+	if cmd != nil && cmd.Process != nil {
+		// Reap fire-and-forget system actions (gio trash, pactl, systemctl, etc.) so they do not become zombies.
+		util.Go(context.Background(), "reap system action", func() {
+			_ = cmd.Wait()
+		})
 	}
 }
 
+// volumeQueryValue preserves legacy text parsing while keeping structured argument boundaries.
+func volumeQueryValue(query plugin.Query) string {
+	if query.QueryHint != nil {
+		return query.QueryHint.Argument("volume")
+	}
+	return query.Search
+}
+
 func buildSetVolumeContextData(query plugin.Query) common.ContextData {
-	if percent, ok := parseVolumePercent(query.Search); ok {
+	if percent, ok := parseVolumePercent(volumeQueryValue(query)); ok {
 		return common.ContextData{sysCommandVolumeContextKey: strconv.Itoa(percent)}
 	}
 	return common.ContextData{}
 }
 
 func buildSetVolumeTitle(ctx context.Context, query plugin.Query) string {
-	if percent, ok := parseVolumePercent(query.Search); ok {
+	if percent, ok := parseVolumePercent(volumeQueryValue(query)); ok {
 		return fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_sys_set_volume_to_percent"), percent)
 	}
 	return "i18n:plugin_sys_set_volume"

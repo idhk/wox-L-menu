@@ -1,4 +1,4 @@
-#include <ApplicationServices/ApplicationServices.h>
+#include "file_dialog_detect_darwin.h"
 #include <Cocoa/Cocoa.h>
 #include <ScriptingBridge/ScriptingBridge.h>
 #include <math.h>
@@ -129,6 +129,14 @@ char* getWindowNameByPid(int pid) {
 
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
         return copyApplicationName(app);
+    }
+}
+
+char* getProcessBundlePath(int pid) {
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        NSString *path = app.bundleURL.path ?: app.executableURL.path;
+        return path.length ? strdup(path.UTF8String) : NULL;
     }
 }
 
@@ -294,6 +302,48 @@ static BOOL getAXWindowId(AXUIElementRef window, CGWindowID *outWindowId) {
     return _AXUIElementGetWindow(window, outWindowId) == kAXErrorSuccess && *outWindowId != 0;
 }
 
+static AXUIElementRef copyMatchingSheetForWindowId(AXUIElementRef parentWindow, CGWindowID targetWindowId) {
+    if (!parentWindow || targetWindowId == 0) {
+        return NULL;
+    }
+
+    CFTypeRef sheetsValue = NULL;
+    if (AXUIElementCopyAttributeValue(parentWindow, CFSTR("AXSheets"), &sheetsValue) != kAXErrorSuccess || !sheetsValue) {
+        return NULL;
+    }
+
+    AXUIElementRef matchedSheet = NULL;
+    if (CFGetTypeID(sheetsValue) == CFArrayGetTypeID()) {
+        CFArrayRef sheets = (CFArrayRef)sheetsValue;
+        CFIndex sheetCount = CFArrayGetCount(sheets);
+        for (CFIndex i = 0; i < sheetCount; i++) {
+            AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(sheets, i);
+            if (!candidate || CFGetTypeID(candidate) != AXUIElementGetTypeID()) {
+                continue;
+            }
+            CGWindowID candidateId = 0;
+            if (getAXWindowId(candidate, &candidateId) && candidateId == targetWindowId) {
+                matchedSheet = (AXUIElementRef)CFRetain(candidate);
+                break;
+            }
+        }
+    }
+    CFRelease(sheetsValue);
+    return matchedSheet;
+}
+
+static AXUIElementRef copyMatchingWindowOrSheetForId(AXUIElementRef candidate, CGWindowID targetWindowId) {
+    if (!candidate || targetWindowId == 0) {
+        return NULL;
+    }
+
+    CGWindowID candidateId = 0;
+    if (getAXWindowId(candidate, &candidateId) && candidateId == targetWindowId) {
+        return (AXUIElementRef)CFRetain(candidate);
+    }
+    return copyMatchingSheetForWindowId(candidate, targetWindowId);
+}
+
 static AXUIElementRef copyWindowForId(pid_t pid, CGWindowID targetWindowId) {
     if (pid <= 0) {
         return NULL;
@@ -305,6 +355,21 @@ static AXUIElementRef copyWindowForId(pid_t pid, CGWindowID targetWindowId) {
     }
 
     AXUIElementRef matchedWindow = NULL;
+    if (targetWindowId != 0) {
+        // Focused file panels/sheets are often omitted from kAXWindowsAttribute on macOS.
+        CFTypeRef focusedValue = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &focusedValue) == kAXErrorSuccess && focusedValue) {
+            if (CFGetTypeID(focusedValue) == AXUIElementGetTypeID()) {
+                matchedWindow = copyMatchingWindowOrSheetForId((AXUIElementRef)focusedValue, targetWindowId);
+            }
+            CFRelease(focusedValue);
+        }
+        if (matchedWindow) {
+            CFRelease(app);
+            return matchedWindow;
+        }
+    }
+
     CFTypeRef windowsValue = NULL;
     CFIndex windowCount = 0;
     if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windowsValue) == kAXErrorSuccess && windowsValue && CFGetTypeID(windowsValue) == CFArrayGetTypeID()) {
@@ -313,12 +378,37 @@ static AXUIElementRef copyWindowForId(pid_t pid, CGWindowID targetWindowId) {
         if (targetWindowId != 0) {
             for (CFIndex i = 0; i < windowCount; i++) {
                 AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+                if (!candidate || CFGetTypeID(candidate) != AXUIElementGetTypeID()) {
+                    continue;
+                }
                 CGWindowID candidateId = 0;
                 if (getAXWindowId(candidate, &candidateId) && candidateId == targetWindowId) {
                     matchedWindow = (AXUIElementRef)CFRetain(candidate);
                     break;
                 }
             }
+            if (!matchedWindow) {
+                for (CFIndex i = 0; i < windowCount; i++) {
+                    AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+                    if (!candidate || CFGetTypeID(candidate) != AXUIElementGetTypeID()) {
+                        continue;
+                    }
+                    matchedWindow = copyMatchingSheetForWindowId(candidate, targetWindowId);
+                    if (matchedWindow) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!matchedWindow && targetWindowId != 0) {
+        CFTypeRef mainValue = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute, &mainValue) == kAXErrorSuccess && mainValue) {
+            if (CFGetTypeID(mainValue) == AXUIElementGetTypeID()) {
+                matchedWindow = copyMatchingWindowOrSheetForId((AXUIElementRef)mainValue, targetWindowId);
+            }
+            CFRelease(mainValue);
         }
     }
 
@@ -636,29 +726,69 @@ static AXUIElementRef copyWindowAfterFullScreenExit(pid_t pid, CGWindowID target
     return NULL;
 }
 
-char *getActiveWindowIdForManagement() {
-    @autoreleasepool {
+static CGWindowID getFocusedWindowID(pid_t expectedPID) {
+    // kAXFocusedWindowAttribute is supported on application AXUIElements rather than the system-wide element.
+    AXUIElementRef app = NULL;
+    if (expectedPID > 0) {
+        app = AXUIElementCreateApplication(expectedPID);
+    } else {
         AXUIElementRef systemWide = AXUIElementCreateSystemWide();
         if (!systemWide) {
-            return strdup("");
+            return 0;
         }
-
-        AXUIElementRef focusedWindow = NULL;
-        if (AXUIElementCopyAttributeValue(systemWide, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow) != kAXErrorSuccess || !focusedWindow) {
-            CFRelease(systemWide);
-            return strdup("");
-        }
-
-        CGWindowID windowId = 0;
-        BOOL ok = getAXWindowId(focusedWindow, &windowId);
-        CFRelease(focusedWindow);
+        AXError appStatus = AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute, (CFTypeRef *)&app);
         CFRelease(systemWide);
-        if (!ok) {
+        if (appStatus != kAXErrorSuccess) {
+            if (app) {
+                CFRelease(app);
+            }
+            return 0;
+        }
+    }
+    if (!app) {
+        return 0;
+    }
+
+    AXUIElementSetMessagingTimeout(app, 0.15f);
+    AXUIElementRef focusedWindow = NULL;
+    AXError status = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow);
+    CFRelease(app);
+    if (status != kAXErrorSuccess || !focusedWindow) {
+        return 0;
+    }
+
+    CGWindowID id = 0;
+    pid_t owner = 0;
+    if (expectedPID <= 0 || (AXUIElementGetPid(focusedWindow, &owner) == kAXErrorSuccess && owner == expectedPID)) {
+        getAXWindowId(focusedWindow, &id);
+    }
+    CFRelease(focusedWindow);
+    return id;
+}
+
+char *getActiveWindowIdForManagement() {
+    @autoreleasepool {
+        CGWindowID windowId = getFocusedWindowID(0);
+        if (!windowId) {
             return strdup("");
         }
 
         NSString *windowIdString = [NSString stringWithFormat:@"%u", windowId];
         return strdup([windowIdString UTF8String]);
+    }
+}
+
+int getActiveWindowIdentity(unsigned int *windowID, char **name) {
+    @autoreleasepool {
+        NSRunningApplication *activeApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!activeApp) {
+            return -1;
+        }
+        pid_t pid = activeApp.processIdentifier;
+        // An app switch between the two APIs must never pair one app's PID with another's window.
+        *windowID = AXIsProcessTrusted() ? getFocusedWindowID(pid) : 0;
+        *name = copyApplicationName(activeApp);
+        return pid;
     }
 }
 
@@ -837,10 +967,8 @@ int listManagedWindowsForIdentityForManagement(const char *identity, WoxManagedW
             AXError axError = kAXErrorSuccess;
             int axWindowCount = 0;
             int appendResult = appendManagedWindowsForPid([app processIdentifier], &windows, &count, &capacity, seenWindowIds, &axError, &axWindowCount);
-            [diagnostics addObject:[NSString stringWithFormat:@"pid=%d bundle=%@ name=%@ axError=%d axWindows=%d managed=%d",
+            [diagnostics addObject:[NSString stringWithFormat:@"pid=%d axError=%d axWindows=%d managed=%d",
                                                               [app processIdentifier],
-                                                              identifier ?: @"",
-                                                              name ?: @"",
                                                               axError,
                                                               axWindowCount,
                                                               count - countBefore]];
@@ -1038,76 +1166,112 @@ static BOOL isOpenSaveDialogWindowElement(AXUIElementRef windowElement) {
     return NO;
 }
 
-static BOOL elementMatchesRole(AXUIElementRef element, CFStringRef expectedRole) {
-    if (!element || !expectedRole) {
-        return NO;
+// Read a string attribute without transferring ownership to the caller.
+static NSString* getAXStringAttribute(AXUIElementRef element, CFStringRef attr) {
+    if (!element || !attr) {
+        return nil;
     }
 
-    CFTypeRef roleValue = NULL;
-    BOOL matched = NO;
-    if (AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &roleValue) == kAXErrorSuccess && roleValue) {
-        if (CFGetTypeID(roleValue) == CFStringGetTypeID() && CFStringCompare((CFStringRef)roleValue, expectedRole, 0) == kCFCompareEqualTo) {
-            matched = YES;
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attr, &value) != kAXErrorSuccess || !value) {
+        if (value) {
+            CFRelease(value);
         }
-        CFRelease(roleValue);
+        return nil;
     }
-    return matched;
+
+    NSString *result = nil;
+    if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        // Return an autoreleased Foundation copy because this file is built without ARC.
+        result = [NSString stringWithString:(__bridge NSString *)value];
+    }
+    CFRelease(value);
+    return result;
 }
 
-static BOOL elementOrDescendantMatchesRole(AXUIElementRef element, CFStringRef expectedRole, int depth) {
-    if (!element || !expectedRole || depth > 8) {
+// Copy an AX array attribute, rejecting non-CFArray values so CFArrayGetCount cannot trap.
+static CFArrayRef copyAXArrayAttribute(AXUIElementRef element, CFStringRef attr) {
+    if (!element || !attr) {
+        return NULL;
+    }
+
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attr, &value) != kAXErrorSuccess || !value) {
+        if (value) {
+            CFRelease(value);
+        }
+        return NULL;
+    }
+
+    if (CFGetTypeID(value) != CFArrayGetTypeID()) {
+        CFRelease(value);
+        return NULL;
+    }
+    return (CFArrayRef)value;
+}
+
+BOOL woxIsAppKitFilePanel(AXUIElementRef window) {
+    NSString *identifier = getAXStringAttribute(window, kAXIdentifierAttribute);
+    return [identifier isEqualToString:@"open-panel"] || [identifier isEqualToString:@"save-panel"];
+}
+
+static BOOL isFileListRole(NSString *role) {
+    return [role isEqualToString:@"AXOutline"] || [role isEqualToString:@"AXBrowser"] || [role isEqualToString:@"AXTable"];
+}
+
+// Inspect panel controls once. Asking AX for list children can materialize
+// thousands of file or process rows, none of which describe the panel itself.
+static BOOL visitFileDialogControls(AXUIElementRef element, int depth, BOOL (^visit)(AXUIElementRef, NSString *)) {
+    if (!element || depth > 8) {
         return NO;
     }
 
-    if (elementMatchesRole(element, expectedRole)) {
+    NSString *role = getAXStringAttribute(element, kAXRoleAttribute);
+    if (visit(element, role)) {
         return YES;
     }
-
-    CFArrayRef children = NULL;
-    AXError childrenErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children);
-    if (childrenErr != kAXErrorSuccess || !children) {
-        if (children) {
-            CFRelease(children);
-        }
+    if (depth == 8 || isFileListRole(role) || [role isEqualToString:@"AXList"] ||
+        [role isEqualToString:@"AXGrid"] || [role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXCell"]) {
         return NO;
     }
 
+    CFArrayRef children = copyAXArrayAttribute(element, kAXChildrenAttribute);
+    if (!children) {
+        return NO;
+    }
     BOOL found = NO;
-    CFIndex count = CFArrayGetCount(children);
-    for (CFIndex i = 0; i < count; i++) {
+    for (CFIndex i = 0; i < CFArrayGetCount(children); i++) {
         AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
-        if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
-            continue;
-        }
-        if (elementOrDescendantMatchesRole(child, expectedRole, depth + 1)) {
+        if (child && CFGetTypeID(child) == AXUIElementGetTypeID() && visitFileDialogControls(child, depth + 1, visit)) {
             found = YES;
             break;
         }
     }
-
     CFRelease(children);
     return found;
+}
+
+BOOL woxHasFilePickerControls(AXUIElementRef window, BOOL allowSearchField) {
+    __block BOOL hasFileList = NO;
+    __block BOOL hasInput = NO;
+    return visitFileDialogControls(window, 0, ^BOOL(AXUIElementRef element, NSString *role) {
+        if (isFileListRole(role)) {
+            hasFileList = YES;
+        } else if ([role isEqualToString:@"AXComboBox"]) {
+            hasInput = YES;
+        } else if (!hasInput && [role isEqualToString:@"AXTextField"]) {
+            hasInput = allowSearchField || ![getAXStringAttribute(element, kAXSubroleAttribute) isEqualToString:@"AXSearchField"];
+        }
+        return hasFileList && hasInput;
+    });
 }
 
 static BOOL isLikelyOpenSaveDialogWindowElement(AXUIElementRef windowElement) {
     if (!windowElement) {
         return NO;
     }
-
-    if (isOpenSaveDialogWindowElement(windowElement)) {
-        return YES;
-    }
-
-    BOOL hasFileList =
-        elementOrDescendantMatchesRole(windowElement, CFSTR("AXOutline"), 0) ||
-        elementOrDescendantMatchesRole(windowElement, CFSTR("AXBrowser"), 0) ||
-        elementOrDescendantMatchesRole(windowElement, CFSTR("AXTable"), 0);
-
-    BOOL hasFileNameInput =
-        elementOrDescendantMatchesRole(windowElement, CFSTR("AXTextField"), 0) ||
-        elementOrDescendantMatchesRole(windowElement, CFSTR("AXComboBox"), 0);
-
-    return hasFileList && hasFileNameInput;
+    return woxIsAppKitFilePanel(windowElement) || isOpenSaveDialogWindowElement(windowElement) ||
+           woxHasFilePickerControls(windowElement, NO);
 }
 
 static AXUIElementRef copyFocusedWindowElement(AXUIElementRef appElement) {
@@ -1132,12 +1296,8 @@ static AXUIElementRef copyDialogSheetFromWindow(AXUIElementRef parentWindow) {
         return NULL;
     }
 
-    CFArrayRef sheets = NULL;
-    AXError sheetsErr = AXUIElementCopyAttributeValue(parentWindow, CFSTR("AXSheets"), (CFTypeRef *)&sheets);
-    if (sheetsErr != kAXErrorSuccess || !sheets) {
-        if (sheets) {
-            CFRelease(sheets);
-        }
+    CFArrayRef sheets = copyAXArrayAttribute(parentWindow, CFSTR("AXSheets"));
+    if (!sheets) {
         return NULL;
     }
 
@@ -1164,12 +1324,8 @@ static AXUIElementRef copyDialogWindowFromAppWindows(AXUIElementRef appElement) 
         return NULL;
     }
 
-    CFArrayRef windows = NULL;
-    AXError windowsErr = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute, (CFTypeRef *)&windows);
-    if (windowsErr != kAXErrorSuccess || !windows) {
-        if (windows) {
-            CFRelease(windows);
-        }
+    CFArrayRef windows = copyAXArrayAttribute(appElement, kAXWindowsAttribute);
+    if (!windows) {
         return NULL;
     }
 
@@ -1348,12 +1504,8 @@ static char* findDirectoryPathInElementTree(AXUIElementRef element, int depth) {
         }
     }
 
-    CFArrayRef children = NULL;
-    AXError childrenErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children);
-    if (childrenErr != kAXErrorSuccess || !children) {
-        if (children) {
-            CFRelease(children);
-        }
+    CFArrayRef children = copyAXArrayAttribute(element, kAXChildrenAttribute);
+    if (!children) {
         return NULL;
     }
 
@@ -1448,29 +1600,6 @@ int isOpenSaveDialogByPid(int pid) {
     }
 }
 
-// getAXStringAttribute reads a string attribute used by folder-only heuristics.
-static NSString* getAXStringAttribute(AXUIElementRef element, CFStringRef attr) {
-    if (!element || !attr) {
-        return nil;
-    }
-
-    CFTypeRef value = NULL;
-    if (AXUIElementCopyAttributeValue(element, attr, &value) != kAXErrorSuccess || !value) {
-        if (value) {
-            CFRelease(value);
-        }
-        return nil;
-    }
-
-    NSString *result = nil;
-    if (CFGetTypeID(value) == CFStringGetTypeID()) {
-        // Return an autoreleased Foundation copy because this file is built without ARC.
-        result = [NSString stringWithString:(__bridge NSString *)value];
-    }
-    CFRelease(value);
-    return result;
-}
-
 // axStringLooksLikeSelectFolder matches localized Choose Folder chrome.
 // Prefer multi-word / localized folder-pick phrases so ordinary Open/Save titles
 // that merely mention "folder" are not treated as folder-only.
@@ -1498,69 +1627,18 @@ static BOOL axStringLooksLikeSelectFolder(NSString *text) {
     return NO;
 }
 
-// collectButtonTitlesRecursive gathers default/action button labels for heuristics.
-static void collectButtonTitlesRecursive(AXUIElementRef element, NSMutableArray<NSString *> *titles, int depth) {
-    if (!element || !titles || depth > 8) {
-        return;
-    }
-
-    if (elementMatchesRole(element, kAXButtonRole) || elementMatchesRole(element, CFSTR("AXDefaultButton"))) {
-        NSString *title = getAXStringAttribute(element, kAXTitleAttribute);
-        if (title.length > 0) {
-            [titles addObject:title];
-        }
-    }
-
-    CFArrayRef children = NULL;
-    if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children) != kAXErrorSuccess || !children) {
-        if (children) {
-            CFRelease(children);
-        }
-        return;
-    }
-
-    CFIndex count = CFArrayGetCount(children);
-    for (CFIndex i = 0; i < count; i++) {
-        AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
-        if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
-            continue;
-        }
-        collectButtonTitlesRecursive(child, titles, depth + 1);
-    }
-    CFRelease(children);
-}
-
-// isOpenSaveDialogSelectFolderWindow is true only for confirmed folder-only panels.
-// Uncertain open/save sheets stay false so ordinary Open/Save still show files.
+// Only explicit folder-picker chrome should hide files in Quick Jump.
 static int isOpenSaveDialogSelectFolderWindow(AXUIElementRef dialogWindow) {
-    if (!dialogWindow) {
-        return 0;
-    }
-
-    BOOL hasFileList =
-        elementOrDescendantMatchesRole(dialogWindow, CFSTR("AXOutline"), 0) ||
-        elementOrDescendantMatchesRole(dialogWindow, CFSTR("AXBrowser"), 0) ||
-        elementOrDescendantMatchesRole(dialogWindow, CFSTR("AXTable"), 0);
-    if (!hasFileList) {
-        return 0;
-    }
-
-    NSString *title = getAXStringAttribute(dialogWindow, kAXTitleAttribute);
-    BOOL chromeLooksLikeFolder = axStringLooksLikeSelectFolder(title);
-    if (!chromeLooksLikeFolder) {
-        NSMutableArray<NSString *> *buttonTitles = [NSMutableArray array];
-        collectButtonTitlesRecursive(dialogWindow, buttonTitles, 0);
-        for (NSString *buttonTitle in buttonTitles) {
-            if (axStringLooksLikeSelectFolder(buttonTitle)) {
-                chromeLooksLikeFolder = YES;
-                break;
-            }
+    __block BOOL hasFileList = NO;
+    __block BOOL folderTitle = axStringLooksLikeSelectFolder(getAXStringAttribute(dialogWindow, kAXTitleAttribute));
+    return visitFileDialogControls(dialogWindow, 0, ^BOOL(AXUIElementRef element, NSString *role) {
+        if (isFileListRole(role)) {
+            hasFileList = YES;
+        } else if (!folderTitle && ([role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXDefaultButton"])) {
+            folderTitle = axStringLooksLikeSelectFolder(getAXStringAttribute(element, kAXTitleAttribute));
         }
-    }
-
-    // AX trees can omit controls while a normal Open/Save panel is loading. Only
-    // explicit folder-picker chrome is strong enough to hide file results.
-    return chromeLooksLikeFolder ? 1 : 0;
+        return hasFileList && folderTitle;
+    });
 }
 
 int isOpenSaveDialogSelectFolder() {
@@ -1595,40 +1673,6 @@ int isOpenSaveDialogSelectFolderByPid(int pid) {
     }
 }
 
-static AXUIElementRef findTextFieldRecursive(AXUIElementRef element, int depth) {
-    if (!element || depth > 6) {
-        return NULL;
-    }
-
-    CFTypeRef role = NULL;
-    if (AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
-        if (CFGetTypeID(role) == CFStringGetTypeID() &&
-            (CFStringCompare(role, kAXTextFieldRole, 0) == kCFCompareEqualTo ||
-             CFStringCompare(role, kAXComboBoxRole, 0) == kCFCompareEqualTo)) {
-            CFRelease(role);
-            return (AXUIElementRef)CFRetain(element);
-        }
-        CFRelease(role);
-    }
-
-    CFArrayRef children = NULL;
-    if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children) != kAXErrorSuccess || !children) {
-        return NULL;
-    }
-
-    CFIndex count = CFArrayGetCount(children);
-    for (CFIndex i = 0; i < count; i++) {
-        AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
-        AXUIElementRef found = findTextFieldRecursive(child, depth + 1);
-        if (found) {
-            CFRelease(children);
-            return found;
-        }
-    }
-
-    CFRelease(children);
-    return NULL;
-}
 
 static BOOL axValueMatchesTargetFileName(CFTypeRef value, NSString *targetName) {
     if (!value || !targetName || [targetName length] == 0) {
@@ -1699,12 +1743,8 @@ static BOOL elementOrDescendantMatchesFileName(AXUIElementRef element, NSString 
         }
     }
 
-    CFArrayRef children = NULL;
-    AXError childrenErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children);
-    if (childrenErr != kAXErrorSuccess || !children) {
-        if (children) {
-            CFRelease(children);
-        }
+    CFArrayRef children = copyAXArrayAttribute(element, kAXChildrenAttribute);
+    if (!children) {
         return NO;
     }
 
@@ -1730,17 +1770,10 @@ static BOOL selectMatchingRowInListElement(AXUIElementRef listElement, NSString 
         return NO;
     }
 
-    CFArrayRef rows = NULL;
-    AXError rowsErr = AXUIElementCopyAttributeValue(listElement, CFSTR("AXRows"), (CFTypeRef *)&rows);
-    if (rowsErr != kAXErrorSuccess || !rows) {
-        if (rows) {
-            CFRelease(rows);
-        }
-        rows = NULL;
-        if (AXUIElementCopyAttributeValue(listElement, kAXChildrenAttribute, (CFTypeRef *)&rows) != kAXErrorSuccess || !rows) {
-            if (rows) {
-                CFRelease(rows);
-            }
+    CFArrayRef rows = copyAXArrayAttribute(listElement, CFSTR("AXRows"));
+    if (!rows) {
+        rows = copyAXArrayAttribute(listElement, kAXChildrenAttribute);
+        if (!rows) {
             return NO;
         }
     }
@@ -1790,12 +1823,8 @@ static BOOL selectItemInDialogTreeByName(AXUIElementRef element, NSString *targe
         }
     }
 
-    CFArrayRef children = NULL;
-    AXError childrenErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, (CFTypeRef *)&children);
-    if (childrenErr != kAXErrorSuccess || !children) {
-        if (children) {
-            CFRelease(children);
-        }
+    CFArrayRef children = copyAXArrayAttribute(element, kAXChildrenAttribute);
+    if (!children) {
         return NO;
     }
 
@@ -1825,50 +1854,418 @@ int selectInActiveFileDialog(const char* path) {
             return 0;
         }
 
-        NSString *pathStr = [NSString stringWithUTF8String:path];
-        if (!pathStr || [pathStr length] == 0) {
-            return 0;
+        AXUIElementRef appElement = NULL;
+        AXUIElementRef dialogWindow = NULL;
+        BOOL selected = NO;
+
+        @try {
+            NSString *pathStr = [NSString stringWithUTF8String:path];
+            if (!pathStr || [pathStr length] == 0) {
+                return 0;
+            }
+
+            NSString *targetName = [pathStr lastPathComponent];
+            if (!targetName || [targetName length] == 0) {
+                return 0;
+            }
+
+            NSRunningApplication *activeApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (!activeApp) {
+                return 0;
+            }
+
+            appElement = AXUIElementCreateApplication([activeApp processIdentifier]);
+            if (!appElement) {
+                return 0;
+            }
+
+            dialogWindow = copyOpenSaveDialogWindowForActiveApp(appElement);
+            if (!dialogWindow) {
+                return 0;
+            }
+
+            AXUIElementPerformAction(dialogWindow, kAXRaiseAction);
+            activateRunningApplication(activeApp);
+            usleep(80 * 1000);
+
+            selected = selectItemInDialogTreeByName(dialogWindow, targetName, 0);
+        } @catch (NSException *exception) {
+            selected = NO;
+        } @finally {
+            if (dialogWindow) {
+                CFRelease(dialogWindow);
+            }
+            if (appElement) {
+                CFRelease(appElement);
+            }
         }
 
-        NSString *targetName = [pathStr lastPathComponent];
-        if (!targetName || [targetName length] == 0) {
-            return 0;
-        }
-
-        NSRunningApplication *activeApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (!activeApp) {
-            return 0;
-        }
-
-        AXUIElementRef appElement = AXUIElementCreateApplication([activeApp processIdentifier]);
-        if (!appElement) {
-            return 0;
-        }
-
-        AXUIElementRef dialogWindow = copyOpenSaveDialogWindowForActiveApp(appElement);
-        if (!dialogWindow) {
-            CFRelease(appElement);
-            return 0;
-        }
-
-        AXUIElementPerformAction(dialogWindow, kAXRaiseAction);
-        activateRunningApplication(activeApp);
-        usleep(80 * 1000);
-
-        BOOL selected = selectItemInDialogTreeByName(dialogWindow, targetName, 0);
-
-        CFRelease(dialogWindow);
-        CFRelease(appElement);
         return selected ? 1 : 0;
     }
 }
 
-int navigateActiveFileDialog(const char* path) {
-    @autoreleasepool {
-        if (path == NULL) {
-            return 0;
+static const CGKeyCode woxKeyCodeAnsiG = 5;
+static const CGKeyCode woxKeyCodeReturn = 36;
+static const CGKeyCode woxKeyCodeEscape = 53;
+
+static BOOL isPidFrontmost(pid_t pid) {
+    if (pid <= 0) {
+        return NO;
+    }
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef appElement = AXUIElementCreateApplication(pid);
+        if (appElement) {
+            AXUIElementSetMessagingTimeout(appElement, 1.0f);
+            CFTypeRef frontmostValue = NULL;
+            AXError err = AXUIElementCopyAttributeValue(appElement, kAXFrontmostAttribute, &frontmostValue);
+            CFRelease(appElement);
+            if (err == kAXErrorSuccess && frontmostValue) {
+                if (CFGetTypeID(frontmostValue) == CFBooleanGetTypeID()) {
+                    BOOL isFrontmost = CFBooleanGetValue((CFBooleanRef)frontmostValue);
+                    CFRelease(frontmostValue);
+                    return isFrontmost;
+                }
+                CFRelease(frontmostValue);
+            } else if (frontmostValue) {
+                CFRelease(frontmostValue);
+            }
         }
-        if (!AXIsProcessTrusted()) {
+    }
+    NSRunningApplication *frontmost = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    return frontmost != nil && [frontmost processIdentifier] == pid;
+}
+
+int isProcessFrontmost(int pid) {
+    @autoreleasepool {
+        return isPidFrontmost((pid_t)pid) ? 1 : 0;
+    }
+}
+
+static BOOL postKeyboardEvent(CGKeyCode keyCode, CGEventFlags flags) {
+    // Use a private event source so physically held modifiers cannot bleed into synthetic events.
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef keyDown = CGEventCreateKeyboardEvent(source, keyCode, true);
+    CGEventRef keyUp = CGEventCreateKeyboardEvent(source, keyCode, false);
+    if (!keyDown || !keyUp) {
+        if (keyDown) {
+            CFRelease(keyDown);
+        }
+        if (keyUp) {
+            CFRelease(keyUp);
+        }
+        if (source) {
+            CFRelease(source);
+        }
+        return NO;
+    }
+
+    CGEventSetFlags(keyDown, flags);
+    CGEventSetFlags(keyUp, flags);
+    CGEventPost(kCGHIDEventTap, keyDown);
+    CGEventPost(kCGHIDEventTap, keyUp);
+    CFRelease(keyDown);
+    CFRelease(keyUp);
+    if (source) {
+        CFRelease(source);
+    }
+    return YES;
+}
+
+static AXUIElementRef copyFocusedUIElement(AXUIElementRef appElement) {
+    if (!appElement) {
+        return NULL;
+    }
+    CFTypeRef focusedValue = NULL;
+    if (AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute, &focusedValue) != kAXErrorSuccess || !focusedValue) {
+        if (focusedValue) {
+            CFRelease(focusedValue);
+        }
+        return NULL;
+    }
+    if (CFGetTypeID(focusedValue) != AXUIElementGetTypeID()) {
+        CFRelease(focusedValue);
+        return NULL;
+    }
+    return (AXUIElementRef)focusedValue;
+}
+
+static BOOL isGoToFolderEditableTextElement(AXUIElementRef element) {
+    if (!element) {
+        return NO;
+    }
+    NSString *role = getAXStringAttribute(element, kAXRoleAttribute);
+    if (![role isEqualToString:(__bridge NSString *)kAXTextFieldRole] &&
+        ![role isEqualToString:(__bridge NSString *)kAXComboBoxRole]) {
+        return NO;
+    }
+
+    NSString *subrole = getAXStringAttribute(element, kAXSubroleAttribute);
+    if ([subrole isEqualToString:@"AXSearchField"] ||
+        [subrole isEqualToString:@"AXSecureTextField"]) {
+        return NO;
+    }
+
+    NSString *identifier = getAXStringAttribute(element, kAXIdentifierAttribute);
+    if ([identifier isEqualToString:@"saveAsNameTextField"] ||
+        [identifier isEqualToString:@"NameField"] ||
+        [identifier isEqualToString:@"TagField"]) {
+        return NO;
+    }
+    return YES;
+}
+
+static AXUIElementRef copyEnclosingWindowOrSheet(AXUIElementRef element) {
+    if (!element) {
+        return NULL;
+    }
+
+    AXUIElementRef current = (AXUIElementRef)CFRetain(element);
+    for (int hop = 0; hop < 16 && current != NULL; hop++) {
+        if (hop > 0) {
+            NSString *role = getAXStringAttribute(current, kAXRoleAttribute);
+            if ([role isEqualToString:(__bridge NSString *)kAXSheetRole] ||
+                [role isEqualToString:(__bridge NSString *)kAXWindowRole]) {
+                return current;
+            }
+        }
+
+        CFTypeRef parentValue = NULL;
+        AXError err = AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parentValue);
+        CFRelease(current);
+        current = NULL;
+        if (err != kAXErrorSuccess || !parentValue) {
+            if (parentValue) {
+                CFRelease(parentValue);
+            }
+            break;
+        }
+        if (CFGetTypeID(parentValue) != AXUIElementGetTypeID()) {
+            CFRelease(parentValue);
+            break;
+        }
+        current = (AXUIElementRef)parentValue;
+    }
+    if (current) {
+        CFRelease(current);
+    }
+
+    CFTypeRef windowValue = NULL;
+    if (AXUIElementCopyAttributeValue(element, kAXWindowAttribute, &windowValue) == kAXErrorSuccess && windowValue) {
+        if (CFGetTypeID(windowValue) == AXUIElementGetTypeID()) {
+            return (AXUIElementRef)windowValue;
+        }
+        CFRelease(windowValue);
+    }
+    return NULL;
+}
+
+static AXUIElementRef findGoToTextFieldRecursive(AXUIElementRef element, int depth) {
+    if (!element || depth > 8) {
+        return NULL;
+    }
+
+    if (isGoToFolderEditableTextElement(element)) {
+        return (AXUIElementRef)CFRetain(element);
+    }
+
+    NSString *role = getAXStringAttribute(element, kAXRoleAttribute);
+    if (depth == 8 || isFileListRole(role) || [role isEqualToString:@"AXList"] ||
+        [role isEqualToString:@"AXGrid"] || [role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXCell"]) {
+        return NULL;
+    }
+
+    CFArrayRef children = copyAXArrayAttribute(element, kAXChildrenAttribute);
+    if (!children) {
+        return NULL;
+    }
+
+    AXUIElementRef found = NULL;
+    CFIndex count = CFArrayGetCount(children);
+    for (CFIndex i = 0; i < count; i++) {
+        AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
+        if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
+            continue;
+        }
+        found = findGoToTextFieldRecursive(child, depth + 1);
+        if (found) {
+            break;
+        }
+    }
+
+    CFRelease(children);
+    return found;
+}
+
+static AXUIElementRef copyGoToTextFieldFromSheets(AXUIElementRef parentWindow, AXUIElementRef dialogWindow) {
+    if (!parentWindow) {
+        return NULL;
+    }
+
+    CFTypeRef sheetsValue = NULL;
+    if (AXUIElementCopyAttributeValue(parentWindow, CFSTR("AXSheets"), &sheetsValue) != kAXErrorSuccess || !sheetsValue) {
+        if (sheetsValue) {
+            CFRelease(sheetsValue);
+        }
+        return NULL;
+    }
+
+    AXUIElementRef matchedField = NULL;
+    if (CFGetTypeID(sheetsValue) == CFArrayGetTypeID()) {
+        CFArrayRef sheets = (CFArrayRef)sheetsValue;
+        CFIndex count = CFArrayGetCount(sheets);
+        for (CFIndex i = 0; i < count; i++) {
+            AXUIElementRef sheet = (AXUIElementRef)CFArrayGetValueAtIndex(sheets, i);
+            if (!sheet || CFGetTypeID(sheet) != AXUIElementGetTypeID()) {
+                continue;
+            }
+            if ((dialogWindow != NULL && CFEqual(sheet, dialogWindow)) || woxIsAppKitFilePanel(sheet)) {
+                continue;
+            }
+            matchedField = findGoToTextFieldRecursive(sheet, 0);
+            if (matchedField) {
+                break;
+            }
+        }
+    }
+
+    CFRelease(sheetsValue);
+    return matchedField;
+}
+
+static AXUIElementRef copyExistingGoToFolderTextField(AXUIElementRef appElement, AXUIElementRef dialogWindow) {
+    if (!appElement) {
+        return NULL;
+    }
+
+    AXUIElementRef focusedWindow = copyFocusedWindowElement(appElement);
+    if (focusedWindow) {
+        BOOL isDistinctWindow = (dialogWindow == NULL || !CFEqual(focusedWindow, dialogWindow));
+        if (isDistinctWindow && !woxIsAppKitFilePanel(focusedWindow) && !woxHasFilePickerControls(focusedWindow, YES)) {
+            AXUIElementRef found = findGoToTextFieldRecursive(focusedWindow, 0);
+            if (found) {
+                CFRelease(focusedWindow);
+                return found;
+            }
+        }
+    }
+
+    AXUIElementRef fromDialogSheets = copyGoToTextFieldFromSheets(dialogWindow, dialogWindow);
+    if (fromDialogSheets) {
+        if (focusedWindow) {
+            CFRelease(focusedWindow);
+        }
+        return fromDialogSheets;
+    }
+
+    if (focusedWindow && (dialogWindow == NULL || !CFEqual(focusedWindow, dialogWindow))) {
+        AXUIElementRef fromFocusedSheets = copyGoToTextFieldFromSheets(focusedWindow, dialogWindow);
+        if (fromFocusedSheets) {
+            CFRelease(focusedWindow);
+            return fromFocusedSheets;
+        }
+    }
+
+    if (focusedWindow) {
+        CFRelease(focusedWindow);
+    }
+    return NULL;
+}
+
+static AXUIElementRef copyGoToFolderTextFieldAfterShortcut(AXUIElementRef appElement, AXUIElementRef dialogWindow, AXUIElementRef beforeFocused) {
+    AXUIElementRef focused = copyFocusedUIElement(appElement);
+    if (focused) {
+        if (isGoToFolderEditableTextElement(focused)) {
+            AXUIElementRef container = copyEnclosingWindowOrSheet(focused);
+            BOOL separateContainer = (container != NULL && (dialogWindow == NULL || !CFEqual(container, dialogWindow)) && !woxIsAppKitFilePanel(container));
+            BOOL focusChanged = (beforeFocused != NULL && !CFEqual(focused, beforeFocused));
+            if (container) {
+                CFRelease(container);
+            }
+            BOOL isGoToPathField = [getAXStringAttribute(focused, kAXIdentifierAttribute) isEqualToString:@"PathTextField"];
+            if (separateContainer || focusChanged || isGoToPathField) {
+                return focused;
+            }
+        }
+        CFRelease(focused);
+    }
+
+    return copyExistingGoToFolderTextField(appElement, dialogWindow);
+}
+
+static NSString* normalizeGoToPathForComparison(NSString *raw) {
+    if (!raw) {
+        return @"";
+    }
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([trimmed length] > 1 && [trimmed hasSuffix:@"/"]) {
+        trimmed = [trimmed substringToIndex:[trimmed length] - 1];
+    }
+    return trimmed;
+}
+
+static BOOL axElementValueMatchesPath(AXUIElementRef textField, NSString *expectedNormalized) {
+    NSString *current = getAXStringAttribute(textField, kAXValueAttribute);
+    if (!current) {
+        return NO;
+    }
+    return [normalizeGoToPathForComparison(current) isEqualToString:expectedNormalized];
+}
+
+static BOOL writeAndVerifyGoToPath(pid_t pid, AXUIElementRef textField, NSString *targetPath, NSString *expectedNormalized) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (!isPidFrontmost(pid)) {
+            return NO;
+        }
+
+        AXUIElementSetAttributeValue(textField, kAXFocusedAttribute, kCFBooleanTrue);
+        AXError setErr = AXUIElementSetAttributeValue(textField, kAXValueAttribute, (__bridge CFTypeRef)targetPath);
+
+        CFRange caretRange = CFRangeMake((CFIndex)[targetPath length], 0);
+        AXValueRef rangeValue = AXValueCreate(kAXValueCFRangeType, &caretRange);
+        if (rangeValue) {
+            AXUIElementSetAttributeValue(textField, kAXSelectedTextRangeAttribute, rangeValue);
+            CFRelease(rangeValue);
+        }
+
+        if (setErr == kAXErrorSuccess && axElementValueMatchesPath(textField, expectedNormalized)) {
+            // Let AppKit finish initializing Go-to-Folder autocomplete so it does not overwrite our value.
+            usleep(40 * 1000);
+            if (!isPidFrontmost(pid)) {
+                return NO;
+            }
+            if (axElementValueMatchesPath(textField, expectedNormalized)) {
+                return YES;
+            }
+        } else {
+            usleep(20 * 1000);
+        }
+    }
+    return NO;
+}
+
+static BOOL isGoToTextFieldStillActive(AXUIElementRef appElement, AXUIElementRef dialogWindow, AXUIElementRef textField) {
+    if (getAXStringAttribute(textField, kAXRoleAttribute) == nil) {
+        return NO;
+    }
+
+    AXUIElementRef focused = copyFocusedUIElement(appElement);
+    if (focused) {
+        BOOL sameFocused = CFEqual(focused, textField);
+        CFRelease(focused);
+        return sameFocused;
+    }
+
+    AXUIElementRef existing = copyExistingGoToFolderTextField(appElement, dialogWindow);
+    if (existing) {
+        CFRelease(existing);
+        return YES;
+    }
+    return NO;
+}
+
+int navigateFileDialogByPid(int targetPid, const char *path) {
+    @autoreleasepool {
+        if (path == NULL || !AXIsProcessTrusted()) {
             return 0;
         }
 
@@ -1877,87 +2274,105 @@ int navigateActiveFileDialog(const char* path) {
             return 0;
         }
 
-        // Cmd+Shift+G to open "Go to the folder" in dialogs
-        CGEventRef gDown = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)5, true);
-        CGEventRef gUp = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)5, false);
-        if (!gDown || !gUp) {
-            if (gDown) CFRelease(gDown);
-            if (gUp) CFRelease(gUp);
-            return 0;
+        pid_t pid = (pid_t)targetPid;
+        if (pid <= 0) {
+            NSRunningApplication *activeApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            pid = activeApp ? [activeApp processIdentifier] : 0;
         }
-        CGEventFlags flags = kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
-        CGEventSetFlags(gDown, flags);
-        CGEventSetFlags(gUp, flags);
-        CGEventPost(kCGHIDEventTap, gDown);
-        CGEventPost(kCGHIDEventTap, gUp);
-        CFRelease(gDown);
-        CFRelease(gUp);
-
-        // Wait briefly for the sheet to appear. 
-        // 50ms might be enough for modern Macs. If it fails, we might need to retry or increase slightly.
-        usleep(150 * 1000);
-
-        NSRunningApplication *activeApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (!activeApp) {
+        if (!isPidFrontmost(pid)) {
             return 0;
         }
 
-        AXUIElementRef appElement = AXUIElementCreateApplication([activeApp processIdentifier]);
+        AXUIElementRef appElement = AXUIElementCreateApplication(pid);
         if (!appElement) {
             return 0;
         }
+        AXUIElementSetMessagingTimeout(appElement, 1.0f);
 
-        AXUIElementRef focusedWindow = NULL;
-        AXError windowErr = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow);
-        if (windowErr != kAXErrorSuccess || !focusedWindow) {
+        AXUIElementRef beforeDialogWindow = copyOpenSaveDialogWindowForActiveApp(appElement);
+        AXUIElementRef beforeFocused = copyFocusedUIElement(appElement);
+        AXUIElementRef textField = copyExistingGoToFolderTextField(appElement, beforeDialogWindow);
+        BOOL openedSheet = NO;
+
+        if (!textField) {
+            if (!postKeyboardEvent(woxKeyCodeAnsiG, kCGEventFlagMaskCommand | kCGEventFlagMaskShift)) {
+                if (beforeFocused) CFRelease(beforeFocused);
+                if (beforeDialogWindow) CFRelease(beforeDialogWindow);
+                CFRelease(appElement);
+                return 0;
+            }
+            openedSheet = YES;
+
+            for (int poll = 0; poll < 60; poll++) {
+                usleep(10 * 1000);
+                if ((poll % 5) == 0 && !isPidFrontmost(pid)) {
+                    if (beforeFocused) CFRelease(beforeFocused);
+                    if (beforeDialogWindow) CFRelease(beforeDialogWindow);
+                    CFRelease(appElement);
+                    return 0;
+                }
+                textField = copyGoToFolderTextFieldAfterShortcut(appElement, beforeDialogWindow, beforeFocused);
+                if (textField) {
+                    break;
+                }
+            }
+        }
+
+        if (beforeFocused) {
+            CFRelease(beforeFocused);
+        }
+        if (!textField) {
+            if (beforeDialogWindow) CFRelease(beforeDialogWindow);
             CFRelease(appElement);
             return 0;
         }
 
-        AXUIElementRef targetWindow = focusedWindow;
-        CFRetain(targetWindow);
+        NSString *expectedNormalized = normalizeGoToPathForComparison(pathStr);
+        if (!writeAndVerifyGoToPath(pid, textField, pathStr, expectedNormalized)) {
+            if (openedSheet && isPidFrontmost(pid)) {
+                postKeyboardEvent(woxKeyCodeEscape, 0);
+            }
+            CFRelease(textField);
+            if (beforeDialogWindow) CFRelease(beforeDialogWindow);
+            CFRelease(appElement);
+            return 0;
+        }
 
-        // If the focused window isn't the dialog, look through all windows
-        if (!elementHasRole(targetWindow, kAXSheetRole) && 
-            !elementHasSubrole(targetWindow, CFSTR("AXDialog")) && 
-            !elementHasSubrole(targetWindow, CFSTR("AXSystemDialog"))) {
-            
-            CFArrayRef windows = NULL;
-            if (AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess && windows) {
-                CFIndex count = CFArrayGetCount(windows);
-                for (CFIndex i = 0; i < count; i++) {
-                    AXUIElementRef window = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
-                    if (window && (elementHasRole(window, kAXSheetRole) || 
-                                   elementHasSubrole(window, CFSTR("AXDialog")) || 
-                                   elementHasSubrole(window, CFSTR("AXSystemDialog")))) {
-                        CFRelease(targetWindow);
-                        targetWindow = (AXUIElementRef)CFRetain(window);
-                        break;
-                    }
+        int result = 0;
+        for (int submitAttempt = 0; submitAttempt < 2; submitAttempt++) {
+            if (!isPidFrontmost(pid) || !axElementValueMatchesPath(textField, expectedNormalized)) {
+                break;
+            }
+            if (!postKeyboardEvent(woxKeyCodeReturn, 0)) {
+                break;
+            }
+            for (int poll = 0; poll < 12; poll++) {
+                usleep(15 * 1000);
+                if (!isGoToTextFieldStillActive(appElement, beforeDialogWindow, textField)) {
+                    result = 1;
+                    break;
                 }
-                CFRelease(windows);
+            }
+            if (result == 1) {
+                break;
             }
         }
 
-        AXUIElementPerformAction(targetWindow, kAXRaiseAction);
-        AXUIElementRef textField = findTextFieldRecursive(targetWindow, 0);
-
-        if (textField) {
-            AXUIElementSetAttributeValue(textField, kAXValueAttribute, (CFTypeRef)pathStr);
-            CFRelease(textField);
+        if (result == 0 && isPidFrontmost(pid)) {
+            postKeyboardEvent(woxKeyCodeEscape, 0);
         }
 
-        activateRunningApplication(activeApp);
-        usleep(10 * 1000);
-
-        NSAppleScript *appleScript = [[NSAppleScript alloc] initWithSource:@"tell application \"System Events\" to key code 36"];
-        [appleScript executeAndReturnError:nil];
-
-        CFRelease(targetWindow);
-        CFRelease(focusedWindow);
+        CFRelease(textField);
+        if (beforeDialogWindow) {
+            CFRelease(beforeDialogWindow);
+        }
         CFRelease(appElement);
-        return 1;
+        return result;
     }
+}
+
+int navigateActiveFileDialog(const char* path) {
+    return navigateFileDialogByPid(0, path);
 }
 
 char* getActiveFileDialogPath() {
@@ -2038,6 +2453,40 @@ char* getFileDialogPathByPid(int pid) {
     }
 }
 
+int activateWindowForManagement(const char *windowId, int pid) {
+    @autoreleasepool {
+        CGWindowID id = parseWindowId(windowId);
+        if (id == 0 || pid <= 0 || !AXIsProcessTrusted()) {
+            return 0;
+        }
+        AXUIElementRef window = copyWindowForId((pid_t)pid, id);
+        if (!window) {
+            return 0;
+        }
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 0.15f);
+        AXError frontmostErr = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+        AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+        AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute, window);
+        AXError raised = AXUIElementPerformAction(window, kAXRaiseAction);
+        if (raised != kAXErrorSuccess) {
+            // Modal sheets/panels often reject direct kAXRaiseAction; try raising their parent window.
+            CFTypeRef parentValue = NULL;
+            if (AXUIElementCopyAttributeValue(window, kAXParentAttribute, &parentValue) == kAXErrorSuccess && parentValue) {
+                if (CFGetTypeID(parentValue) == AXUIElementGetTypeID()) {
+                    if (AXUIElementPerformAction((AXUIElementRef)parentValue, kAXRaiseAction) == kAXErrorSuccess) {
+                        raised = kAXErrorSuccess;
+                    }
+                }
+                CFRelease(parentValue);
+            }
+        }
+        CFRelease(app);
+        CFRelease(window);
+        return (raised == kAXErrorSuccess || (raised == kAXErrorActionUnsupported && frontmostErr == kAXErrorSuccess)) ? 1 : 0;
+    }
+}
+
 int activateWindowByPid(int pid) {
     @autoreleasepool {
         if (pid <= 0) {
@@ -2053,26 +2502,41 @@ int activateWindowByPid(int pid) {
             return 0;
         }
 
+        NSRunningApplication *runningApp = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        activateRunningApplication(runningApp);
+
         AXError setFrontmostErr = AXUIElementSetAttributeValue(
             appElement,
             kAXFrontmostAttribute,
             kCFBooleanTrue
         );
 
-        CFArrayRef windows = NULL;
+        CFTypeRef windowsValue = NULL;
         AXError windowsErr = AXUIElementCopyAttributeValue(
             appElement,
             kAXWindowsAttribute,
-            (CFTypeRef *)&windows
+            &windowsValue
         );
+        CFArrayRef windows = (windowsErr == kAXErrorSuccess && windowsValue && CFGetTypeID(windowsValue) == CFArrayGetTypeID())
+            ? (CFArrayRef)windowsValue
+            : NULL;
 
         BOOL raised = NO;
-        if (windowsErr == kAXErrorSuccess && windows && CFArrayGetCount(windows) > 0) {
+        if (windows && CFArrayGetCount(windows) > 0) {
             AXUIElementRef window = (AXUIElementRef)CFArrayGetValueAtIndex(windows, 0);
-            if (window) {
+            if (window && CFGetTypeID(window) == AXUIElementGetTypeID()) {
                 AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
                 AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute, window);
                 AXUIElementPerformAction(window, kAXRaiseAction);
+                raised = YES;
+            }
+        } else {
+            AXUIElementRef dialogWindow = copyOpenSaveDialogWindowForActiveApp(appElement);
+            if (dialogWindow) {
+                AXUIElementSetAttributeValue(dialogWindow, kAXMainAttribute, kCFBooleanTrue);
+                AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute, dialogWindow);
+                AXUIElementPerformAction(dialogWindow, kAXRaiseAction);
+                CFRelease(dialogWindow);
                 raised = YES;
             }
         }
@@ -2080,7 +2544,9 @@ int activateWindowByPid(int pid) {
         CFIndex windowCount = 0;
         if (windows) {
             windowCount = CFArrayGetCount(windows);
-            CFRelease(windows);
+        }
+        if (windowsValue) {
+            CFRelease(windowsValue);
         }
         CFRelease(appElement);
 

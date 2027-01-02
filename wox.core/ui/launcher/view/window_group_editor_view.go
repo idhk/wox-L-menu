@@ -1,7 +1,6 @@
 package view
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -92,7 +91,7 @@ type WindowGroupEditorProps struct {
 	LayoutGroups         []WindowGroupLayoutGroupProps
 	DisplayTiles         []WindowGroupDisplayTileProps
 	Window               *woxui.Window
-	Theme                woxcomponent.Theme
+	Theme                woxcomponent.ControlTheme
 	OnCancel             func()
 	OnSave               func()
 	OnNameChanged        func(string)
@@ -135,7 +134,7 @@ type WindowGroupUrlEditorProps struct {
 	ExtensionExternalIcon       *woxui.Image
 	ExtensionConnectedAccent    woxui.Color
 	ExtensionDisconnectedAccent woxui.Color
-	Theme                       woxcomponent.Theme
+	Theme                       woxcomponent.ControlTheme
 	OnCancel                    func()
 	OnSave                      func([]string)
 	OnOpenExtensionStore        func()
@@ -165,7 +164,7 @@ func WindowGroupEditor(props WindowGroupEditorProps) woxwidget.Widget {
 		}
 	}
 	panelHeight := fixedHeight + bodyHeight
-	border := windowGroupFadeColor(props.Theme.PreviewSplit, 230)
+	border := windowGroupFadeColor(props.Theme.Border, 230)
 	body := woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 14, Children: []woxwidget.Widget{
 		windowGroupEditorHeader(props, innerWidth),
 		windowGroupEditorBody(props, innerWidth, bodyHeight),
@@ -175,7 +174,7 @@ func WindowGroupEditor(props WindowGroupEditorProps) woxwidget.Widget {
 		settingsDialogAction{ID: "window-group-save", Label: props.SaveLabel, OnTap: props.OnSave},
 	)
 	content := woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 16, Children: []woxwidget.Widget{
-		woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: 16}, Color: props.Theme.ResultTitle},
+		woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: 16}, Color: props.Theme.Text},
 		body,
 		actions,
 	}}
@@ -191,16 +190,16 @@ func windowGroupEditorHeader(props WindowGroupEditorProps, width float32) woxwid
 	nameField := woxcomponent.WoxTextField(woxcomponent.TextFieldProps{
 		ID: "window-group-name", Hint: props.NamePlaceholder, Width: 360, Height: 40, Radius: 4,
 		Padding: woxwidget.Insets{Left: 10, Top: 9, Right: 10, Bottom: 9}, Transparent: true,
-		BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.55), BorderWidth: 1,
+		BorderColor: windowGroupFadeColor(props.Theme.TextSecondary, 0.55), BorderWidth: 1,
 		Value: props.GroupName, Window: props.Window, Theme: props.Theme,
 		OnChanged: props.OnNameChanged,
 	})
 	children := []woxwidget.Widget{nameField}
 	if props.NameError != "" {
-		children = append(children, woxwidget.Text{Value: props.NameError, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.ErrorText})
+		children = append(children, woxwidget.Text{Value: props.NameError, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.Error})
 	}
 	left := woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 6, Children: children}
-	right := woxwidget.Text{Value: props.SelectDisplayLabel, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.ResultSubtitle}
+	right := woxwidget.Text{Value: props.SelectDisplayLabel, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.TextSecondary}
 	return woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 16, Children: []woxwidget.Widget{left, woxwidget.Expanded{Child: right}}}
 }
 
@@ -213,102 +212,10 @@ func windowGroupEditorBody(props WindowGroupEditorProps, width, height float32) 
 	}}
 }
 
-func windowGroupDisplayArrangement(props WindowGroupEditorProps, width, height float32) woxwidget.Widget {
-	if props.LoadingDisplays {
-		return windowGroupMessageBox(width, height, props.Theme, "…")
-	}
-	if props.DisplaysError != "" {
-		retry := woxcomponent.WoxButton(woxcomponent.ButtonProps{
-			ID: "window-group-retry-displays", Label: props.RetryLabel, Variant: woxcomponent.ButtonOutline, OnTap: props.OnRetryDisplays, Theme: props.Theme,
-		})
-		return woxwidget.Container{
-			Width: width, Height: height, Radius: 6, BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.35), BorderWidth: 1,
-			Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 8, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
-				woxwidget.Text{Value: props.DisplaysError, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.ErrorText},
-				retry,
-			}},
-		}
-	}
-	if len(props.DisplayTiles) == 0 {
-		return windowGroupMessageBox(width, height, props.Theme, props.NoDisplaysLabel)
-	}
-	minX, minY, maxX, maxY := displayDesktopBounds(props.DisplayTiles)
-	desktopWidth := max(1.0, float64(maxX-minX))
-	desktopHeight := max(1.0, float64(maxY-minY))
-	const padding = float32(24)
-	scale := min((width-padding*2)/float32(desktopWidth), (height-padding*2)/float32(desktopHeight))
-	contentWidth := float32(desktopWidth) * scale
-	contentHeight := float32(desktopHeight) * scale
-	offsetX := (width - contentWidth) / 2
-	offsetY := (height - contentHeight) / 2
-	children := make([]woxwidget.StackChild, 0, len(props.DisplayTiles))
-	for _, tile := range props.DisplayTiles {
-		rect := displayTileRect(tile)
-		left := offsetX + (rect.X-minX)*scale
-		top := offsetY + (rect.Y-minY)*scale
-		tileWidth := max(float32(90), rect.Width*scale)
-		tileHeight := max(float32(58), rect.Height*scale)
-		children = append(children, woxwidget.StackChild{
-			Left: left, Top: top, Child: windowGroupDisplayTile(props, tile, tileWidth, tileHeight),
-		})
-	}
-	return woxwidget.Container{
-		Width: width, Height: height, Radius: 6, Color: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.06),
-		BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.35), BorderWidth: 1,
-		Child: woxwidget.Stack{Width: width, Height: height, Children: children},
-	}
-}
-
-func windowGroupDisplayTile(props WindowGroupEditorProps, tile WindowGroupDisplayTileProps, width, height float32) woxwidget.Widget {
-	selectedColor := windowGroupSelectionColor()
-	border := windowGroupFadeColor(props.Theme.ResultSubtitle, 0.4)
-	borderWidth := float32(1)
-	background := props.Theme.QueryBackground
-	if tile.Selected {
-		border = windowGroupFadeColor(selectedColor, 0.9)
-		borderWidth = 2
-		background = windowGroupBlendColor(windowGroupFadeColor(selectedColor, 0.08), props.Theme.QueryBackground)
-	}
-	slotChildren := make([]woxwidget.StackChild, 0, len(tile.Slots))
-	for _, slot := range tile.Slots {
-		x, y, w, h := slotFractionRect(slot, width, height)
-		slotChildren = append(slotChildren, woxwidget.StackChild{
-			Left: x + 3, Top: y + 3, Child: windowGroupSlotTile(props, slot, tile.Selected, tile.Index, w-6, h-6),
-		})
-	}
-	content := woxwidget.Stack{Width: width, Height: height, Children: slotChildren}
-	if tile.IsPrimary {
-		content.Children = append(content.Children, woxwidget.StackChild{
-			Top: 6, Right: 6, AnchorRight: true, Child: woxwidget.Text{Value: props.PrimaryDisplayLabel, Style: woxui.TextStyle{Size: 10}, Color: props.Theme.ResultSubtitle},
-		})
-	}
-	tileSurface := woxwidget.Widget(woxwidget.Container{
-		Width: width, Height: height, Radius: 6, Color: background, BorderColor: border, BorderWidth: borderWidth, Child: content,
-	})
-	if tile.Selected {
-		tileSurface = woxwidget.Stack{Width: width, Height: height, Children: []woxwidget.StackChild{
-			{Left: -3, Top: -3, Child: woxwidget.Container{
-				Width: width + 6, Height: height + 6, Radius: 9,
-				BorderColor: windowGroupFadeColor(selectedColor, 0.22), BorderWidth: 3,
-			}},
-			{Child: tileSurface},
-		}}
-	}
-	return woxwidget.Gesture{
-		ID: fmt.Sprintf("window-group-display-%d", tile.Index),
-		OnTap: func() {
-			if props.OnSelectDisplay != nil {
-				props.OnSelectDisplay(tile.Index)
-			}
-		},
-		Child: tileSurface,
-	}
-}
-
 func windowGroupLayoutPanel(props WindowGroupEditorProps, width, height float32) woxwidget.Widget {
 	header := woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, Children: []woxwidget.Widget{
-		woxwidget.Text{Value: props.LayoutsLabel, Style: woxui.TextStyle{Size: 13, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle},
-		woxwidget.TextBlock{Value: props.LayoutsDescription, MaxLines: 3, LineHeight: 15, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.ResultSubtitle},
+		woxwidget.Text{Value: props.LayoutsLabel, Style: woxui.TextStyle{Size: 13, Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text},
+		woxwidget.TextBlock{Value: props.LayoutsDescription, MaxLines: 3, LineHeight: 15, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.TextSecondary},
 	}}
 	groups := make([]woxwidget.Widget, 0, len(props.LayoutGroups))
 	for _, group := range props.LayoutGroups {
@@ -317,10 +224,10 @@ func windowGroupLayoutPanel(props WindowGroupEditorProps, width, height float32)
 	scrollContent := woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 12, Children: append([]woxwidget.Widget{header}, groups...)}
 	scroll := woxcomponent.WoxScrollView(woxcomponent.ScrollViewProps{
 		Key: "window-group-layout-scroll", FillWidth: true, FillHeight: true,
-		Content: woxwidget.Constrained{FillWidth: true, Child: woxwidget.Container{Padding: woxwidget.UniformInsets(12), Child: scrollContent}}, ThumbColor: props.Theme.ResultSubtitle,
+		Content: woxwidget.Constrained{FillWidth: true, Child: woxwidget.Container{Padding: woxwidget.UniformInsets(12), Child: scrollContent}}, Theme: props.Theme, ThumbColor: props.Theme.Text,
 	})
 	return woxwidget.Container{
-		Width: width, Height: height, Padding: woxwidget.UniformInsets(1), Radius: 6, BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.35), BorderWidth: 1, Child: scroll,
+		Width: width, Height: height, Padding: woxwidget.UniformInsets(1), Radius: 6, BorderColor: windowGroupFadeColor(props.Theme.TextSecondary, 0.35), BorderWidth: 1, Child: scroll,
 	}
 }
 
@@ -330,7 +237,7 @@ func windowGroupLayoutGroup(props WindowGroupEditorProps, group WindowGroupLayou
 		cards = append(cards, windowGroupLayoutCard(props, layout))
 	}
 	return woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 8, Children: []woxwidget.Widget{
-		woxwidget.Text{Value: group.SlotCountLabel, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.ResultSubtitle},
+		woxwidget.Text{Value: group.SlotCountLabel, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.TextSecondary},
 		woxwidget.Wrap{Gap: windowGroupLayoutCardGap, RunGap: windowGroupLayoutCardGap, Children: cards},
 	}}
 }
@@ -338,11 +245,11 @@ func windowGroupLayoutGroup(props WindowGroupEditorProps, group WindowGroupLayou
 func windowGroupLayoutCard(props WindowGroupEditorProps, layout WindowGroupLayoutOptionProps) woxwidget.Widget {
 	selected := layout.Selected
 	background := woxui.Color{}
-	border := windowGroupFadeColor(props.Theme.ResultSubtitle, 0.35)
+	border := windowGroupFadeColor(props.Theme.TextSecondary, 0.35)
 	borderWidth := float32(1)
 	selectedColor := windowGroupSelectionColor()
 	if selected {
-		background = windowGroupBlendColor(windowGroupFadeColor(selectedColor, 0.14), props.Theme.ActionBackground)
+		background = windowGroupBlendColor(windowGroupFadeColor(selectedColor, 0.14), props.Theme.Surface)
 		border = selectedColor
 		borderWidth = 2
 	}
@@ -353,7 +260,7 @@ func windowGroupLayoutCard(props WindowGroupEditorProps, layout WindowGroupLayou
 		Padding: woxwidget.UniformInsets(7),
 		Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 5, Children: []woxwidget.Widget{
 			windowGroupMiniLayout(props, layout.Slots, windowGroupLayoutCardWidth-14, miniHeight),
-			woxwidget.Constrained{FillWidth: true, Child: woxwidget.Align{Height: 12, Horizontal: 0.5, Child: woxwidget.Text{Value: layout.Label, Style: woxui.TextStyle{Size: 10}, Color: props.Theme.ResultTitle}}},
+			woxwidget.Constrained{FillWidth: true, Child: woxwidget.Align{Height: 12, Horizontal: 0.5, Child: woxwidget.Text{Value: layout.Label, Style: woxui.TextStyle{Size: 10}, Color: props.Theme.Text}}},
 		}},
 	})
 	if selected {
@@ -386,23 +293,23 @@ func windowGroupMiniLayout(props WindowGroupEditorProps, slots []WindowGroupSlot
 		x, y, w, h := slotFractionRect(slot, width, height)
 		slotChildren = append(slotChildren, woxwidget.StackChild{
 			Left: x + 2, Top: y + 2, Child: woxwidget.Container{
-				Width: max(float32(1), w-4), Height: max(float32(1), h-4), Radius: 2, Color: windowGroupFadeColor(props.Theme.ActionSelected, 0.7),
+				Width: max(float32(1), w-4), Height: max(float32(1), h-4), Radius: 2, Color: windowGroupFadeColor(props.Theme.Accent, 0.7),
 			},
 		})
 	}
 	return woxwidget.Container{
-		Width: width, Height: height, Radius: 3, BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.45), BorderWidth: 1,
+		Width: width, Height: height, Radius: 3, BorderColor: windowGroupFadeColor(props.Theme.TextSecondary, 0.45), BorderWidth: 1,
 		Child: woxwidget.Stack{Width: width, Height: height, Children: slotChildren},
 	}
 }
 
 func windowGroupSlotTile(props WindowGroupEditorProps, slot WindowGroupSlotProps, selectedDisplay bool, displayIndex int, width, height float32) woxwidget.Widget {
 	hasApp := slot.AppName != ""
-	background := windowGroupFadeColor(props.Theme.ResultTitle, 0.055)
-	border := windowGroupFadeColor(props.Theme.ResultSubtitle, 0.38)
+	background := windowGroupFadeColor(props.Theme.Text, 0.055)
+	border := windowGroupFadeColor(props.Theme.TextSecondary, 0.38)
 	if hasApp {
-		background = windowGroupFadeColor(props.Theme.ActionSelected, 0.28)
-		border = windowGroupFadeColor(props.Theme.ActionSelected, 0.55)
+		background = windowGroupFadeColor(props.Theme.Accent, 0.28)
+		border = windowGroupFadeColor(props.Theme.Accent, 0.55)
 	}
 	var content woxwidget.Widget
 	if hasApp {
@@ -414,7 +321,7 @@ func windowGroupSlotTile(props WindowGroupEditorProps, slot WindowGroupSlotProps
 		}
 		content = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 6, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
 			icon,
-			woxwidget.Text{Value: slot.AppName, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle},
+			woxwidget.Text{Value: slot.AppName, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text},
 		}}
 	} else {
 		addIcon := woxwidget.Widget(woxwidget.Container{Width: 15, Height: 15})
@@ -423,7 +330,7 @@ func windowGroupSlotTile(props WindowGroupEditorProps, slot WindowGroupSlotProps
 		}
 		content = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 5, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
 			addIcon,
-			woxwidget.Text{Value: props.ChooseAppLabel, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.ResultSubtitle},
+			woxwidget.Text{Value: props.ChooseAppLabel, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.TextSecondary},
 		}}
 	}
 	tile := woxwidget.Container{
@@ -488,11 +395,10 @@ func WindowGroupUrlEditor(props WindowGroupUrlEditorProps) woxwidget.Widget {
 
 // windowGroupURLState owns dialog-local rows so cancel never mutates the workspace assignment.
 type windowGroupURLState struct {
-	urls          []string
-	rowEditor     int
-	draft         string
-	draftError    string
-	deletePending int
+	urls       []string
+	rowEditor  int
+	draft      string
+	draftError string
 }
 
 func (s *windowGroupURLState) InitState(_ woxwidget.StateContext, widget any) {
@@ -504,7 +410,6 @@ func (s *windowGroupURLState) InitState(_ woxwidget.StateContext, widget any) {
 		}
 	}
 	s.rowEditor = -2
-	s.deletePending = -1
 }
 
 func (s *windowGroupURLState) DidUpdateWidget(_ woxwidget.StateContext, _, _ any) {}
@@ -517,20 +422,6 @@ func (s *windowGroupURLState) Build(context woxwidget.StateContext, widget any) 
 	layers := []woxwidget.StackChild{{Child: main}}
 	if s.rowEditor >= -1 {
 		layers = append(layers, woxwidget.StackChild{Child: s.buildRowEditor(context, props)})
-	}
-	if s.deletePending >= 0 {
-		layers = append(layers, woxwidget.StackChild{Child: FormTableDeleteDialog(FormTableDeleteDialogProps{
-			Width: props.Width, Height: props.Height, Message: props.DeleteConfirmation, CancelLabel: props.CancelLabel, DeleteLabel: props.DeleteLabel, Theme: props.Theme,
-			OnCancel: func() { context.SetState(func() { s.deletePending = -1 }) },
-			OnDelete: func() {
-				context.SetState(func() {
-					if s.deletePending >= 0 && s.deletePending < len(s.urls) {
-						s.urls = append(s.urls[:s.deletePending], s.urls[s.deletePending+1:]...)
-					}
-					s.deletePending = -1
-				})
-			},
-		})})
 	}
 	return woxwidget.Stack{Width: props.Width, Height: props.Height, Children: layers}
 }
@@ -549,7 +440,7 @@ func (s *windowGroupURLState) buildDialog(context woxwidget.StateContext, props 
 	table := FormTableField(FormTableFieldProps{
 		ID: "window-group-url-table", Width: innerWidth, Height: tableHeight, MaxHeight: 120, InlineTitle: true, HideCloneAction: true,
 		Columns: []FormTableColumn{{Label: "URL", Width: 360}}, Rows: rows,
-		AddLabel: props.AddLabel, EditLabel: props.EditLabel, DeleteLabel: props.DeleteLabel, OperationLabel: props.OperationLabel, EmptyLabel: props.EmptyLabel,
+		AddLabel: props.AddLabel, EditLabel: props.EditLabel, DeleteLabel: props.DeleteLabel, ConfirmDeleteLabel: props.DeleteConfirmation, OperationLabel: props.OperationLabel, EmptyLabel: props.EmptyLabel,
 		AddIcon: props.AddIcon, EditIcon: props.EditIcon, DeleteIcon: props.DeleteIcon, EmptyIcon: props.EmptyIcon, Theme: props.Theme,
 		OnAdd: func() {
 			context.SetState(func() {
@@ -570,7 +461,7 @@ func (s *windowGroupURLState) buildDialog(context woxwidget.StateContext, props 
 		},
 		OnDeleteRow: func(index int) {
 			if index >= 0 && index < len(s.urls) {
-				context.SetState(func() { s.deletePending = index })
+				context.SetState(func() { s.urls = append(s.urls[:index], s.urls[index+1:]...) })
 			}
 		},
 	})
@@ -590,13 +481,13 @@ func (s *windowGroupURLState) buildDialog(context woxwidget.StateContext, props 
 		}},
 	)
 	content := woxwidget.Flex{Axis: woxwidget.Vertical, Children: []woxwidget.Widget{
-		woxwidget.Container{Width: innerWidth, Height: 28, Child: woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: 16}, Color: props.Theme.ResultTitle}},
-		woxwidget.Container{Width: innerWidth, Height: 22, Child: woxwidget.Text{Value: props.Description, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.ResultSubtitle}},
+		woxwidget.Container{Width: innerWidth, Height: 28, Child: woxwidget.Text{Value: props.Title, Style: woxui.TextStyle{Size: 16}, Color: props.Theme.Text}},
+		woxwidget.Container{Width: innerWidth, Height: 22, Child: woxwidget.Text{Value: props.Description, Style: woxui.TextStyle{Size: 12}, Color: props.Theme.TextSecondary}},
 		table,
 		woxwidget.Container{Width: innerWidth, Height: 50, Padding: woxwidget.Insets{Top: 6}, Child: windowGroupExtensionStatus(props, innerWidth)},
 		actions,
 	}}
-	border := windowGroupFadeColor(props.Theme.PreviewSplit, 0.9)
+	border := windowGroupFadeColor(props.Theme.Border, 0.9)
 	return woxcomponent.WoxDialog(woxcomponent.DialogProps{
 		ID: "window-group-url-editor", Label: props.Title, Width: panelWidth, Height: panelHeight,
 		OverlayWidth: props.Width, OverlayHeight: props.Height, BackdropID: "window-group-url-backdrop", BackdropAlpha: 210,
@@ -615,7 +506,7 @@ func (s *windowGroupURLState) buildRowEditor(context woxwidget.StateContext, pro
 	field := woxcomponent.WoxTextField(woxcomponent.TextFieldProps{
 		ID: "window-group-url-row-value", Label: "URL", Hint: "URL", Width: innerWidth, Height: 40, Radius: 4,
 		Padding: woxwidget.Insets{Left: 10, Top: 9, Right: 10, Bottom: 9}, Transparent: true,
-		BorderColor: windowGroupFadeColor(props.Theme.ResultSubtitle, 0.55), BorderWidth: 1,
+		BorderColor: windowGroupFadeColor(props.Theme.TextSecondary, 0.55), BorderWidth: 1,
 		Value: s.draft, Window: props.Window, Theme: props.Theme,
 		OnChanged: func(value string) { context.SetState(func() { s.draft = value; s.draftError = "" }) },
 	})
@@ -639,11 +530,11 @@ func (s *windowGroupURLState) buildRowEditor(context woxwidget.StateContext, pro
 		}},
 	)
 	children := []woxwidget.Widget{
-		woxwidget.Container{Width: innerWidth, Height: 30, Child: woxwidget.Text{Value: title, Style: woxui.TextStyle{Size: 14, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ActionText}},
+		woxwidget.Container{Width: innerWidth, Height: 30, Child: woxwidget.Text{Value: title, Style: woxui.TextStyle{Size: 14, Weight: woxui.FontWeightSemibold}, Color: props.Theme.Text}},
 		field,
 	}
 	if s.draftError != "" {
-		children = append(children, woxwidget.Container{Width: innerWidth, Height: 22, Padding: woxwidget.Insets{Top: 4}, Child: woxwidget.Text{Value: s.draftError, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.ErrorText}})
+		children = append(children, woxwidget.Container{Width: innerWidth, Height: 22, Padding: woxwidget.Insets{Top: 4}, Child: woxwidget.Text{Value: s.draftError, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.Error}})
 	}
 	children = append(children, actions)
 	panelHeight := float32(166)
@@ -665,7 +556,7 @@ func windowGroupExtensionStatus(props WindowGroupUrlEditorProps, width float32) 
 	icon := props.ExtensionDisconnectedIcon
 	label := props.ExtensionDisconnectedLabel
 	if props.ExtensionChecking {
-		accent = props.Theme.ResultSubtitle
+		accent = props.Theme.TextSecondary
 		icon = props.ExtensionLoadingIcon
 		label = "..."
 	} else if props.ExtensionConnected {
@@ -692,7 +583,7 @@ func windowGroupExtensionStatus(props WindowGroupUrlEditorProps, width float32) 
 			woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 3, Children: installChildren},
 		}}})
 	} else {
-		content = append(content, woxwidget.Expanded{Child: woxwidget.TextBlock{Value: label, Height: 18, MaxLines: 1, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.ActionText}})
+		content = append(content, woxwidget.Expanded{Child: woxwidget.TextBlock{Value: label, Height: 18, MaxLines: 1, Style: woxui.TextStyle{Size: 11}, Color: props.Theme.Text}})
 	}
 	statusRow := woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 6, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: content}
 	box := woxwidget.Container{Width: width, Height: 40, Radius: 4, Color: background, BorderColor: border, BorderWidth: 1,
@@ -719,39 +610,15 @@ func normalizeWindowGroupURL(raw string) string {
 	return ""
 }
 
-func windowGroupMessageBox(width, height float32, theme woxcomponent.Theme, message string) woxwidget.Widget {
+func windowGroupMessageBox(width, height float32, theme woxcomponent.ControlTheme, message string) woxwidget.Widget {
 	return woxwidget.Container{
-		Width: width, Height: height, Radius: 6, BorderColor: windowGroupFadeColor(theme.ResultSubtitle, 0.35), BorderWidth: 1,
-		Child: woxwidget.Align{Width: width, Height: height, Horizontal: 0.5, Vertical: 0.5, Child: woxwidget.Text{Value: message, Style: woxui.TextStyle{Size: 13}, Color: theme.ResultSubtitle}},
+		Width: width, Height: height, Radius: 6, BorderColor: windowGroupFadeColor(theme.TextSecondary, 0.35), BorderWidth: 1,
+		Child: woxwidget.Align{Width: width, Height: height, Horizontal: 0.5, Vertical: 0.5, Child: woxwidget.Text{Value: message, Style: woxui.TextStyle{Size: 13}, Color: theme.TextSecondary}},
 	}
-}
-
-func displayDesktopBounds(tiles []WindowGroupDisplayTileProps) (minX, minY, maxX, maxY float32) {
-	if len(tiles) == 0 {
-		return 0, 0, 1, 1
-	}
-	first := displayTileRect(tiles[0])
-	minX, minY, maxX, maxY = first.X, first.Y, first.X+first.Width, first.Y+first.Height
-	for _, tile := range tiles[1:] {
-		rect := displayTileRect(tile)
-		minX = min(minX, rect.X)
-		minY = min(minY, rect.Y)
-		maxX = max(maxX, rect.X+rect.Width)
-		maxY = max(maxY, rect.Y+rect.Height)
-	}
-	return minX, minY, maxX, maxY
 }
 
 type displayRect struct {
 	X, Y, Width, Height float32
-}
-
-func displayTileRect(tile WindowGroupDisplayTileProps) displayRect {
-	rect := tile.Bounds
-	if rect.Width <= 0 || rect.Height <= 0 {
-		rect = tile.WorkArea
-	}
-	return displayRect{X: float32(rect.X), Y: float32(rect.Y), Width: max(1, float32(rect.Width)), Height: max(1, float32(rect.Height))}
 }
 
 func slotFractionRect(slot WindowGroupSlotProps, width, height float32) (x, y, w, h float32) {

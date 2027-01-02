@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"wox/common"
 	"wox/setting"
@@ -10,14 +9,40 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestQueryResponseAutoRecordQueryHistoryStaysInsideCore(t *testing.T) {
-	data, err := json.Marshal(QueryResponse{AutoRecordQueryHistory: true})
-	assert.NoError(t, err)
-	assert.False(t, strings.Contains(string(data), "AutoRecordQueryHistory"))
+func TestPreviewOnlyQueryLayoutHidesResultList(t *testing.T) {
+	icon := common.NewWoxImageEmoji("🔗")
+	layout := previewOnlyQueryLayout(&icon)
 
+	assert.Equal(t, &icon, layout.Icon)
+	if assert.NotNil(t, layout.ResultPreviewWidthRatio) {
+		assert.Equal(t, 0.0, *layout.ResultPreviewWidthRatio)
+	}
+	assert.Nil(t, layout.GridLayout)
+	assert.False(t, layout.ChatMode)
+}
+
+func TestQueryResponseCarriesPluginPreviewToUI(t *testing.T) {
 	var response QueryResponse
-	assert.NoError(t, json.Unmarshal([]byte(`{"AutoRecordQueryHistory":true}`), &response))
-	assert.False(t, response.AutoRecordQueryHistory)
+	assert.NoError(t, json.Unmarshal([]byte(`{"PluginPreview":{"PreviewType":"text","PreviewData":"player"}}`), &response))
+	if assert.NotNil(t, response.PluginPreview) {
+		assert.Equal(t, "player", response.ToUI().PluginPreview.PreviewData)
+	}
+}
+
+// TestQueryLayoutWindowSizeStaysInsideCore guards the internal sizing contract in both directions.
+func TestQueryLayoutWindowSizeStaysInsideCore(t *testing.T) {
+	layout := QueryLayout{WindowWidth: 640, WindowHeight: 720}
+	merged := (&Manager{}).mergeQueryLayouts(QueryLayout{}, layout)
+	assert.Equal(t, layout, merged)
+
+	data, err := json.Marshal(QueryResponse{Layout: merged})
+	assert.NoError(t, err)
+	assert.NotContains(t, string(data), "WindowWidth")
+	assert.NotContains(t, string(data), "WindowHeight")
+	var response QueryResponse
+	assert.NoError(t, json.Unmarshal([]byte(`{"Layout":{"WindowWidth":640,"WindowHeight":720}}`), &response))
+	assert.Zero(t, response.Layout.WindowWidth)
+	assert.Zero(t, response.Layout.WindowHeight)
 }
 
 func getFakePluginInstances() []*Instance {
@@ -35,16 +60,16 @@ func getFakePluginInstances() []*Instance {
 						Description: common.I18nString("Uninstall Wox plugins"),
 					},
 					{
-						Command:     "dev.list",
-						Description: common.I18nString("List dev plugins"),
+						Command:     "cache.list",
+						Description: common.I18nString("List cache entries"),
 					},
 					{
-						Command:     "dev.remove",
-						Description: common.I18nString("Remove dev plugin"),
+						Command:     "cache.remove",
+						Description: common.I18nString("Remove cache entry"),
 					},
 					{
-						Command:     "dev.reload",
-						Description: common.I18nString("Reload dev plugin"),
+						Command:     "cache.reload",
+						Description: common.I18nString("Reload cache"),
 					},
 				},
 			},
@@ -78,6 +103,18 @@ func Test_NewQuery(t *testing.T) {
 	assert.Equal(t, q.TriggerKeyword, "")
 	assert.Equal(t, q.Command, "")
 	assert.Equal(t, q.Search, "other install q q1")
+}
+
+func TestShellTriggerRequiresSpace(t *testing.T) {
+	shell := &Instance{IsSystemPlugin: true, Metadata: Metadata{TriggerKeywords: []string{">", "*"}}}
+	query, owner := newQueryInputWithPlugins(">", []*Instance{shell})
+	assert.Nil(t, owner)
+	assert.True(t, query.IsGlobalQuery())
+
+	query, owner = newQueryInputWithPlugins("> ", []*Instance{shell})
+	assert.Same(t, shell, owner)
+	assert.Equal(t, ">", query.TriggerKeyword)
+	assert.Empty(t, query.Search)
 }
 
 func Test_BuildQueryCompletionHint_Command(t *testing.T) {
@@ -157,7 +194,7 @@ func Test_BuildQueryCompletionHint_NoHintForNonPrefixHistory(t *testing.T) {
 }
 
 func Test_BuildQueryCompletionHint_NoCommandHintForAmbiguousCommandPrefix(t *testing.T) {
-	q, pluginInstance := newQueryInputWithPlugins("wpm d", getFakePluginInstances())
+	q, pluginInstance := newQueryInputWithPlugins("wpm c", getFakePluginInstances())
 
 	hint := BuildQueryCompletionHint(q, pluginInstance, nil)
 
@@ -165,12 +202,12 @@ func Test_BuildQueryCompletionHint_NoCommandHintForAmbiguousCommandPrefix(t *tes
 }
 
 func Test_BuildQueryCompletionHint_CommandHintWhenPrefixBecomesUnique(t *testing.T) {
-	q, pluginInstance := newQueryInputWithPlugins("wpm dev.rel", getFakePluginInstances())
+	q, pluginInstance := newQueryInputWithPlugins("wpm cache.rel", getFakePluginInstances())
 
 	hint := BuildQueryCompletionHint(q, pluginInstance, nil)
 
 	assert.NotNil(t, hint)
-	assert.Equal(t, "wpm dev.reload ", hint.CompletionText)
+	assert.Equal(t, "wpm cache.reload ", hint.CompletionText)
 	assert.Equal(t, "oad ", hint.Suffix)
 	assert.Equal(t, QueryCompletionSourceCommand, hint.Source)
 }
@@ -210,6 +247,7 @@ func Test_BuildQueryCompletionHint_GlobalHistoryAfterMinimumInput(t *testing.T) 
 	assert.Equal(t, "git status", hint.CompletionText)
 	assert.Equal(t, " status", hint.Suffix)
 	assert.Equal(t, QueryCompletionSourceHistory, hint.Source)
+	assert.Equal(t, queryCompletionGlobalHistoryMinLen, hint.DeletionReuseMinLength)
 }
 
 func Test_BuildQueryCompletionHint_CommandPrefixBeatsLongerHistory(t *testing.T) {
@@ -230,6 +268,7 @@ func Test_BuildQueryCompletionHint_CommandPrefixBeatsLongerHistory(t *testing.T)
 	assert.Equal(t, "wpm install ", hint.CompletionText)
 	assert.Equal(t, "tall ", hint.Suffix)
 	assert.Equal(t, QueryCompletionSourceCommand, hint.Source)
+	assert.Zero(t, hint.DeletionReuseMinLength)
 }
 
 func Test_BuildQueryCompletionHint_CommandArgumentHistory(t *testing.T) {
@@ -250,6 +289,7 @@ func Test_BuildQueryCompletionHint_CommandArgumentHistory(t *testing.T) {
 	assert.Equal(t, "wpm install github", hint.CompletionText)
 	assert.Equal(t, "thub", hint.Suffix)
 	assert.Equal(t, QueryCompletionSourceHistory, hint.Source)
+	assert.Zero(t, hint.DeletionReuseMinLength)
 }
 
 func Test_BuildQueryCompletionHint_NoHintWhenOriginalInputPrefixDoesNotMatchCompletion(t *testing.T) {
@@ -258,4 +298,35 @@ func Test_BuildQueryCompletionHint_NoHintWhenOriginalInputPrefixDoesNotMatchComp
 	hint := BuildQueryCompletionHintForInputPrefix(q, pluginInstance, nil, "wi")
 
 	assert.Nil(t, hint)
+}
+
+func TestRankAboveUsageIsNotDecodedFromPluginJSON(t *testing.T) {
+	var result QueryResult
+	err := json.Unmarshal([]byte(`{"Title":"..","RankAboveUsage":true,"Score":1000}`), &result)
+	assert.NoError(t, err)
+	assert.False(t, result.RankAboveUsage)
+	assert.Equal(t, "..", result.Title)
+	assert.Equal(t, int64(1000), result.Score)
+}
+
+func TestQueryResultAcceptsLegacyScoreKey(t *testing.T) {
+	var legacy QueryResult
+	err := json.Unmarshal([]byte(`{"Title":"Open","ScoreKey":"open_system_settings"}`), &legacy)
+	assert.NoError(t, err)
+	assert.Equal(t, "open_system_settings", legacy.IdentityKey)
+
+	var snake QueryResult
+	err = json.Unmarshal([]byte(`{"Title":"Open","score_key":"open_system_settings"}`), &snake)
+	assert.NoError(t, err)
+	assert.Equal(t, "open_system_settings", snake.IdentityKey)
+
+	var current QueryResult
+	err = json.Unmarshal([]byte(`{"Title":"Open","IdentityKey":"open_system_settings","score_key":"old"}`), &current)
+	assert.NoError(t, err)
+	assert.Equal(t, "open_system_settings", current.IdentityKey)
+
+	var snakeIdentity QueryResult
+	err = json.Unmarshal([]byte(`{"Title":"Open","identity_key":"open_system_settings","score_key":"old"}`), &snakeIdentity)
+	assert.NoError(t, err)
+	assert.Equal(t, "open_system_settings", snakeIdentity.IdentityKey)
 }

@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -28,6 +29,8 @@ type settingsSearchResult struct {
 	subtitle    string
 	icon        woxImage
 	tab         string
+	mode        string
+	navID       string
 	settingKey  string
 	pluginID    string
 	searchTexts []string
@@ -36,61 +39,93 @@ type settingsSearchResult struct {
 
 var builtInSettingSearchAliases = map[string][]string{
 	"MainHotkey":                {"shortcut", "main hotkey"},
+	"RefinementHotkey":          {"filter", "refinement", "shortcut"},
+	"PreviewToggleHotkey":       {"preview", "toggle preview", "shortcut"},
+	"RecallQueryHotkey":         {"query history", "previous query", "shortcut"},
+	"ClearQueryHotkey":          {"clear", "clear query", "prompt", "shortcut"},
+	"ActionPanelHotkey":         {"action hotkey", "more actions", "action panel"},
+	"NavigationBindings":        {"navigation", "emacs", "vim", "custom"},
+	"NavigationUpHotkey":        {"navigation", "up", "previous", "shortcut"},
+	"NavigationDownHotkey":      {"navigation", "down", "next", "shortcut"},
+	"NavigationLeftHotkey":      {"navigation", "left", "shortcut"},
+	"NavigationRightHotkey":     {"navigation", "right", "shortcut"},
 	"UsePinYin":                 {"pinyin"},
 	"LangCode":                  {"language"},
-	"ShowPosition":              {"position"},
+	"ShowPosition":              {"position", "monitor", "display"},
+	"ShowDisplay":               {"screen"},
 	"ShowTray":                  {"tray"},
 	"AppWidth":                  {"width"},
 	"AppFontFamily":             {"font"},
 	"EnableGlance":              {"glance"},
+	"ShowHomepageResults":       {"homepage", "frequent results", "首页", "常用结果"},
 	"AIProviders":               {"ai provider", "api key", "model"},
+	"AIBuiltinTools":            {"builtin", "tool", "enable", "disable"},
+	"AIDisabledBuiltinTools":    {"builtin", "tool", "enable", "disable"},
 	"AIMCPServers":              {"mcp", "tool", "server"},
 	"AISkills":                  {"skill", "repo", "path"},
+	"DeveloperAPIEnabled":       {"developer", "dev", "http", "api", "token"},
+	"DeveloperAPIPort":          {"api", "port"},
+	defaultAppsKey:              {"file manager", "default apps", "文件管理器"},
 	"HttpProxyEnabled":          {"proxy"},
 	"HttpProxyUrl":              {"proxy url"},
 	"EnableAnonymousUsageStats": {"telemetry", "analytics"},
 }
 
-// loadSettingsSearchPlugins keeps the search index independent from the installed/store plugin page state.
-// The controller owns the loading/loaded/error/plugins state and the load guard; the App still drives
-// the call so it can invalidate the settings window at the right lifecycle points.
-func (a *App) loadSettingsSearchPlugins() {
-	a.invalidateSettingsWindow()
-	if err := a.settingsSearch.ReloadPlugins(a.lifecycleCtx, a.services, a.sessionID); err != nil {
-		return
-	}
-	_ = a.runOnUI("cache installed plugin catalog", func() {
-		a.pluginSettings.cachePlugins(false, a.settingsSearch.Plugins())
-	})
-}
-
 // settingsSearchResults builds one ranked index across built-in controls, sections, plugins, and plugin settings.
-func (a *App) settingsSearchResults(snapshot settingsSnapshot) []settingsSearchResult {
+func (c *settingsSearchController) settingsSearchResults(snapshot settingsSnapshot) []settingsSearchResult {
 	query := strings.TrimSpace(snapshot.search.Query.Text)
 	if query == "" {
 		return nil
 	}
 
 	candidates := make([]settingsSearchResult, 0, 96)
-	for _, tab := range settingTabs(snapshot.isDev) {
-		tabLabel := a.settingsSearchTabLabel(tab, snapshot.isDev)
-		candidates = append(candidates, settingsSearchResult{
-			kind: settingsSearchSection, title: tabLabel, subtitle: "Settings section", tab: tab.id,
-			searchTexts: []string{tab.id, tabLabel},
+	navSpecs := settingNavSpecs(snapshot.isDev)
+	// The widget manager is reached from General, so it has no sidebar row of its own.
+	if snapshot.widgetsAvailable {
+		navSpecs = append(navSpecs, settingNavSpec{
+			id: "general.widgets", tab: "general", mode: widgetSettingsPath, depth: 1,
+			labelKey: "ui_widget_title", fallback: "Widgets",
+			searchAliases: []string{"widget", "Manage widgets", "i18n:ui_widget_manage", "小组件", "Homepage widgets", "首页小组件", "首页卡片"},
 		})
+	}
+	for _, spec := range navSpecs {
+		if spec.parent || spec.tab == "" {
+			continue
+		}
+		title := c.settingNavLabel(spec)
+		subtitle := c.settingsSearchNavSubtitle(spec, navSpecs)
+		texts := []string{spec.id, spec.fallback, title, subtitle, compactSettingsSearchText(spec.fallback), compactSettingsSearchText(title)}
+		for _, alias := range spec.searchAliases {
+			texts = append(texts, c.language.translate(alias))
+		}
+		candidates = append(candidates, settingsSearchResult{
+			kind: settingsSearchSection, title: title, subtitle: subtitle, tab: spec.tab, mode: spec.mode, navID: spec.id,
+			searchTexts: normalizeSettingsSearchTexts(texts),
+		})
+	}
+	for _, tab := range settingTabs(snapshot.isDev) {
+		tabLabel := c.settingsSearchTabLabel(tab, snapshot.isDev)
 		tabSnapshot := snapshot
 		tabSnapshot.tab = tab.id
 		for _, item := range settingItemsForSnapshot(tabSnapshot) {
-			item = a.localizedSettingItem(item)
+			item = c.localizedSettingItem(item)
 			texts := []string{item.key, item.title, tabLabel}
+			for _, child := range item.hiddenChildren {
+				texts = append(texts, child.key, c.language.translate(c.localizedSettingItem(child).title))
+				texts = append(texts, builtInSettingSearchAliases[child.key]...)
+			}
+			if item.key == "DeveloperAPIToken" {
+				texts = append(texts, c.language.translate("i18n:ui_dev_copy_token"), c.language.translate("i18n:ui_dev_rotate_token"))
+			}
 			texts = append(texts, builtInSettingSearchAliases[item.key]...)
 			candidates = append(candidates, settingsSearchResult{
 				kind: settingsSearchSetting, title: item.title, subtitle: tabLabel, tab: tab.id, settingKey: item.key, searchTexts: normalizeSettingsSearchTexts(texts),
 			})
 		}
 	}
-	candidates = append(candidates, a.settingsFormSearchCandidates(snapshot.hotkey.Form, "general", "General")...)
-	candidates = append(candidates, a.settingsFormSearchCandidates(snapshot.ai.Form, "ai", "AI")...)
+	candidates = append(candidates, c.settingsFormSearchCandidates(snapshot.hotkey.Form, "hotkey", "Hotkey")...)
+	candidates = append(candidates, c.settingsFormSearchCandidates(snapshot.general.Form, "general", "General")...)
+	candidates = append(candidates, c.settingsFormSearchCandidates(snapshot.ai.Form, "ai", "AI")...)
 
 	plugins := snapshot.search.Plugins
 	if len(plugins) == 0 && !snapshot.plugins.PluginsStore {
@@ -107,13 +142,13 @@ func (a *App) settingsSearchResults(snapshot settingsSnapshot) []settingsSearchR
 		})
 		for _, definition := range plugin.SettingDefinitions {
 			key := strings.TrimSpace(definition.Value.Key)
-			title := a.formDefinitionSearchTitle(definition)
+			title := c.formDefinitionSearchTitle(definition)
 			if key == "" || title == "" {
 				continue
 			}
 			texts := []string{key, title}
 			for _, alias := range definition.SearchAliases {
-				texts = append(texts, a.translate(alias))
+				texts = append(texts, c.language.translate(alias))
 			}
 			candidates = append(candidates, settingsSearchResult{
 				kind: settingsSearchPluginSetting, title: title, subtitle: pluginTitle, icon: plugin.Icon, tab: "plugins", pluginID: plugin.ID, settingKey: key,
@@ -145,30 +180,65 @@ func (a *App) settingsSearchResults(snapshot settingsSnapshot) []settingsSearchR
 }
 
 // settingsSearchTabLabel uses the same localized navigation label shown by the destination page.
-func (a *App) settingsSearchTabLabel(tab settingTab, isDev bool) string {
+func (c *settingsSearchController) settingsSearchTabLabel(tab settingTab, isDev bool) string {
 	for _, spec := range settingNavSpecs(isDev) {
 		if spec.tab == tab.id {
-			return a.settingNavLabel(spec)
+			return c.settingNavLabel(spec)
 		}
 	}
 	return tab.label
 }
 
-func (a *App) settingsFormSearchCandidates(form *formFieldsSnapshot, tab, subtitle string) []settingsSearchResult {
+// settingsSearchNavSubtitle uses the parent group for nested pages so Theme Editor ranks under Themes.
+func (c *settingsSearchController) settingsSearchNavSubtitle(spec settingNavSpec, specs []settingNavSpec) string {
+	if spec.depth == 0 {
+		return "Settings section"
+	}
+	parentID, _, found := strings.Cut(spec.id, ".")
+	if !found {
+		return "Settings section"
+	}
+	for _, candidate := range specs {
+		if candidate.id == parentID {
+			return c.settingNavLabel(candidate)
+		}
+	}
+	return "Settings section"
+}
+
+// settingsSearchNavItem reconstructs the sidebar destination stored on a section result.
+func settingsSearchNavItem(result settingsSearchResult) settingNavSpec {
+	return settingNavSpec{id: result.navID, tab: result.tab, mode: result.mode}
+}
+
+// compactSettingsSearchText lets "themeeditor" match labels such as Theme Editor.
+func compactSettingsSearchText(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value))
+	for _, r := range value {
+		if unicode.IsSpace(r) || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	return builder.String()
+}
+
+func (c *settingsSearchController) settingsFormSearchCandidates(form *formFieldsSnapshot, tab, subtitle string) []settingsSearchResult {
 	if form == nil {
 		return nil
 	}
 	results := make([]settingsSearchResult, 0, len(form.definitions))
 	for _, definition := range form.definitions {
 		key := strings.TrimSpace(definition.Value.Key)
-		title := a.formDefinitionSearchTitle(definition)
+		title := c.formDefinitionSearchTitle(definition)
 		if key == "" || title == "" {
 			continue
 		}
 		texts := []string{key, title, subtitle}
 		texts = append(texts, builtInSettingSearchAliases[key]...)
 		for _, alias := range definition.SearchAliases {
-			texts = append(texts, a.translate(alias))
+			texts = append(texts, c.language.translate(alias))
 		}
 		results = append(results, settingsSearchResult{
 			kind: settingsSearchSetting, title: title, subtitle: subtitle, tab: tab, settingKey: key, searchTexts: normalizeSettingsSearchTexts(texts),
@@ -177,12 +247,12 @@ func (a *App) settingsFormSearchCandidates(form *formFieldsSnapshot, tab, subtit
 	return results
 }
 
-func (a *App) formDefinitionSearchTitle(definition formDefinition) string {
+func (c *settingsSearchController) formDefinitionSearchTitle(definition formDefinition) string {
 	title := definition.Value.Title
 	if title == "" {
 		title = definition.Value.Label
 	}
-	return strings.TrimSpace(a.translate(title))
+	return strings.TrimSpace(c.language.translate(title))
 }
 
 func normalizeSettingsSearchTexts(texts []string) []string {
@@ -223,104 +293,104 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (a *App) focusSettingsSearch(selectAll bool) {
-	if a.settingsSearch.Editor() == nil {
-		a.settingsSearch.SetEditor(woxwidget.NewTextEditingController(""))
+func (c *settingsSearchController) focusSettingsSearch(selectAll bool) {
+	if c.Editor() == nil {
+		c.SetEditor(woxwidget.NewTextEditingController(""))
 	}
-	if selectAll && a.settingsSearch.Editor() != nil {
-		editor := a.settingsSearch.Editor()
+	if selectAll && c.Editor() != nil {
+		editor := c.Editor()
 		editor.SetText(editor.Text(), true)
 	}
-	a.settingsSearch.SetFocused(true)
-	a.pluginSettings.SetSearchFocused(false)
-	a.themeSettings.SetThemeSearchFocused(false)
+	c.SetFocused(true)
+	c.pluginSettings().SetSearchFocused(false)
+	c.themeSettings().SetThemeSearchFocused(false)
 	queryText := ""
-	if editor := a.settingsSearch.Editor(); editor != nil {
+	if editor := c.Editor(); editor != nil {
 		queryText = strings.TrimSpace(editor.State().Text)
 	}
-	a.settingsSearch.SetPanel(queryText != "")
-	host := a.settingsHost
+	c.SetPanel(queryText != "")
+	host := c.settings.host
 	if host != nil {
 		host.RequestFocus(woxwidget.Key("settings-search-field"))
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // setSettingsSearchFocused keeps controller routing aligned with the retained text-field focus.
-func (a *App) setSettingsSearchFocused(focused bool) {
-	if a.settingsSearch.Editor() == nil {
-		a.settingsSearch.SetEditor(woxwidget.NewTextEditingController(""))
+func (c *settingsSearchController) setSettingsSearchFocused(focused bool) {
+	if c.Editor() == nil {
+		c.SetEditor(woxwidget.NewTextEditingController(""))
 	}
-	a.settingsSearch.SetFocused(focused)
+	c.SetFocused(focused)
 	if focused {
-		a.pluginSettings.SetSearchFocused(false)
-		a.themeSettings.SetThemeSearchFocused(false)
+		c.pluginSettings().SetSearchFocused(false)
+		c.themeSettings().SetThemeSearchFocused(false)
 		queryText := ""
-		if editor := a.settingsSearch.Editor(); editor != nil {
+		if editor := c.Editor(); editor != nil {
 			queryText = strings.TrimSpace(editor.State().Text)
 		}
-		a.settingsSearch.SetPanel(queryText != "")
+		c.SetPanel(queryText != "")
 	} else {
-		a.settingsSearch.SetPanel(false)
+		c.SetPanel(false)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // setSettingsSearchValue applies accessibility value changes through the same search state.
-func (a *App) setSettingsSearchValue(value string) error {
-	if a.settingsSearch.Editor() == nil {
-		a.settingsSearch.SetEditor(woxwidget.NewTextEditingController(value))
+func (c *settingsSearchController) setSettingsSearchValue(value string) error {
+	if c.Editor() == nil {
+		c.SetEditor(woxwidget.NewTextEditingController(value))
 	} else {
-		editor := a.settingsSearch.Editor()
+		editor := c.Editor()
 		if editor.Text() != value {
 			editor.SetText(value, false)
 		}
 	}
-	a.settingsSearch.SetPanel(strings.TrimSpace(value) != "")
-	a.settingsSearch.SetSelected(0)
-	a.invalidateSettingsWindow()
+	c.SetPanel(strings.TrimSpace(value) != "")
+	c.SetSelected(0)
+	c.settings.invalidateSettingsWindow()
 	return nil
 }
 
-func (a *App) clearSettingsSearch() {
-	if a.settingsSearch.Editor() == nil {
-		a.settingsSearch.SetEditor(woxwidget.NewTextEditingController(""))
+func (c *settingsSearchController) clearSettingsSearch() {
+	if c.Editor() == nil {
+		c.SetEditor(woxwidget.NewTextEditingController(""))
 	} else {
-		editor := a.settingsSearch.Editor()
+		editor := c.Editor()
 		editor.SetText("", false)
 	}
-	a.settingsSearch.SetPanel(false)
-	a.settingsSearch.SetSelected(0)
-	a.invalidateSettingsWindow()
+	c.SetPanel(false)
+	c.SetSelected(0)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) blurSettingsSearch() {
-	if !a.settingsSearch.Focused() {
+func (c *settingsSearchController) blurSettingsSearch() {
+	if !c.Focused() {
 		return
 	}
-	a.settingsSearch.SetFocused(false)
-	a.settingsSearch.SetPanel(false)
-	host := a.settingsHost
+	c.SetFocused(false)
+	c.SetPanel(false)
+	host := c.settings.host
 	if host != nil {
 		host.ClearFocus()
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // onSettingsSearchKey gives the floating result palette first ownership of search navigation keys.
-func (a *App) onSettingsSearchKey(event woxui.KeyEvent) bool {
+func (c *settingsSearchController) onSettingsSearchKey(event woxui.KeyEvent) bool {
 	if event.Down && !event.Composing && event.Key == woxui.Key("f") && event.Modifiers.HasPrimary() {
-		a.focusSettingsSearch(true)
+		c.focusSettingsSearch(true)
 		return true
 	}
 	// Key releases must not repeat palette navigation, and composing keys belong to native text input.
 	if !event.Down || event.Composing {
 		return false
 	}
-	focused := a.settingsSearch.Focused() && a.settingsSearch.Editor() != nil
-	panel := a.settingsSearch.Panel()
+	focused := c.Focused() && c.Editor() != nil
+	panel := c.Panel()
 	query := ""
-	if editor := a.settingsSearch.Editor(); editor != nil {
+	if editor := c.Editor(); editor != nil {
 		query = strings.TrimSpace(editor.State().Text)
 	}
 	if !focused {
@@ -329,91 +399,101 @@ func (a *App) onSettingsSearchKey(event woxui.KeyEvent) bool {
 	if panel && query != "" {
 		switch event.Key {
 		case woxui.KeyArrowDown:
-			a.moveSettingsSearchSelection(1)
+			c.moveSettingsSearchSelection(1)
 			return true
 		case woxui.KeyArrowUp:
-			a.moveSettingsSearchSelection(-1)
+			c.moveSettingsSearchSelection(-1)
 			return true
 		case woxui.KeyEnter:
-			a.activateSelectedSettingsSearchResult()
+			c.activateSelectedSettingsSearchResult()
 			return true
 		case woxui.KeyEscape:
-			a.clearSettingsSearch()
+			c.clearSettingsSearch()
 			return true
 		}
 	}
 	if event.Key == woxui.KeyEscape && query == "" {
-		a.blurSettingsSearch()
+		c.blurSettingsSearch()
 		return false
 	}
 	return false
 }
 
-func (a *App) onSettingsSearchTextInput(_ woxui.TextInputEvent) bool {
-	return a.settingsSearch.Focused() && a.settingsSearch.Editor() != nil
+func (c *settingsSearchController) onSettingsSearchTextInput(_ woxui.TextInputEvent) bool {
+	return c.Focused() && c.Editor() != nil
 }
 
-func (a *App) moveSettingsSearchSelection(delta int) {
-	snapshot := a.settingsSnapshot()
-	results := a.settingsSearchResults(snapshot)
+func (c *settingsSearchController) moveSettingsSearchSelection(delta int) {
+	snapshot := c.settingsSnapshot()
+	results := c.settingsSearchResults(snapshot)
 	if len(results) == 0 {
-		a.settingsSearch.SetSelected(0)
+		c.SetSelected(0)
 	} else {
-		a.settingsSearch.SetSelected(min(max(0, a.settingsSearch.Selected()+delta), len(results)-1))
+		c.SetSelected(min(max(0, c.Selected()+delta), len(results)-1))
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) selectSettingsSearchResult(index int) {
-	snapshot := a.settingsSnapshot()
-	results := a.settingsSearchResults(snapshot)
+func (c *settingsSearchController) selectSettingsSearchResult(index int) {
+	snapshot := c.settingsSnapshot()
+	results := c.settingsSearchResults(snapshot)
 	if index < 0 || index >= len(results) {
 		return
 	}
-	a.settingsSearch.SetSelected(index)
-	a.invalidateSettingsWindow()
+	c.SetSelected(index)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) activateSelectedSettingsSearchResult() {
-	snapshot := a.settingsSnapshot()
-	results := a.settingsSearchResults(snapshot)
+func (c *settingsSearchController) activateSelectedSettingsSearchResult() {
+	snapshot := c.settingsSnapshot()
+	results := c.settingsSearchResults(snapshot)
 	if len(results) == 0 {
 		return
 	}
 	index := min(max(0, snapshot.search.Selected), len(results)-1)
-	a.activateSettingsSearchResult(results[index])
+	c.activateSettingsSearchResult(results[index])
 }
 
 // activateSettingsSearchResult closes the palette and routes to the result's owning settings surface.
-func (a *App) activateSettingsSearchResult(result settingsSearchResult) {
-	a.settingsSearch.SetPanel(false)
+func (c *settingsSearchController) activateSettingsSearchResult(result settingsSearchResult) {
+	c.SetPanel(false)
 	if result.kind == settingsSearchPlugin || result.kind == settingsSearchPluginSetting {
-		a.activateSettingsPluginSearchResult(result)
+		c.activateSettingsPluginSearchResult(result)
+		return
+	}
+	if result.kind == settingsSearchSection {
+		c.selectSettingsNavItem(settingsSearchNavItem(result))
+		c.settings.invalidateSettingsWindow()
 		return
 	}
 
-	a.selectSettingTab(result.tab)
+	c.selectSettingTab(result.tab)
 	if result.settingKey != "" {
-		a.focusBuiltInSettingsSearchTarget(result.tab, result.settingKey)
-		a.startSettingsSearchHighlight(settingsSearchHighlightTarget(result))
+		c.focusBuiltInSettingsSearchTarget(result.tab, result.settingKey)
+		c.settings.flashLocked(settingsSearchHighlightTarget(result))
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) focusBuiltInSettingsSearchTarget(tab, settingKey string) {
-	snapshot := a.settingsSnapshot()
+func (c *settingsSearchController) focusBuiltInSettingsSearchTarget(tab, settingKey string) {
+	snapshot := c.settingsSnapshot()
 	items := settingItemsForSnapshot(snapshot)
 	for index, item := range items {
 		if item.key == settingKey {
-			a.settingRow = index
+			c.settings.row = index
+			if tab == "general" {
+				c.generalSettings().SetFormFocused(false)
+			}
 			return
 		}
 	}
 	var fields *formFieldsState
-	if tab == "general" {
-		fields = a.hotkeySettings.Form()
+	if tab == "hotkey" {
+		fields = c.hotkeySettings().Form()
 	} else if tab == "ai" {
-		fields = a.aiSettings.Form()
+		fields = c.aiSettings().Form()
+	} else if tab == "general" {
+		fields = c.generalSettings().Form()
 	}
 	if fields == nil {
 		return
@@ -421,47 +501,40 @@ func (a *App) focusBuiltInSettingsSearchTarget(tab, settingKey string) {
 	for index, definition := range fields.definitions {
 		if definition.Value.Key == settingKey {
 			fields.focused = index
-			a.hotkeySettings.SetFocused(tab == "general")
+			c.hotkeySettings().SetFocused(tab == "hotkey")
+			c.generalSettings().SetFormFocused(tab == "general")
 			return
 		}
 	}
 }
 
 // activateSettingsPluginSearchResult preserves the plugin page's dirty-state guard while loading an installed destination.
-func (a *App) activateSettingsPluginSearchResult(result settingsSearchResult) {
-	installedReady := !a.pluginSettings.PluginsStore() && a.pluginSettings.PluginsLoaded() && !a.pluginSettings.PluginsLoading()
-	plugins := append([]pluginSettingsPlugin(nil), a.pluginSettings.Plugins()...)
-	if installedReady {
-		a.selectSettingTab("plugins")
-		for index, plugin := range plugins {
-			if plugin.ID == result.pluginID {
-				a.selectPlugin(index)
-				a.startSettingsSearchHighlight(settingsSearchHighlightTarget(result))
-				a.focusPluginSettingsSearchTarget(result.pluginID, result.settingKey)
-				return
-			}
-		}
+func (c *settingsSearchController) activateSettingsPluginSearchResult(result settingsSearchResult) {
+	if c.pluginSettings().openCachedInstalledPlugin(result.pluginID) {
+		c.settings.flashLocked(settingsSearchHighlightTarget(result))
+		c.focusPluginSettingsSearchTarget(result.pluginID, result.settingKey)
+		return
 	}
 
-	form := a.pluginSettings.Form()
+	form := c.pluginSettings().Form()
 	if form != nil {
 		syncFormFieldsEditorLocked(&form.formFieldsState)
 		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
+			c.pluginSettings().submitPluginSettings()
 		}
 	}
-	a.pluginSettings.SetPluginsStore(false)
-	a.pluginSettings.SetPluginsLoaded(false)
-	a.pluginSettings.SetPluginsLoading(true)
-	a.pluginSettings.SetPluginsError("")
-	a.pluginSettings.SetSelected(-1)
-	a.pluginSettings.SetForm(nil)
-	a.selectSettingTab("plugins")
-	util.Go(a.lifecycleCtx, "open plugin setting search result", func() {
-		if err := a.reloadPlugins(false, result.pluginID); err == nil {
-			if dispatchErr := a.runOnUI("focus plugin setting search target", func() {
-				a.startSettingsSearchHighlight(settingsSearchHighlightTarget(result))
-				a.focusPluginSettingsSearchTarget(result.pluginID, result.settingKey)
+	c.pluginSettings().SetPluginsStore(false)
+	c.pluginSettings().SetPluginsLoaded(false)
+	c.pluginSettings().SetPluginsLoading(true)
+	c.pluginSettings().SetPluginsError("")
+	c.pluginSettings().SetSelected(-1)
+	c.pluginSettings().SetForm(nil)
+	c.selectSettingTab("plugins")
+	util.Go(c.lifecycleCtx, "open plugin setting search result", func() {
+		if err := c.pluginSettings().reloadPlugins(false, result.pluginID); err == nil {
+			if dispatchErr := c.runOnUI("focus plugin setting search target", func() {
+				c.settings.flashLocked(settingsSearchHighlightTarget(result))
+				c.focusPluginSettingsSearchTarget(result.pluginID, result.settingKey)
 			}); dispatchErr != nil {
 				return
 			}
@@ -469,14 +542,14 @@ func (a *App) activateSettingsPluginSearchResult(result settingsSearchResult) {
 	})
 }
 
-func (a *App) focusPluginSettingsSearchTarget(pluginID, settingKey string) {
+func (c *settingsSearchController) focusPluginSettingsSearchTarget(pluginID, settingKey string) {
 	if settingKey == "" {
-		a.invalidateSettingsWindow()
+		c.settings.invalidateSettingsWindow()
 		return
 	}
-	form := a.pluginSettings.Form()
+	form := c.pluginSettings().Form()
 	if form != nil && form.pluginID == pluginID {
-		a.pluginSettings.SetDetailTab("settings")
+		c.pluginSettings().SetDetailTab("settings")
 		for index, definition := range form.definitions {
 			if definition.Value.Key == settingKey {
 				form.focused = index
@@ -484,7 +557,7 @@ func (a *App) focusPluginSettingsSearchTarget(pluginID, settingKey string) {
 			}
 		}
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 func settingsSearchHighlightTarget(result settingsSearchResult) string {
@@ -499,34 +572,4 @@ func settingsSearchHighlightTarget(result settingsSearchResult) string {
 		}
 		return ""
 	}
-}
-
-// startSettingsSearchHighlight flashes the destination after search navigation and replaces any older cue.
-func (a *App) startSettingsSearchHighlight(target string) {
-	if target == "" {
-		return
-	}
-	if a.settingFlashTimer != nil {
-		a.settingFlashTimer.Stop()
-	}
-	a.settingFlash = target
-	a.settingFlashTimer = time.AfterFunc(settingsSearchHighlightDuration, func() {
-		_ = a.runOnUI("clear settings search highlight", func() {
-			if a.settingFlash != target {
-				return
-			}
-			a.settingFlash = ""
-			a.settingFlashTimer = nil
-			a.invalidateSettingsWindow()
-		})
-	})
-	a.invalidateSettingsWindow()
-}
-
-func (a *App) clearSettingsSearchHighlight() {
-	if a.settingFlashTimer != nil {
-		a.settingFlashTimer.Stop()
-		a.settingFlashTimer = nil
-	}
-	a.settingFlash = ""
 }

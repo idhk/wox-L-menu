@@ -4,13 +4,20 @@ package emoji
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	_ "github.com/mattn/go-sqlite3"
+
+	"wox/common"
+	"wox/test/automationdriver"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
-	"wox/util/clipboard"
 )
 
 func emojiResults(snapshot woxwidget.AutomationSnapshot) []woxui.AccessibilityNode {
@@ -55,18 +62,43 @@ func emojiActionByLabel(snapshot woxwidget.AutomationSnapshot, labels ...string)
 	return woxui.AccessibilityNode{}, false
 }
 
-func waitForClipboardText(t *testing.T, ctx context.Context, expected string) {
+// waitForEmojiUsagePersisted polls the committed usage record independently of UI generations.
+func waitForEmojiUsagePersisted(t *testing.T, ctx context.Context, emoji string) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, automationdriver.ActionTimeout)
+	defer cancel()
+	userDataDirectory := strings.TrimSpace(os.Getenv(automationdriver.SharedUserDataDirectoryEnvironment))
+	if userDataDirectory == "" {
+		t.Fatalf("%s is not configured; run smoke through make smoke", automationdriver.SharedUserDataDirectoryEnvironment)
+	}
+	database, err := sql.Open("sqlite3", filepath.Join(userDataDirectory, "wox.db")+"?mode=ro&_busy_timeout=1000")
+	if err != nil {
+		t.Fatalf("open emoji settings database: %v", err)
+	}
+	defer database.Close()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
+	var lastValue string
+	var lastErr error
 	for {
-		text, err := clipboard.ReadText()
-		if err == nil && text == expected {
-			return
+		lastErr = database.QueryRowContext(ctx, "SELECT value FROM plugin_settings WHERE plugin_id = ? AND key = ?", common.EmojiPluginID, "frequentlyUsed").Scan(&lastValue)
+		if lastErr == nil {
+			var usages []struct {
+				Emoji    string `json:"emoji"`
+				UseCount int    `json:"useCount"`
+			}
+			lastErr = json.Unmarshal([]byte(lastValue), &usages)
+			if lastErr == nil {
+				for _, usage := range usages {
+					if usage.Emoji == emoji && usage.UseCount > 0 {
+						return
+					}
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("wait for clipboard text %q: %v", expected, ctx.Err())
+			t.Fatalf("wait for persisted emoji usage %q: value=%q last error=%v: %v", emoji, lastValue, lastErr, ctx.Err())
 		case <-ticker.C:
 		}
 	}

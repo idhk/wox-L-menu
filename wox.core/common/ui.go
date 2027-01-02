@@ -9,15 +9,23 @@ type ShowSource string
 
 const (
 	ShowSourceDefault     ShowSource = "default"
+	ShowSourceMainHotkey  ShowSource = "main_hotkey"
 	ShowSourceQueryHotkey ShowSource = "query_hotkey"
 	ShowSourceSelection   ShowSource = "selection"
 	ShowSourceTrayQuery   ShowSource = "tray_query"
-	ShowSourceExplorer    ShowSource = "explorer"
+	ShowSourceQuickJump   ShowSource = "quickjump"
+	// ShowSourceDeeplink marks a query injected by a wox:// URL so Fresh launch
+	// mode cannot wipe it and replace it with the empty-query start page.
+	ShowSourceDeeplink ShowSource = "deeplink"
+	// ShowSourceDesktopWidget marks a launcher reveal triggered by a desktop widget
+	// action calling ChangeQuery so Fresh launch mode preserves the injected query.
+	ShowSourceDesktopWidget ShowSource = "desktop_widget"
 )
 
 type PlainQuery struct {
 	QueryId        string
-	QueryType      string // see plugin.QueryType
+	QueryType      string     // see plugin.QueryType
+	QueryHint      *QueryHint `json:",omitempty"`
 	QueryText      string
 	QuerySelection selection.Selection
 	// QueryScope pins routing to an allowlist of plugins. Empty means default
@@ -56,7 +64,7 @@ type SettingWindowContext struct {
 }
 
 func (c PlainQuery) IsEmpty() bool {
-	return c.QueryText == "" && c.QuerySelection.String() == "" && c.QueryScope.IsEmpty()
+	return c.QueryHint == nil && c.QueryText == "" && c.QuerySelection.String() == "" && c.QueryScope.IsEmpty()
 }
 
 func (c PlainQuery) String() string {
@@ -73,11 +81,22 @@ func (c PlainQuery) String() string {
 	return ""
 }
 
+// RefreshQueryOptions chooses which row stays selected after the current query runs again.
+type RefreshQueryOptions struct {
+	PreserveSelectedIndex bool
+	// SelectedResultId reselects the result with this id. Empty keeps the index behavior.
+	SelectedResultId string
+	// ExpectedQueryId guards an asynchronous refresh against a newer query.
+	ExpectedQueryId string
+	// ContextData supplements the outgoing query for this refresh only.
+	ContextData ContextData
+}
+
 // ui methods that can be invoked by plugins
 // because the golang recycle dependency issue, we can't use UI interface directly from plugin, so we need to define a new interface here
 type UI interface {
 	ChangeQuery(ctx context.Context, query PlainQuery)
-	RefreshQuery(ctx context.Context, preserveSelectedIndex bool)
+	RefreshQuery(ctx context.Context, options RefreshQueryOptions)
 	HideApp(ctx context.Context)
 	ShowApp(ctx context.Context, showContext ShowContext)
 	ToggleApp(ctx context.Context, showContext ShowContext)
@@ -85,29 +104,33 @@ type UI interface {
 	RecordHotkey(ctx context.Context, hotkey string, kind string)
 	OpenSettingWindow(ctx context.Context, windowContext SettingWindowContext)
 	OpenOnboardingWindow(ctx context.Context)
-	OpenNotesWindow(ctx context.Context, request NotesWindowRequest)
-	RefreshNotesWindow(ctx context.Context, noteID string)
+	OpenWrappedWindow(ctx context.Context, year int)
 	OpenMacOSPermissionFlow(ctx context.Context, permissionType string)
 	PickFiles(ctx context.Context, params PickFilesParams) []string
 	CaptureScreenshot(ctx context.Context, request CaptureScreenshotRequest) (CaptureScreenshotResult, error)
 	// WriteClipboardImageFile asks the UI process to write an image file using its native clipboard owner.
 	WriteClipboardImageFile(ctx context.Context, filePath string) error
 	GetActiveWindowSnapshot(ctx context.Context) ActiveWindowSnapshot
-	GetServerPort(ctx context.Context) int
 	GetAllThemes(ctx context.Context) []Theme
+	GetCurrentTheme(ctx context.Context) Theme
 	ChangeTheme(ctx context.Context, theme Theme)
 	InstallTheme(ctx context.Context, theme Theme)
 	UninstallTheme(ctx context.Context, theme Theme)
 	RestoreTheme(ctx context.Context)
-	Notify(ctx context.Context, msg NotifyMsg)
+	ShowToast(ctx context.Context, msg ToastMsg)
 	UpdateAttentionUnreadCount(ctx context.Context, unreadCount int)
-	ShowToolbarMsg(ctx context.Context, msg interface{})
+	Confirm(ctx context.Context, option ConfirmOption) bool
+	ShowToolbarMsg(ctx context.Context, msg ToolbarMsgUI)
 	ClearToolbarMsg(ctx context.Context, toolbarMsgId string)
+	ShowSystemToolbarMsg(ctx context.Context, msg SystemToolbarMsg)
+	ClearSystemToolbarMsg(ctx context.Context, id string)
 	// UpdateResult updates a result that is currently displayed in the UI.
 	// Returns true if the result was successfully updated (still visible in UI).
 	// Returns false if the result is no longer visible (caller should stop updating).
 	// The result parameter should be plugin.UpdatableResult, but we use interface{} to avoid circular dependency.
 	UpdateResult(ctx context.Context, result interface{}) bool
+	// RemoveResult removes a visible plugin result. The payload is plugin.RemoveResultOption.
+	RemoveResult(ctx context.Context, option interface{}) bool
 	// PushResults pushes additional results for the current query.
 	// Returns true if results were accepted by UI, false if query is no longer active.
 	// The payload should be plugin.PushResultsPayload, but we use interface{} to avoid circular dependency.
@@ -116,9 +139,14 @@ type UI interface {
 	// or the named session when one is present. Used for refresh gating and
 	// in-app notification routing.
 	IsVisible(ctx context.Context) bool
+	IsPrimarySession(sessionID string) bool
+	HasAnyVisibleSession() bool
 
 	// AI chat plugin related methods
 	SendChatResponse(ctx context.Context, chatData AIChatData)
+	// RemoveChat drops a chat that no longer exists in storage, such as one deleted on another
+	// device, from the history list and from the active view if it is open.
+	RemoveChat(ctx context.Context, chatID string)
 	ReloadChatResources(ctx context.Context, resouceName string)
 	SendAIQuestion(ctx context.Context, questionId string, question string, options []AIQuestionOption)
 
@@ -140,8 +168,10 @@ type UI interface {
 }
 
 type ActiveWindowSnapshot struct {
-	Name string // active window name before wox is activated
-	Pid  int    // active window pid before wox is activated
+	// QueryVariables is an immutable snapshot captured before the launcher takes focus.
+	QueryVariables map[string]string `json:"-"`
+	Name           string            // active window name before wox is activated
+	Pid            int               // active window pid before wox is activated
 	// WindowId identifies the exact top-level window captured before Wox is activated.
 	// Pid is process-scoped, so it cannot distinguish multiple windows owned by the same app.
 	// Windows stores the top-level HWND as a decimal string; macOS stores the CGWindowID from the focused AX window.
@@ -154,9 +184,11 @@ type ActiveWindowSnapshot struct {
 }
 
 type ShowContext struct {
-	SelectAll    bool
-	HideQueryBox bool
-	HideToolbar  bool
+	SelectAll       bool
+	HideQueryBox    bool
+	HideToolbar     bool
+	HideResults     bool
+	HidePreviewTags bool
 	// ShowPreviewTitleBar is an internal launcher control for full preview windows.
 	ShowPreviewTitleBar bool
 	QueryBoxAtBottom    bool
@@ -198,6 +230,8 @@ type OpenWoxInstanceRequest struct {
 type WindowPosition struct {
 	X int
 	Y int
+	// DisplayID identifies the monitor whose logical coordinates X and Y use.
+	DisplayID string
 }
 
 type TrayAnchor struct {
@@ -239,12 +273,22 @@ type ScreenshotRect struct {
 // We keep the request explicit instead of inferring defaults in UI so both layers stay aligned
 // when tests trigger the flow directly through the UI bridge.
 type CaptureScreenshotRequest struct {
-	SessionId      string   `json:"sessionId"`
-	Trigger        string   `json:"trigger"`
-	Scope          string   `json:"scope"`
-	Output         string   `json:"output"`
-	Tools          []string `json:"tools"`
-	ExportFilePath string   `json:"exportFilePath"`
+	// Set when the invoking launcher should disappear before the helper freezes the desktop.
+	HideLauncherBeforeCapture bool `json:"-"`
+	// ExportDirectory is an in-process history destination supplied by Wox-owned callers.
+	ExportDirectory string `json:"-"`
+	// OnClipboardReady runs on the capture worker after a successful clipboard write, so callers can
+	// distinguish later history or scene errors from a failure to publish the image.
+	OnClipboardReady func() `json:"-"`
+	// Editable scenes are opt-in for Wox-owned screenshot history, never third-party captures.
+	SaveEditableScene  bool     `json:"saveEditableScene,omitempty"`
+	EditScreenshotPath string   `json:"editScreenshotPath,omitempty"`
+	SessionId          string   `json:"sessionId"`
+	Trigger            string   `json:"trigger"`
+	Scope              string   `json:"scope"`
+	Output             string   `json:"output"`
+	Tools              []string `json:"tools"`
+	ExportFilePath     string   `json:"exportFilePath"`
 	// HideAnnotationToolbar is an API-facing simplification for plugins that only need a selected
 	// image region. The previous toolbar always exposed markup controls, which slowed down raw OCR
 	// style workflows and implied annotation support the caller would ignore.
@@ -260,6 +304,16 @@ type CaptureScreenshotRequest struct {
 	// carry caller identity, so UI could not visually distinguish a third-party capture from the
 	// built-in Wox screenshot flow; passing the already-resolved icon keeps that decision in Go.
 	CallerIcon *WoxImage `json:"callerIcon,omitempty"`
+	// ExtraActions adds caller-owned buttons between the built-in record control and Cancel.
+	// The editor treats them as complete actions and returns ExtraActionID; it does not interpret IDs.
+	ExtraActions []ScreenshotExtraAction `json:"extraActions,omitempty"`
+}
+
+// ScreenshotExtraAction is one caller-owned button on the screenshot editor toolbar.
+type ScreenshotExtraAction struct {
+	ID      string `json:"id,omitempty"`
+	Icon    string `json:"icon,omitempty"`
+	Tooltip string `json:"tooltip,omitempty"`
 }
 
 // CaptureArtifactKind distinguishes the image compatibility path from saved video artifacts.
@@ -287,6 +341,9 @@ type DisplaySnapshot struct {
 // core the saved artifact path and clipboard warning state without copying the image
 // bytes back through the bridge.
 type CaptureScreenshotResult struct {
+	// SaveEditableScene owns detached Go data; the system plugin runs it after capture completion.
+	SaveEditableScene    func() error            `json:"-"`
+	EditableSceneWarning string                  `json:"editableSceneWarning,omitempty"`
 	Status               CaptureScreenshotStatus `json:"status"`
 	ArtifactKind         CaptureArtifactKind     `json:"artifactKind,omitempty"`
 	ArtifactPath         string                  `json:"artifactPath,omitempty"`
@@ -296,6 +353,9 @@ type CaptureScreenshotResult struct {
 	// desktop overlay. The previous completed result only described file/clipboard output, so Go had
 	// no way to distinguish a normal confirmation from a toolbar pin action.
 	PinToScreen bool `json:"pinToScreen,omitempty"`
+	// PinOverlayShown is set when UI already opened the pinned desktop window from
+	// the composited pixels. Go then skips a second file-backed overlay open.
+	PinOverlayShown bool `json:"pinOverlayShown,omitempty"`
 	// ClipboardWriteSucceeded stays explicit instead of overloading Status so export-success plus
 	// clipboard-failure can still return a completed screenshot together with a warning.
 	ClipboardWriteSucceeded bool   `json:"clipboardWriteSucceeded"`
@@ -304,6 +364,8 @@ type CaptureScreenshotResult struct {
 	CopiedColor  string `json:"copiedColor,omitempty"`
 	ErrorCode    string `json:"errorCode,omitempty"`
 	ErrorMessage string `json:"errorMessage,omitempty"`
+	// ExtraActionID is set when a caller-owned toolbar button completed the capture.
+	ExtraActionID string `json:"extraActionId,omitempty"`
 }
 
 func DefaultCaptureScreenshotRequest() CaptureScreenshotRequest {
@@ -315,9 +377,60 @@ func DefaultCaptureScreenshotRequest() CaptureScreenshotRequest {
 	}
 }
 
-type NotifyMsg struct {
-	PluginId       string // can be empty
-	Icon           string // WoxImage.String(), can be empty
-	Text           string // can be empty
-	DisplaySeconds int    // 0 means display forever
+// ToastAction is the optional action for an internal Wox toast.
+type ToastAction struct {
+	Name   string
+	Action func(context.Context)
+}
+
+// ToastStatus selects a fallback icon for Core notifications without explicit artwork.
+type ToastStatus uint8
+
+const (
+	ToastStatusInfo ToastStatus = iota
+	ToastStatusSuccess
+	ToastStatusWarning
+	ToastStatusError
+)
+
+// ToastMsg describes an independent, transient notification.
+type ToastMsg struct {
+	Status         ToastStatus
+	Icon           string
+	Text           string
+	DisplaySeconds int // 0 uses the default toast duration.
+	Action         *ToastAction
+}
+
+// SystemToolbarPriority orders independent system messages above plugin toolbar state.
+type SystemToolbarPriority int
+
+const (
+	SystemToolbarPriorityFallback     SystemToolbarPriority = 0
+	SystemToolbarPriorityWarning      SystemToolbarPriority = 10
+	SystemToolbarPriorityConfirmation SystemToolbarPriority = 20
+)
+
+// SystemToolbarAction navigates to a core setting or a launcher query.
+type SystemToolbarAction struct {
+	ShowInToolbar bool
+	Execute       func(context.Context) `json:"-"`
+	Id            string
+	Name          string
+	Icon          WoxImage
+	SettingsPath  string
+	SettingsParam string
+	QueryText     string
+}
+
+// SystemToolbarMsg describes a plugin-independent system message; zero duration stays until cleared.
+type SystemToolbarMsg struct {
+	Id             string
+	Title          string
+	Icon           WoxImage
+	Priority       SystemToolbarPriority
+	DisplaySeconds int
+	Actions        []SystemToolbarAction
+	// EmptyQueryFallback only appears in an empty search box with no active plugin toolbar message.
+	EmptyQueryFallback bool
 }

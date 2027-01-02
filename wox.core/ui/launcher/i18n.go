@@ -2,78 +2,98 @@ package launcher
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
-
 	"wox/i18n"
 )
 
-// reloadTranslations loads the flat language bundle embedded by core.
+// reloadTranslations loads the active language table published by core.
 func (a *App) reloadTranslations() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(a.lifecycleCtx, 5*time.Second)
 	defer cancel()
-	settings, err := a.services.GeneralSettings(ctx, a.sessionID)
+	languageChanged, err := a.language.reload(ctx, a.services, a.sessionID)
 	if err != nil {
-		return fmt.Errorf("load language setting: %w", err)
+		return err
 	}
-	langCode := settings.LangCode
-	if langCode == "" {
-		langCode = i18n.LangCodeEnUs
-	}
-	encoded, err := a.services.LanguageJSON(ctx, a.sessionID, langCode)
-	if err != nil {
-		return fmt.Errorf("load language bundle: %w", err)
-	}
-	translations := map[string]string{}
-	if err := json.Unmarshal([]byte(encoded), &translations); err != nil {
-		return fmt.Errorf("decode language bundle: %w", err)
-	}
-	if langCode != i18n.LangCodeEnUs {
-		englishJSON, englishErr := a.services.LanguageJSON(ctx, a.sessionID, i18n.LangCodeEnUs)
-		if englishErr != nil {
-			return fmt.Errorf("load fallback language bundle: %w", englishErr)
-		}
-		fallback := map[string]string{}
-		if err := json.Unmarshal([]byte(englishJSON), &fallback); err != nil {
-			return fmt.Errorf("decode fallback language bundle: %w", err)
-		}
-		for key, value := range fallback {
-			if translations[key] == "" {
-				translations[key] = value
+	if a.helper != nil {
+		// Native controls also translate through the process-local manager.
+		manager := i18n.GetI18nManager()
+		code := i18n.LangCode(a.language.activeCode())
+		if languageChanged || code != manager.GetCurrentLangCode() {
+			if err := manager.UpdateLang(ctx, code); err != nil {
+				return err
 			}
 		}
 	}
-	a.translationsMu.Lock()
-	a.translations = translations
-	a.translationsMu.Unlock()
-	a.translationsRevision.Add(1)
-	a.invalidateAllWindows()
-	return nil
+	if languageChanged {
+		var reload, store bool
+		if err := a.runOnUI("invalidate translated plugin catalogs", func() {
+			if a.isDestroyed() {
+				return
+			}
+			// Catalog entries contain already translated metadata, unlike ordinary UI labels.
+			a.pluginSettings.memoryRevision++
+			a.pluginSettings.invalidateCachedPlugins(false)
+			a.pluginSettings.invalidateCachedPlugins(true)
+			a.pluginSettings.SetPluginsLoaded(false)
+			a.pluginSettings.SetPluginsLoading(false)
+			a.settingsSearch.SetPlugins(nil)
+			a.chat.reloadChatResourceName("mentions")
+			reload = a.settingsWindow.open && a.settingsWindow.tab == "plugins"
+			store = a.pluginSettings.PluginsStore()
+		}); err != nil {
+			return err
+		}
+		if reload {
+			if err := a.pluginSettings.reloadPlugins(store, ""); err != nil {
+				return err
+			}
+		}
+	}
+	return a.runOnUI("invalidate translated windows", func() {
+		if !a.isDestroyed() {
+			if a.desktopWidgets != nil {
+				a.desktopWidgets.SyncLanguage()
+			}
+			a.invalidateAllWindows()
+		}
+	})
 }
 
-func (a *App) translate(value string) string {
+func (a *languageCatalog) translate(value string) string {
+	if !strings.HasPrefix(value, "i18n:") {
+		return value
+	}
+	a.translationsMu.RLock()
+	translations := a.translations
+	a.translationsMu.RUnlock()
+	return translateFrom(translations, value)
+}
+
+// translateFrom resolves a value against an explicit translation table so deferred builders do not
+// read the live catalog.
+func translateFrom(translations map[string]string, value string) string {
 	if !strings.HasPrefix(value, "i18n:") {
 		return value
 	}
 	key := strings.TrimPrefix(value, "i18n:")
-	a.translationsMu.RLock()
-	translated := a.translations[key]
-	a.translationsMu.RUnlock()
-	if translated != "" {
+	if translated := translations[key]; translated != "" {
 		return translated
 	}
 	return strings.ReplaceAll(key, "_", " ")
 }
 
-// translationSnapshot isolates matching and rendering from concurrent language reloads.
-func (a *App) translationSnapshot() map[string]string {
+// translationSnapshot returns the current table for matching and rendering. Reloads publish a
+// new map instead of mutating the old one, so handing out the reference is safe and avoids
+// copying the whole language pack on every action panel keystroke.
+func (a *languageCatalog) translationSnapshot() map[string]string {
+	translations, _ := a.translationSnapshotWithRevision()
+	return translations
+}
+
+// translationSnapshotWithRevision pairs the immutable table with its cache key.
+func (a *languageCatalog) translationSnapshotWithRevision() (map[string]string, uint64) {
 	a.translationsMu.RLock()
 	defer a.translationsMu.RUnlock()
-	snapshot := make(map[string]string, len(a.translations))
-	for key, value := range a.translations {
-		snapshot[key] = value
-	}
-	return snapshot
+	return a.translations, a.translationsRevision.Load()
 }

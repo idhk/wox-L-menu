@@ -21,7 +21,7 @@ const waylandHotkeysHelpAnchor = "wayland-double-modifier-hotkeys"
 // permissions guide. The docs site serves English under /guide and Chinese
 // under /zh/guide; other languages fall back to the English page.
 func waylandHotkeysHelpURL() string {
-	base := "https://wox-launcher.github.io/Wox"
+	base := "https://www.woxlauncher.com"
 	if i18n.GetI18nManager().GetCurrentLangCode() == i18n.LangCodeZhCn {
 		return base + "/zh/guide/faq#" + waylandHotkeysHelpAnchor
 	}
@@ -58,32 +58,32 @@ func checkGnomeTrayIndicator(ctx context.Context) (DoctorCheckResult, bool) {
 	}, true
 }
 
-// checkWaylandDesktopLaunch verifies that Wayland portal permissions can be
-// associated with Wox's stable desktop identity.
+// checkWaylandDesktopLaunch uses the launch identity as a fallback when no
+// successful shortcut binding is available.
 func checkWaylandDesktopLaunch(ctx context.Context) (DoctorCheckResult, bool) {
 	if !util.IsLinuxWaylandSession() {
 		return DoctorCheckResult{}, false
 	}
 
-	if util.IsLinuxLaunchedFromStableDesktopEntry() {
-		return DoctorCheckResult{
-			Name:        "i18n:plugin_doctor_wayland_desktop_launch",
-			Type:        DoctorCheckWaylandDesktopLaunch,
-			Passed:      true,
-			Description: "i18n:plugin_doctor_wayland_desktop_launch_ok",
-			ActionName:  "",
-			Action:      func(ctx context.Context, actionContext ActionContext) {},
-		}, true
-	}
-
-	return DoctorCheckResult{
+	result := DoctorCheckResult{
 		Name:        "i18n:plugin_doctor_wayland_desktop_launch",
 		Type:        DoctorCheckWaylandDesktopLaunch,
-		Passed:      false,
 		Description: "i18n:plugin_doctor_wayland_desktop_launch_missing",
-		ActionName:  "",
 		Action:      func(ctx context.Context, actionContext ActionContext) {},
-	}, true
+	}
+
+	bound, usesPortal := keyboard.WaylandHotkeyBindingStatus()
+	switch {
+	case bound:
+		result.Passed = true
+		result.Description = "i18n:plugin_doctor_wayland_desktop_launch_shortcuts_bound"
+	case !usesPortal:
+		return DoctorCheckResult{}, false
+	case util.IsLinuxLaunchedFromStableDesktopEntry():
+		result.Passed = true
+		result.Description = "i18n:plugin_doctor_wayland_desktop_launch_ok"
+	}
+	return result, true
 }
 
 func isStatusNotifierHostRegistered(ctx context.Context) bool {

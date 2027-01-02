@@ -12,11 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"wox/common"
+	"wox/common/widget"
 	"wox/i18n"
 	"wox/setting/definition"
 	"wox/setting/validator"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 var ErrFeatureNotSupported = errors.New("Plugin does not support this feature")
@@ -27,13 +30,20 @@ const (
 	// enable this to handle QueryTypeSelection, by default Wox will only pass QueryTypeInput to plugin
 	MetadataFeatureQuerySelection MetadataFeatureName = "querySelection"
 
-	// enable this feature to let Wox debounce queries between user input
-	// params see MetadataFeatureParamsDebounce
+	// Plugin-wide query debounce default; input queries may override it through
+	// TriggerDebounceMs, RegisterTriggerKeywordOption or MetadataCommand.DebounceMs.
+	// Params: MetadataFeatureParamsDebounce.
 	MetadataFeatureDebounce MetadataFeatureName = "debounce"
+
+	// Opt in explicitly because legacy scheduled handlers may already be named refresh.
+	MetadataFeatureUnifiedRefresh MetadataFeatureName = "unifiedRefresh"
 
 	// enable this feature to let Wox don't auto score results
 	// by default, Wox will auto score results by the frequency of their actioned times
 	MetadataFeatureIgnoreAutoScore MetadataFeatureName = "ignoreAutoScore"
+
+	// Disable generated command candidates while retaining explicitly declared query hints.
+	MetadataFeatureDisableAutoCommandHint MetadataFeatureName = "disableAutoCommandHint"
 
 	// enable this feature to get query env in plugin
 	MetadataFeatureQueryEnv MetadataFeatureName = "queryEnv"
@@ -50,8 +60,8 @@ const (
 	// query return the layout that matches its current results.
 	MetadataFeatureResultPreviewWidthRatio MetadataFeatureName = "resultPreviewWidthRatio"
 
-	// enable this feature to support MRU (Most Recently Used) functionality
-	// plugin must implement OnMRURestore callback to restore results from MRU data
+	// Deprecated: Set QueryResult.Restore and implement RestoreQueryResult instead.
+	// Kept only for legacy third-party plugin MRU fallback.
 	MetadataFeatureMRU MetadataFeatureName = "mru"
 
 	// enable this feature to display results in a grid layout instead of list
@@ -61,23 +71,40 @@ const (
 	MetadataFeatureGridLayout MetadataFeatureName = "gridLayout"
 )
 
+// SystemPluginGuideBaseURL is the origin for built-in plugin documentation.
+const SystemPluginGuideBaseURL = "https://www.woxlauncher.com"
+
 // Metadata parsed from plugin.json, see `Plugin.json.md` for more detail
 // All properties are immutable after initialization
 type Metadata struct {
-	Id                 string
-	Name               common.I18nString // support i18n: prefix, so don't use "name" directly
-	Author             string
-	Version            string
-	MinWoxVersion      string
-	Runtime            string
-	Description        common.I18nString // support i18n: prefix, so don't use "description" directly
-	Icon               string            // should be WoxImage.String()
-	Website            string
-	Entry              string
-	TriggerKeywords    []string //User can add/update/delete trigger keywords
+	PluginTools   []ManifestTool         `json:",omitempty"`
+	ResultActions []ManifestResultAction `json:",omitempty"`
+	Lifecycle     *LifecycleDeclaration  `json:",omitempty"`
+	// Permissions is enforced by Core for network access and, for sandboxed runtimes, sensitive APIs.
+	Permissions         *MetadataPermissions `json:",omitempty"`
+	Id                  string
+	Name                common.I18nString // support i18n: prefix, so don't use "name" directly
+	Author              string
+	Version             string
+	MinWoxVersion       string
+	Runtime             string
+	Description         common.I18nString // support i18n: prefix, so don't use "description" directly
+	Icon                string            // should be WoxImage.String()
+	Website             string
+	Entry               string
+	TriggerKeywords     []string                     //User can add/update/delete trigger keywords
+	TriggerIcons        map[string]string            `json:",omitempty"`
+	TriggerDescriptions map[string]common.I18nString `json:",omitempty"`
+	// DefaultQueryHint applies to explicit triggers, including user-defined aliases.
+	DefaultQueryHint  *common.QueryHint            `json:",omitempty"`
+	TriggerQueryHints map[string]*common.QueryHint `json:",omitempty"`
+	// TriggerDebounceMs overrides plugin-wide debounce for exact input trigger keywords.
+	// Missing entries inherit the plugin default; zero executes immediately.
+	TriggerDebounceMs  map[string]int `json:",omitempty"`
 	Commands           []MetadataCommand
 	SupportedOS        []string
 	Features           []MetadataFeature
+	Widgets            []widget.Declaration `json:",omitempty"`
 	Glances            []MetadataGlance
 	SettingDefinitions definition.PluginSettingDefinitions
 	QueryRequirements  MetadataQueryRequirements
@@ -93,13 +120,9 @@ type Metadata struct {
 	// It is populated during metadata initialization and not read from plugin.json.
 	Directory string `json:"-"`
 
-	//for dev plugin
-	IsDev              bool   `json:"-"` // plugins loaded from `local plugin directories` which defined in wpm settings
-	DevPluginDirectory string `json:"-"` // absolute path to dev plugin directory defined in wpm settings, only available when IsDev is true
-
 	// cache for translations
-	translateCache     *util.HashMap[string, string] `json:"-"`
-	translateCacheOnce sync.Once                     `json:"-"`
+	translateCache     *util.HashMap[string, metadataTranslation] `json:"-"`
+	translateCacheOnce sync.Once                                  `json:"-"`
 }
 
 func (m *Metadata) GetIconOrDefault(pluginDirectory string, defaultImage common.WoxImage) common.WoxImage {
@@ -225,6 +248,9 @@ func (m *Metadata) GetFeatureParamsForDebounce() (MetadataFeatureParamsDebounce,
 				if err != nil {
 					return MetadataFeatureParamsDebounce{}, fmt.Errorf("debounce feature IntervalMs param is not a valid number: %s", err.Error())
 				}
+				if intervalMs < 0 {
+					return MetadataFeatureParamsDebounce{}, errors.New("debounce feature IntervalMs must be non-negative")
+				}
 				return MetadataFeatureParamsDebounce{
 					IntervalMs: intervalMs,
 				}, nil
@@ -279,22 +305,52 @@ func (m *Metadata) GetFeatureParamsForResultPreviewWidthRatioCommand(command str
 }
 
 type MetadataFeatureParamsMRU struct {
-	// HashBy controls how MRU identity hash is calculated for this plugin.
+	// HashBy controls how legacy MRU identity hash is calculated.
 	// Supported values:
-	//   - "title"    (default): use result Title + SubTitle (backward compatible)
+	//   - "title"    (default): use result Title + SubTitle
 	//   - "rawQuery": use original Query.RawQuery as identity
 	//   - "search":  use Query.Search as identity
-	//   - "scoreKey": use result ScoreKey as identity when available
+	//   - "identityKey": use result IdentityKey when available. "scoreKey" is the older name.
 	HashBy string
+
+	// Dynamic preserves legacy MRU dynamic refresh declarations (Dynamic: true or RefreshIntervalSeconds > 0).
+	Dynamic bool
 }
 
 func (m *Metadata) GetFeatureParamsForMRU() (MetadataFeatureParamsMRU, error) {
 	for _, feature := range m.Features {
 		if strings.EqualFold(feature.Name, MetadataFeatureMRU) {
 			params := MetadataFeatureParamsMRU{HashBy: "title"}
-			if v, ok := feature.Params["HashBy"]; ok && v != "" {
-				if hashby, ok := v.(string); ok {
-					params.HashBy = strings.ToLower(hashby)
+			for key, v := range feature.Params {
+				switch strings.ToLower(key) {
+				case "hashby":
+					if hashby, ok := v.(string); ok && hashby != "" {
+						params.HashBy = strings.ToLower(hashby)
+					}
+				case "dynamic":
+					switch typed := v.(type) {
+					case bool:
+						params.Dynamic = typed
+					case string:
+						if strings.EqualFold(strings.TrimSpace(typed), "true") {
+							params.Dynamic = true
+						}
+					}
+				case "refreshintervalseconds":
+					switch typed := v.(type) {
+					case int:
+						if typed > 0 {
+							params.Dynamic = true
+						}
+					case float64:
+						if typed > 0 {
+							params.Dynamic = true
+						}
+					case string:
+						if parsed, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil && parsed > 0 {
+							params.Dynamic = true
+						}
+					}
 				}
 			}
 			return params, nil
@@ -406,8 +462,53 @@ type MetadataFeature struct {
 }
 
 type MetadataCommand struct {
+	Aliases     []string          `json:",omitempty"`
+	QueryHint   *common.QueryHint `json:",omitempty"`
 	Command     string
 	Description common.I18nString // support i18n: prefix
+	// DebounceMs overrides trigger and plugin defaults for this input command.
+	DebounceMs *int `json:",omitempty"`
+}
+
+// ValidateTriggerMetadata rejects invalid keys or unparseable icon strings in TriggerIcons/TriggerDescriptions.
+func (m *Metadata) ValidateTriggerMetadata() error {
+	for keyword, icon := range m.TriggerIcons {
+		if keyword == "" || keyword == "*" || strings.ContainsFunc(keyword, unicode.IsSpace) {
+			return fmt.Errorf("invalid TriggerIcons entry %q: expected a concrete keyword", keyword)
+		}
+		if strings.TrimSpace(icon) == "" {
+			continue
+		}
+		if _, err := common.ParseWoxImage(icon); err != nil {
+			return fmt.Errorf("invalid TriggerIcons entry %q: %w", keyword, err)
+		}
+	}
+	for keyword := range m.TriggerDescriptions {
+		if keyword == "" || keyword == "*" || strings.ContainsFunc(keyword, unicode.IsSpace) {
+			return fmt.Errorf("invalid TriggerDescriptions entry %q: expected a concrete keyword", keyword)
+		}
+	}
+	return nil
+}
+
+// ValidateDebounce rejects invalid overrides before plugin metadata becomes active.
+func (m *Metadata) ValidateDebounce() error {
+	for keyword, interval := range m.TriggerDebounceMs {
+		if keyword == "" || keyword == "*" || strings.ContainsFunc(keyword, unicode.IsSpace) || interval < 0 {
+			return fmt.Errorf("invalid TriggerDebounceMs entry %q: expected a concrete keyword and non-negative milliseconds", keyword)
+		}
+	}
+	return validateCommandDebounce(m.Commands)
+}
+
+// validateCommandDebounce also guards commands registered after plugin initialization.
+func validateCommandDebounce(commands []MetadataCommand) error {
+	for _, command := range commands {
+		if command.DebounceMs != nil && *command.DebounceMs < 0 {
+			return fmt.Errorf("command %q DebounceMs must be non-negative", command.Command)
+		}
+	}
+	return nil
 }
 
 // MetadataGlance declares one plugin-local Global Glance candidate. The UI stores
@@ -450,9 +551,11 @@ func (m *Metadata) HasGlance(id string) bool {
 // because normal setting validators describe form validity, while query
 // requirements describe runtime readiness for a specific query scope.
 type MetadataQueryRequirement struct {
-	SettingKey string
-	Validators []validator.PluginSettingValidator
-	Message    common.I18nString
+	// ConfirmDefault keeps a suggested value editable until the user saves it.
+	ConfirmDefault bool `json:"-"`
+	SettingKey     string
+	Validators     []validator.PluginSettingValidator
+	Message        common.I18nString
 }
 
 // MetadataQueryRequirements groups query prerequisites by the exact query scope
@@ -630,24 +733,32 @@ func (m *Metadata) translateEn(ctx context.Context, text common.I18nString) stri
 	return i18n.GetI18nManager().TranslateWoxEnUs(ctx, rawText)
 }
 
+type metadataTranslation struct {
+	revision uint64
+	text     string
+}
+
 func (m *Metadata) translate(ctx context.Context, text common.I18nString) string {
 	rawText := strings.TrimSpace(string(text))
 	m.translateCacheOnce.Do(func() {
-		m.translateCache = util.NewHashMap[string, string]()
+		m.translateCache = util.NewHashMap[string, metadataTranslation]()
 	})
-	langCode := i18n.GetI18nManager().GetCurrentLangCode()
+	langCode, revision := i18n.GetI18nManager().ActiveLanguage()
 	cacheKey := string(langCode) + "|" + rawText
-	if cached, ok := m.translateCache.Load(cacheKey); ok {
-		return cached
+	if cached, ok := m.translateCache.Load(cacheKey); ok && cached.revision == revision {
+		return cached.text
 	}
 
-	if translated := i18n.GetI18nManager().TranslateI18nMap(ctx, rawText, m.I18n); translated != rawText {
-		m.translateCache.Store(cacheKey, translated)
-		return translated
+	translated := i18n.GetI18nManager().TranslateI18nMap(ctx, rawText, m.I18n)
+	if translated == rawText {
+		translated = i18n.GetI18nManager().TranslateWox(ctx, rawText)
 	}
-
-	translated := i18n.GetI18nManager().TranslateWox(ctx, rawText)
-	m.translateCache.Store(cacheKey, translated)
+	// Only memoize real translations. Callers also route dynamic text through here
+	// (glance values, notification titles), and caching every distinct untranslated
+	// string turned this per-plugin map into an unbounded leak.
+	if translated != rawText {
+		m.translateCache.Store(cacheKey, metadataTranslation{revision: revision, text: translated})
+	}
 	return translated
 }
 
@@ -676,13 +787,13 @@ func (m *Metadata) LoadPluginI18nFromDirectory(ctx context.Context) {
 
 		content, readErr := os.ReadFile(path.Join(langDir, entry.Name()))
 		if readErr != nil {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to read lang file %s: %s", entry.Name(), readErr.Error()))
+			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to read language file: %s", diagnostic.ErrorKind(readErr)))
 			continue
 		}
 
 		translations, parseErr := flattenI18nJSON(content)
 		if parseErr != nil {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to parse lang file %s: %s", entry.Name(), parseErr.Error()))
+			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to parse language file: %s", diagnostic.ErrorKind(parseErr)))
 			continue
 		}
 

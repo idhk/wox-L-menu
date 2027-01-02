@@ -26,38 +26,40 @@ type LauncherFloatingView struct {
 
 // LauncherViewProps contains the prepared launcher sections and overlays.
 type LauncherViewProps struct {
-	Width         float32
-	Height        float32
-	Radius        float32
-	TitleBar      woxwidget.Widget
-	Header        woxwidget.Widget
-	Refinements   woxwidget.Widget
-	Content       woxwidget.Widget
-	Footer        woxwidget.Widget
-	QueryAtBottom bool
-	Floating      *LauncherFloatingView
-	Overlay       woxwidget.Widget
-	Theme         woxcomponent.Theme
-	PreviewOnly   bool
-	BorderWidth   float32
-	OnDragStart   func()
+	Width             float32
+	Height            float32
+	Radius            float32
+	TitleBar          woxwidget.Widget
+	Header            woxwidget.Widget
+	Refinements       woxwidget.Widget
+	Content           woxwidget.Widget
+	Footer            woxwidget.Widget
+	FooterOverlay     bool
+	QueryAtBottom     bool
+	Floating          *LauncherFloatingView
+	Overlay           woxwidget.Widget
+	Theme             woxcomponent.Theme
+	PreviewOnly       bool
+	HideAppForeground bool
+	BorderWidth       float32
+	OnDragStart       func()
 }
 
-// BorderDragMoveArea keeps preview-only launcher surfaces movable from every outer edge.
-func BorderDragMoveArea(width, height, borderWidth float32, child woxwidget.Widget, onDragStart func()) woxwidget.Widget {
-	if width <= 0 || height <= 0 || borderWidth <= 0 {
+// BorderDragMoveArea exposes only the reserved outer chrome as logical drag regions.
+func BorderDragMoveArea(width, height float32, insets woxwidget.Insets, child woxwidget.Widget, onDragStart func()) woxwidget.Widget {
+	if width <= 0 || height <= 0 || onDragStart == nil || insets == (woxwidget.Insets{}) {
 		return child
 	}
-	borderWidth = min(max(0, borderWidth), min(width/2, height/2))
-	if borderWidth <= 0 {
-		return child
-	}
+	insets.Top = min(max(0, insets.Top), height)
+	insets.Bottom = min(max(0, insets.Bottom), height-insets.Top)
+	insets.Left = min(max(0, insets.Left), width)
+	insets.Right = min(max(0, insets.Right), width-insets.Left)
 	return woxwidget.Stack{Width: width, Height: height, Children: []woxwidget.StackChild{
 		{Child: child},
-		{StretchWidth: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-top", OnDragStart: onDragStart, Child: woxwidget.Container{Height: borderWidth}}},
-		{AnchorBottom: true, StretchWidth: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-bottom", OnDragStart: onDragStart, Child: woxwidget.Container{Height: borderWidth}}},
-		{Top: borderWidth, Bottom: borderWidth, StretchHeight: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-left", OnDragStart: onDragStart, Child: woxwidget.Container{Width: borderWidth}}},
-		{Top: borderWidth, Right: 0, Bottom: borderWidth, AnchorRight: true, StretchHeight: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-right", OnDragStart: onDragStart, Child: woxwidget.Container{Width: borderWidth}}},
+		{StretchWidth: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-top", OnDragStart: onDragStart, Child: woxwidget.Container{Height: insets.Top}}},
+		{AnchorBottom: true, StretchWidth: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-bottom", OnDragStart: onDragStart, Child: woxwidget.Container{Height: insets.Bottom}}},
+		{Top: insets.Top, Bottom: insets.Bottom, StretchHeight: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-left", OnDragStart: onDragStart, Child: woxwidget.Container{Width: insets.Left}}},
+		{Top: insets.Top, Bottom: insets.Bottom, AnchorRight: true, StretchHeight: true, Child: woxwidget.Gesture{ID: "launcher-border-drag-right", OnDragStart: onDragStart, Child: woxwidget.Container{Width: insets.Right}}},
 	}}
 }
 
@@ -120,6 +122,9 @@ func (s *previewHoverCloseState) Dispose() {}
 
 // LauncherView builds the accessible launcher window and its overlay layers.
 func LauncherView(props LauncherViewProps) woxwidget.Widget {
+	windowWidth, windowHeight := props.Width, props.Height
+	contentBounds := woxcomponent.LauncherContentBounds(windowWidth, windowHeight, props.Theme.AppContentInset, props.Theme.Surfaces)
+	props.Width, props.Height = contentBounds.Width, contentBounds.Height
 	sections := make([]woxwidget.Widget, 0, 5)
 	if props.TitleBar != nil {
 		sections = append(sections, props.TitleBar)
@@ -143,25 +148,115 @@ func LauncherView(props LauncherViewProps) woxwidget.Widget {
 			sections = append(sections, props.Header)
 		}
 	}
-	if props.Footer != nil {
+	if props.Footer != nil && !props.FooterOverlay {
 		sections = append(sections, props.Footer)
 	}
 	body := woxwidget.Widget(woxwidget.Flex{Axis: woxwidget.Vertical, Children: sections})
-	if props.Floating != nil && props.Floating.Child != nil {
+	if props.Footer != nil && props.FooterOverlay {
 		body = woxwidget.Stack{Width: props.Width, Height: props.Height, Children: []woxwidget.StackChild{
 			{Child: body},
-			{Left: props.Floating.Left, Top: props.Floating.Top, Bottom: props.Floating.Bottom, AnchorBottom: props.Floating.AnchorBottom, Child: props.Floating.Child},
+			{AnchorBottom: true, Child: props.Footer},
 		}}
 	}
+	// Keep the footer's backdrop on the main surface; only floating UI belongs
+	// above an embedded WebView. The boundary is a no-op when no page was painted.
+	layers := []woxwidget.StackChild{
+		{Child: body},
+		{Child: woxwidget.Painter{Width: props.Width, Height: props.Height, Paint: func(list *woxui.DisplayList, _ woxui.Rect) {
+			list.FlushEmbeddedSurfaceOverlay()
+		}}},
+	}
+	if props.Floating != nil && props.Floating.Child != nil {
+		layers = append(layers, woxwidget.StackChild{Left: props.Floating.Left, Top: props.Floating.Top, Bottom: props.Floating.Bottom, AnchorBottom: props.Floating.AnchorBottom, Child: props.Floating.Child})
+	}
 	if props.Overlay != nil {
-		body = woxwidget.Stack{Width: props.Width, Height: props.Height, Children: []woxwidget.StackChild{{Child: body}, {Child: props.Overlay}}}
+		layers = append(layers, woxwidget.StackChild{Child: props.Overlay})
 	}
-	window := woxwidget.Widget(woxwidget.Container{Width: props.Width, Height: props.Height, Color: props.Theme.Background, Radius: props.Radius, Child: body})
+	props.Width, props.Height = windowWidth, windowHeight
+	radius := props.Radius
+	if props.Theme.AppWindowChrome && props.Theme.AppBorderRadius == nil && radius == 0 {
+		radius = woxui.DefaultWindowCornerRadius
+	}
+	if props.Theme.AppBorderRadius != nil {
+		requested := float32(*props.Theme.AppBorderRadius)
+		if props.Theme.AppWindowChrome {
+			radius = requested
+		} else {
+			radius = woxui.NativeWindowCornerRadius(requested)
+		}
+	}
+	radius = min(max(float32(0), radius), min(props.Width, props.Height)/2)
+	surface := props.Theme.Surfaces.Get("App")
+	if props.HideAppForeground && surface != nil && surface.Overlay != nil {
+		// Suppress only the theme animation. The surface still owns its inset shadow.
+		base := *surface
+		base.Overlay = nil
+		surface = &base
+	}
+	surface, front := surface.SplitOverlay(windowWidth, windowHeight, radius)
+	if front == nil {
+		body = woxwidget.Stack{Width: contentBounds.Width, Height: contentBounds.Height, Children: layers}
+		body = woxcomponent.WoxLauncherContent(windowWidth, windowHeight, props.Theme, body)
+	} else {
+		// Keep the native overlay boundary above the decoration. Only the floating
+		// stack inherits the original content offset; the foreground spans the frame.
+		inner := woxcomponent.WoxLauncherContent(windowWidth, windowHeight, props.Theme, body)
+		floating := woxwidget.Stack{Width: contentBounds.Width, Height: contentBounds.Height, Children: layers[1:]}
+		body = woxwidget.Stack{Width: windowWidth, Height: windowHeight, Children: []woxwidget.StackChild{
+			{Child: inner}, {Child: front}, {Left: contentBounds.X, Top: contentBounds.Y, Child: woxwidget.Clip{Width: contentBounds.Width, Height: contentBounds.Height, Child: floating}},
+		}}
+	}
+	borderColor, borderWidth := woxui.Color{}, float32(0)
+	if props.Theme.AppBorderWidth != nil {
+		borderWidth = min(float32(*props.Theme.AppBorderWidth), min(props.Width, props.Height)/2)
+	}
+	if props.Theme.AppBorderColor != nil {
+		borderColor = *props.Theme.AppBorderColor
+	}
+	// Draw the outline after content so a full-width footer cannot cover it.
+	if borderWidth > 0 {
+		body = woxwidget.Stack{Width: props.Width, Height: props.Height, Children: []woxwidget.StackChild{
+			{Child: body}, {Child: woxwidget.Container{Width: props.Width, Height: props.Height, Radius: radius, BorderColor: borderColor, BorderWidth: borderWidth}},
+		}}
+	}
+	window := woxwidget.Widget(woxwidget.Container{Width: props.Width, Height: props.Height, Color: props.Theme.Background, Surface: surface, Radius: radius, Child: body})
+	dragInsets := woxwidget.Insets{Top: contentBounds.Y, Left: contentBounds.X, Right: max(0, windowWidth-contentBounds.X-contentBounds.Width), Bottom: max(0, windowHeight-contentBounds.Y-contentBounds.Height)}
 	if props.PreviewOnly {
-		window = BorderDragMoveArea(props.Width, props.Height, props.BorderWidth, window, props.OnDragStart)
+		border := min(max(0, props.BorderWidth), min(windowWidth, windowHeight)/2)
+		dragInsets.Top = max(dragInsets.Top, border)
+		dragInsets.Bottom = max(dragInsets.Bottom, border)
+		dragInsets.Left = max(dragInsets.Left, border)
+		dragInsets.Right = max(dragInsets.Right, border)
 	}
+	window = BorderDragMoveArea(props.Width, props.Height, dragInsets, window, props.OnDragStart)
 	return woxwidget.Semantics{
 		Key: "launcher-window-key", AutomationID: "launcher.window", Role: woxui.AccessibilityRoleWindow, Label: "Wox",
 		Child: window,
 	}
+}
+
+type launcherLayoutObserver struct{}
+
+func (*launcherLayoutObserver) InitState(woxwidget.StateContext, any)            {}
+func (*launcherLayoutObserver) DidUpdateWidget(woxwidget.StateContext, any, any) {}
+func (*launcherLayoutObserver) Dispose()                                         {}
+
+func (*launcherLayoutObserver) Build(ctx woxwidget.StateContext, widget any) woxwidget.Widget {
+	props := widget.(launcherLayoutProps)
+	if props.afterLayout != nil {
+		ctx.PostFrame(props.afterLayout)
+	}
+	return props.child
+}
+
+type launcherLayoutProps struct {
+	child       woxwidget.Widget
+	afterLayout func()
+}
+
+// ObserveLauncherLayout reports panel geometry and restores focus after layout.
+func ObserveLauncherLayout(child woxwidget.Widget, afterLayout func()) woxwidget.Widget {
+	return woxwidget.Stateful{Key: "launcher-layout", Type: (*launcherLayoutObserver)(nil),
+		Widget:      launcherLayoutProps{child: child, afterLayout: afterLayout},
+		CreateState: func() woxwidget.State { return &launcherLayoutObserver{} }}
 }

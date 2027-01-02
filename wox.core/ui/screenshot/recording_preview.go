@@ -9,11 +9,16 @@ import (
 	"math"
 	"os/exec"
 	"strconv"
+	"time"
+
+	woxwidget "wox/ui/widget"
+	"wox/util/ffmpeg"
 )
 
 const (
-	recordingCountdownLogicalSize = float32(160)
-	recordingPreviewMaxEdge       = 1280
+	recordingCountdownLogicalSize  = float32(160)
+	recordingCountdownFadeDuration = 180 * time.Millisecond
+	recordingPreviewMaxEdge        = 1280
 )
 
 var recordingCountdownFill = Color{R: 255, G: 59, B: 48, A: 255}
@@ -30,22 +35,37 @@ func recordingCountdownFontSize(selection Rect, uiScale float32) float32 {
 	return size
 }
 
-// drawRecordingCountdown paints a large red digit with a white outline in the selection center.
-func drawRecordingCountdown(displayList *DisplayList, selection Rect, seconds int, uiScale float32) {
-	if displayList == nil || seconds < 1 {
+// drawRecordingCountdown fades each digit in without moving it away from the selection center.
+func drawRecordingCountdown(displayList *DisplayList, window woxwidget.HostServices, selection Rect, remaining time.Duration, uiScale float32) {
+	if displayList == nil || remaining <= 0 {
 		return
 	}
+	seconds := int((remaining + time.Second - 1) / time.Second)
+	elapsed := time.Duration(seconds)*time.Second - remaining
+	opacity := min(float32(1), float32(elapsed)/float32(recordingCountdownFadeDuration))
+	fill, stroke := recordingCountdownFill, recordingCountdownStroke
+	fill.A = uint8(float32(fill.A) * opacity)
+	stroke.A = uint8(float32(stroke.A) * opacity)
 	label := strconv.Itoa(seconds)
 	size := recordingCountdownFontSize(selection, uiScale)
 	strokeWidth := max(float32(4), size*0.05)
 	style := TextStyle{Size: size, Weight: FontWeightSemibold}
-	width := screenshotEditorEstimatedTextWidth(label, size) + strokeWidth*2
-	height := size + strokeWidth*2
-	rect := Rect{
-		X: selection.X + (selection.Width-width)/2, Y: selection.Y + (selection.Height-height)/2,
-		Width: width, Height: height,
+	textSize := Size{Width: screenshotEditorEstimatedTextWidth(label, size), Height: size * 1.5}
+	// Font size is not the line height: fallback fonts can raise the baseline enough to clip digits.
+	if window != nil {
+		if metrics, err := window.MeasureText(label, style); err == nil && metrics.Size.Width > 0 && metrics.Size.Height > 0 {
+			textSize = metrics.Size
+		}
 	}
-	drawRecordingOutlinedText(displayList, label, rect, style, recordingCountdownFill, recordingCountdownStroke, strokeWidth)
+	woxwidget.PaintStateless(window, woxwidget.Align{
+		Width: selection.Width, Height: selection.Height, Horizontal: 0.5, Vertical: 0.5,
+		Child: woxwidget.Container{
+			Padding: woxwidget.UniformInsets(strokeWidth),
+			Child: woxwidget.Painter{Width: textSize.Width, Height: textSize.Height, Paint: func(displayList *DisplayList, bounds Rect) {
+				drawRecordingOutlinedText(displayList, label, bounds, style, fill, stroke, strokeWidth)
+			}},
+		},
+	}, displayList, selection)
 }
 
 // drawRecordingOutlinedText draws a solid halo first so the fill stays readable on any desktop.
@@ -56,16 +76,18 @@ func drawRecordingOutlinedText(displayList *DisplayList, text string, rect Rect,
 	displayList.DrawText(text, rect, style, fill)
 }
 
+// recordingOutlineOffsets samples a round halo densely enough to keep glyph terminals smooth.
 func recordingOutlineOffsets(strokeWidth float32) []Point {
-	steps := max(1, int(math.Round(float64(strokeWidth))))
-	offsets := make([]Point, 0, 8*steps)
-	for step := 1; step <= steps; step++ {
-		delta := float32(step)
-		offsets = append(offsets,
-			Point{X: -delta, Y: -delta}, Point{X: 0, Y: -delta}, Point{X: delta, Y: -delta},
-			Point{X: -delta, Y: 0}, Point{X: delta, Y: 0},
-			Point{X: -delta, Y: delta}, Point{X: 0, Y: delta}, Point{X: delta, Y: delta},
-		)
+	if strokeWidth <= 0 {
+		return nil
+	}
+	// Eight radial spokes leave notches at open terminals and overthicken diagonals.
+	// Half-unit spacing around the perimeter keeps the outline smooth at Retina scale.
+	steps := max(8, int(math.Ceil(4*math.Pi*float64(strokeWidth))))
+	offsets := make([]Point, steps)
+	for step := range offsets {
+		angle := 2 * math.Pi * float64(step) / float64(steps)
+		offsets[step] = Point{X: strokeWidth * float32(math.Cos(angle)), Y: strokeWidth * float32(math.Sin(angle))}
 	}
 	return offsets
 }
@@ -110,6 +132,7 @@ func extractRecordingPreviewFrame(path string, width, height int) (*image.RGBA, 
 		"-vf", "scale="+strconv.Itoa(width)+":"+strconv.Itoa(height),
 		"-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
 	)
+	ffmpeg.Prepare(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("decode recording poster: %w", err)
@@ -131,6 +154,7 @@ func startRecordingPreviewDecode(ctx context.Context, path string, width, height
 		"-vf", "scale="+strconv.Itoa(width)+":"+strconv.Itoa(height),
 		"-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
 	)
+	ffmpeg.Prepare(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err

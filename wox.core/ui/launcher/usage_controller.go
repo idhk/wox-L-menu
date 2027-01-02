@@ -29,7 +29,10 @@ type usageSettingsController struct {
 }
 
 func newUsageSettingsController(deps CommonDeps) *usageSettingsController {
-	return &usageSettingsController{deps: deps, period: "30d"}
+	return &usageSettingsController{
+		deps:   deps,
+		period: "30d",
+	}
 }
 
 // CurrentPeriod returns the active reporting period, defaulting to "30d".
@@ -102,12 +105,6 @@ func usageStatsFromContract(source contract.UsageStats) usageStatsData {
 		result.TopPlugins[index] = usageStatsItem{ID: item.ID, Name: item.Name, Count: item.Count, Icon: woxImage{ImageType: item.Icon.ImageType, ImageData: item.Icon.ImageData}}
 	}
 	return result
-}
-
-// SetShareError records a share-to-X failure message.
-func (c *usageSettingsController) SetShareError(msg string) {
-	c.errMsg = msg
-	c.deps.Invalidate()
 }
 
 // Snapshot returns a copy of the Usage state for the view layer.

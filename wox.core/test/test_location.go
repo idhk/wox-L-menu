@@ -60,6 +60,10 @@ func (tl *TestLocation) GetUserScriptPluginsDirectory() string {
 	return filepath.Join(tl.GetPluginDirectory(), "scripts")
 }
 
+func (tl *TestLocation) GetUserSingleFilePluginsDirectory() string {
+	return filepath.Join(tl.GetPluginDirectory(), "single-file")
+}
+
 func (tl *TestLocation) GetThemeDirectory() string {
 	return filepath.Join(tl.GetUserDataDirectory(), "themes")
 }
@@ -92,12 +96,12 @@ func (tl *TestLocation) GetOthersDirectory() string {
 	return filepath.Join(tl.GetWoxDataDirectory(), "others")
 }
 
-func (tl *TestLocation) GetScriptPluginTemplatesDirectory() string {
-	return filepath.Join(tl.GetWoxDataDirectory(), "script_plugin_templates")
-}
-
 func (tl *TestLocation) GetCacheDirectory() string {
 	return filepath.Join(tl.GetWoxDataDirectory(), "cache")
+}
+
+func (tl *TestLocation) GetPluginCacheRootDirectory() string {
+	return filepath.Join(tl.GetCacheDirectory(), "plugins")
 }
 
 func (tl *TestLocation) GetImageCacheDirectory() string {
@@ -110,10 +114,6 @@ func (tl *TestLocation) GetBackupDirectory() string {
 
 func (tl *TestLocation) GetFileSearchDirectory() string {
 	return filepath.Join(tl.GetWoxDataDirectory(), "filesearch")
-}
-
-func (tl *TestLocation) GetAppLockPath() string {
-	return filepath.Join(tl.GetWoxDataDirectory(), "wox.lock")
 }
 
 func (tl *TestLocation) GetUserDataDirectoryShortcutPath() string {
@@ -130,14 +130,15 @@ func (tl *TestLocation) InitTestDirectories() error {
 		tl.GetLogHostsDirectory(),
 		tl.GetPluginDirectory(),
 		tl.GetUserScriptPluginsDirectory(),
+		tl.GetUserSingleFilePluginsDirectory(),
 		tl.GetThemeDirectory(),
 		tl.GetPluginSettingDirectory(),
 		tl.GetHostDirectory(),
 		tl.GetUpdatesDirectory(),
 		tl.GetUIDirectory(),
 		tl.GetOthersDirectory(),
-		tl.GetScriptPluginTemplatesDirectory(),
 		tl.GetCacheDirectory(),
+		tl.GetPluginCacheRootDirectory(),
 		tl.GetImageCacheDirectory(),
 		tl.GetBackupDirectory(),
 		tl.GetFileSearchDirectory(),

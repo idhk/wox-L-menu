@@ -111,6 +111,26 @@ func Launch(ctx context.Context, executable string, options LaunchOptions) (*Pro
 	}
 }
 
+// ExitState reports how Wox exited, or false while it is still running. A crashed
+// Wox makes every later automation call fail with a connection error that reads
+// like a test bug, so callers report the process exit before the test failure.
+func (p *Process) ExitState() (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	select {
+	case <-p.done:
+	default:
+		return "", false
+	}
+	if p.waitErr == nil {
+		return "exited with status 0", true
+	}
+	// On Windows an unhandled native exception surfaces as the exception code in
+	// the exit status, which is the only signal distinguishing a crash from a kill.
+	return p.waitErr.Error(), true
+}
+
 // Wait blocks until Wox exits or the caller's context is canceled.
 func (p *Process) Wait(ctx context.Context) error {
 	if p == nil {
@@ -124,7 +144,7 @@ func (p *Process) Wait(ctx context.Context) error {
 	}
 }
 
-// Close terminates the isolated Wox process and removes endpoint metadata.
+// Close hides remaining windows, asks the process to quit, then removes endpoint metadata.
 func (p *Process) Close() error {
 	if p == nil {
 		return nil
@@ -134,6 +154,13 @@ func (p *Process) Close() error {
 		select {
 		case <-p.done:
 		default:
+			// Hide Regular-policy windows before killing so macOS Dock can
+			// drop the smoke-binary tile instead of leaving a ghost icon.
+			if p.Client != nil {
+				resetCtx, resetCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = p.Client.Reset(resetCtx)
+				resetCancel()
+			}
 			if p.command != nil && p.command.Process != nil {
 				closeErr = terminateProcess(p.command)
 			}

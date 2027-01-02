@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -134,6 +135,44 @@ func TestFlexOverflowReportsDebugDiagnostic(t *testing.T) {
 	}
 	if len(tree.diagnostics) != 1 || !strings.Contains(tree.diagnostics[0], "horizontal flex overflowed by 20.0") {
 		t.Fatalf("overflow diagnostics = %v", tree.diagnostics)
+	}
+}
+
+func TestFlexOverflowDiagnosticNamesWidgetLocation(t *testing.T) {
+	tree := &elementTree{}
+	parent := &stateElement{widgetType: reflect.TypeOf(Container{})}
+	element := &stateElement{parent: parent, key: "LangCode", widgetType: reflect.TypeOf(Flex{})}
+	(Flex{Axis: Horizontal, Gap: 10, Children: []Widget{
+		Container{Width: 60, Height: 12},
+		Container{Width: 50, Height: 12},
+	}}).layout(context{window: &fakeHostServices{}, debug: &repaintDebugFrame{mode: RepaintDebugCounts}, elements: tree, element: element}, constraints{width: 100, height: 30})
+
+	want := "horizontal flex overflowed by 20.0 logical pixels (content 120.0, available 100.0) in Container/Flex{LangCode}"
+	if len(tree.diagnostics) != 1 || tree.diagnostics[0] != want {
+		t.Fatalf("overflow diagnostics = %v, want %q", tree.diagnostics, want)
+	}
+}
+
+// TestFlexOverflowDiagnosticNamesWindowRootAndReportsExtents covers a layout composed
+// above every Stateful widget, which collects no named ancestors and used to report
+// only "unknown widget". The extents come with it because an overflow delta alone
+// cannot distinguish a collapsed window from a genuinely oversized child.
+func TestFlexOverflowDiagnosticNamesWindowRootAndReportsExtents(t *testing.T) {
+	tree := newElementTree(&Host{})
+	(Flex{Axis: Vertical, Children: []Widget{
+		Container{Width: 750, Height: 65},
+		Container{Width: 750, Height: 40},
+	}}).layout(context{window: &fakeHostServices{}, debug: &repaintDebugFrame{mode: RepaintDebugCounts}, elements: tree, element: tree.root}, constraints{width: 750, height: 100})
+
+	want := "vertical flex overflowed by 5.0 logical pixels (content 105.0, available 100.0) in window root"
+	if len(tree.diagnostics) != 1 || tree.diagnostics[0] != want {
+		t.Fatalf("window root overflow diagnostics = %v, want %q", tree.diagnostics, want)
+	}
+}
+
+func TestOverflowLocationReportsUnknownWidgetWithoutAnElement(t *testing.T) {
+	if location := overflowLocation(nil); location != "unknown widget" {
+		t.Fatalf("detached overflow location = %q, want %q", location, "unknown widget")
 	}
 }
 
@@ -306,5 +345,83 @@ func TestContainerLeftBorderKeepsFullHeightWithoutOtherEdges(t *testing.T) {
 	expected.FillRect(woxui.Rect{Width: 3, Height: 24}, color)
 	if err := actual.Compare(expected); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestFloatingContainerBorderWidth checks material and stroke commands at desktop offsets.
+func TestFloatingContainerBorderWidth(t *testing.T) {
+	color := woxui.Color{R: 80, G: 150, B: 100, A: 90}
+	for _, width := range []float32{0, 1, 2} {
+		root := (Container{Width: 80, Height: 40, Radius: 4, Floating: true, BorderColor: color, BorderWidth: width}).layout(context{}, constraints{width: 80, height: 40})
+		actual := &woxui.DisplayList{}
+		root.drawAt(actual, woxui.Point{X: -100, Y: 20}, 0, 0, false, false, false, nil)
+		expected := &woxui.DisplayList{}
+		bounds := woxui.Rect{X: -100, Y: 20, Width: 80, Height: 40}
+		edge := woxui.Color{}
+		if width == 1 {
+			edge = color
+		}
+		expected.FloatingMaterial(bounds, 4, woxui.Color{}, edge)
+		if width > 1 {
+			expected.StrokeRoundedRect(bounds, 4, width, color)
+		}
+		if err := actual.Compare(expected); err != nil {
+			t.Fatalf("width %v: %v", width, err)
+		}
+	}
+}
+
+// TestContainerRoundedEdgesStayInsideSilhouette covers selected markers and adjacent edges.
+func TestContainerRoundedEdgesStayInsideSilhouette(t *testing.T) {
+	color := woxui.Color{R: 112, G: 214, B: 166, A: 128}
+	for _, floating := range []bool{false, true} {
+		root := (Container{Width: 80, Height: 24, Radius: 8, Floating: floating, LeftBorderColor: color, LeftBorderWidth: 3, RightBorderColor: color, RightBorderWidth: 2, BottomBorderColor: color, BottomBorderWidth: 1}).layout(context{}, constraints{width: 80, height: 24})
+		actual, expected := &woxui.DisplayList{}, &woxui.DisplayList{}
+		root.drawAt(actual, woxui.Point{X: -100, Y: 20}, 0, 0, false, false, false, nil)
+		bounds := woxui.Rect{X: -100, Y: 20, Width: 80, Height: 24}
+		if floating {
+			expected.FloatingMaterial(bounds, 8, woxui.Color{}, woxui.Color{})
+		}
+		for _, strip := range []woxui.Rect{{X: -100, Y: 43, Width: 80, Height: 1}, {X: -100, Y: 20, Width: 3, Height: 23}, {X: -22, Y: 20, Width: 2, Height: 23}} {
+			expected.PushClipRect(strip)
+			expected.FillRoundedRect(bounds, 8, color)
+			expected.PopClipRect()
+		}
+		if err := actual.Compare(expected); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestClipOverflowXPreservesChildWidth(t *testing.T) {
+	node := (Clip{Width: 100, Height: 40, OverflowX: true, Child: Container{Width: 200, Height: 40}}).layout(context{}, constraints{width: 240, height: 100})
+	if node.bounds.Width != 100 || node.children[0].bounds.Width != 200 {
+		t.Fatalf("clip=%v child=%v, want clip width 100 and child width 200", node.bounds, node.children[0].bounds)
+	}
+}
+
+// Scroll content may grow beyond the alignment area without losing the last action.
+func TestAlignMinimumHeight(t *testing.T) {
+	for _, tc := range []struct{ child, height, wantY float32 }{{40, 100, 24}, {120, 120, 0}} {
+		root := (Align{MinHeight: 100, Vertical: .4, Child: Container{Width: 30, Height: tc.child}}).layout(context{}, constraints{width: 100, height: 240})
+		if root.bounds.Height != tc.height || root.children[0].bounds.Y != tc.wantY || root.children[0].bounds.Height != tc.child {
+			t.Fatalf("alignment for %v: box=%v child=%v", tc.child, root.bounds, root.children[0].bounds)
+		}
+	}
+}
+
+// Shorter runs can center independently without changing the natural width or default alignment.
+func TestWrapCenterRuns(t *testing.T) {
+	for _, center := range []bool{false, true} {
+		root := (Wrap{Gap: 4, RunGap: 8, CenterRuns: center, Children: []Widget{
+			Container{Width: 60, Height: 20}, Container{Width: 54, Height: 20}, Container{Width: 32, Height: 20},
+		}}).layout(context{}, constraints{width: 100, height: 130})
+		var wantX float32
+		if center {
+			wantX = 15
+		}
+		if root.bounds.Width != 90 || root.children[0].bounds.X != wantX || root.children[1].bounds.X != 0 || root.children[2].bounds.X != 58 {
+			t.Fatalf("center=%v width=%g positions=%v/%v/%v", center, root.bounds.Width, root.children[0].bounds, root.children[1].bounds, root.children[2].bounds)
+		}
 	}
 }

@@ -5,16 +5,18 @@ import (
 	"fmt"
 	"strings"
 	"wox/common"
+	"wox/common/icons"
 	"wox/database"
 	"wox/plugin"
 	"wox/util"
 )
 
-var attentionIcon = common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#4f7cff" d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v13A2.5 2.5 0 0 1 17.5 21h-11A2.5 2.5 0 0 1 4 18.5z"/><path fill="#fff" d="M6.4 13.2h3.1c.5 0 .9.3 1.1.7l.5 1c.2.4.6.7 1.1.7h1.6c.5 0 .9-.3 1.1-.7l.5-1c.2-.4.6-.7 1.1-.7h3.1v5.3c0 .7-.6 1.3-1.3 1.3H7.7c-.7 0-1.3-.6-1.3-1.3z" opacity=".95"/><path fill="#dbe6ff" d="M7.8 6.2h8.4a.8.8 0 0 1 0 1.6H7.8a.8.8 0 1 1 0-1.6m0 3.2h8.4a.8.8 0 0 1 0 1.6H7.8a.8.8 0 1 1 0-1.6"/></svg>`)
+var attentionIcon = icons.Get(icons.PluginAttention)
 
 const (
-	attentionOpenActionID     = "attention-open"
-	attentionMarkReadActionID = "attention-mark-read"
+	attentionOpenActionID       = "attention-open"
+	attentionMarkReadActionID   = "attention-mark-read"
+	attentionMarkUnreadActionID = "attention-mark-unread"
 )
 
 func init() {
@@ -28,10 +30,10 @@ type AttentionPlugin struct {
 
 func (a *AttentionPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "3644c342-9033-44b7-8db6-246088681917",
+		Id:            plugin.AttentionPluginID,
 		Name:          "i18n:plugin_attention_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/attention.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -51,35 +53,25 @@ func (a *AttentionPlugin) GetMetadata() plugin.Metadata {
 
 func (a *AttentionPlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	a.api = initParams.API
+	// Replay persisted unread items so the query-box decoration appears after restart.
+	plugin.PublishAttentionUnreadCount(ctx)
 }
 
 func (a *AttentionPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
 	items, err := a.getManager().List(ctx)
 	if err != nil {
-		return plugin.QueryResponse{Results: []plugin.QueryResult{
-			{
-				Title:    "i18n:plugin_attention_load_failed",
-				SubTitle: err.Error(),
-				Icon:     attentionIcon,
-				Score:    100,
-			},
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{
+			Title: "i18n:plugin_attention_load_failed", SubTitle: err.Error(),
 		}}
 	}
 
 	search := strings.TrimSpace(query.Search)
+	if search == "" && len(items.Unread) == 0 && len(items.Read) == 0 {
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_attention_no_items"}}
+	}
 	results := []plugin.QueryResult{}
 	results = append(results, a.buildItemResults(ctx, items.Unread, search, "i18n:plugin_attention_group_unread", 1000)...)
 	results = append(results, a.buildItemResults(ctx, items.Read, search, "i18n:plugin_attention_group_read", 500)...)
-
-	if len(results) == 0 {
-		results = append(results, plugin.QueryResult{
-			Title:      "i18n:plugin_attention_no_items",
-			Icon:       attentionIcon,
-			Score:      1,
-			Group:      "i18n:plugin_attention_plugin_name",
-			GroupScore: 1,
-		})
-	}
 
 	return plugin.QueryResponse{Results: results}
 }
@@ -100,15 +92,16 @@ func (a *AttentionPlugin) buildItemResults(ctx context.Context, items []database
 		}
 
 		results = append(results, plugin.QueryResult{
-			Id:         item.IdentityKey,
-			Title:      item.Title,
-			SubTitle:   item.Description,
-			Icon:       plugin.ParseAttentionIcon(item.Icon),
-			Score:      score,
-			Group:      group,
-			GroupScore: groupScore,
-			Tails:      a.buildItemTails(ctx, item),
-			Actions:    a.buildItemActions(ctx, itemCopy),
+			Id:          item.IdentityKey,
+			IdentityKey: item.IdentityKey,
+			Title:       item.Title,
+			SubTitle:    item.Description,
+			Icon:        plugin.ParseAttentionIcon(item.Icon),
+			Score:       score,
+			Group:       group,
+			GroupScore:  groupScore,
+			Tails:       a.buildItemTails(ctx, item),
+			Actions:     a.buildItemActions(ctx, itemCopy),
 		})
 	}
 	return results
@@ -133,16 +126,24 @@ func (a *AttentionPlugin) buildItemActions(ctx context.Context, item database.At
 	if actionErr != nil {
 		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to parse attention action: %v", actionErr))
 	}
-	if storedAction != nil && storedAction.Type == plugin.AttentionActionTypeChangeQuery {
+	if storedAction != nil && (storedAction.Type == plugin.AttentionActionTypeChangeQuery || storedAction.Type == plugin.AttentionActionTypeOpenPluginSettings) {
 		query := storedAction.Query
+		openIcon := icons.ActionOpen
+		if storedAction.Type == plugin.AttentionActionTypeOpenPluginSettings {
+			openIcon = icons.ActionSettings
+		}
 		actions = append(actions, plugin.QueryResultAction{
 			Id:                     attentionOpenActionID,
 			Name:                   "i18n:plugin_attention_action_open",
-			Icon:                   common.ExecuteRunIcon,
+			Icon:                   icons.Get(openIcon),
 			IsDefault:              true,
 			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				a.markReadAndPublish(ctx, item.IdentityKey)
+				if storedAction.Type == plugin.AttentionActionTypeOpenPluginSettings {
+					plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/plugin/setting", Param: item.PluginID})
+					return
+				}
 				a.api.ChangeQuery(ctx, common.PlainQuery{
 					QueryType: plugin.QueryTypeInput,
 					QueryText: query,
@@ -155,12 +156,25 @@ func (a *AttentionPlugin) buildItemActions(ctx context.Context, item database.At
 		actions = append(actions, plugin.QueryResultAction{
 			Id:                     attentionMarkReadActionID,
 			Name:                   "i18n:plugin_attention_action_mark_read",
-			Icon:                   common.PluginInstalledIcon,
+			Icon:                   icons.Get(icons.ActionCorrect),
 			IsDefault:              len(actions) == 0,
 			PreventHideAfterAction: true,
 			Hotkey:                 util.PrimaryHotkey("enter"),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				a.markReadAndPublish(ctx, item.IdentityKey)
+				a.setReadAndPublish(ctx, item.IdentityKey, true)
+				a.api.RefreshQuery(ctx, plugin.RefreshQueryParam{PreserveSelectedIndex: true})
+			},
+		})
+	} else {
+		actions = append(actions, plugin.QueryResultAction{
+			Id:                     attentionMarkUnreadActionID,
+			Name:                   "i18n:plugin_attention_action_mark_unread",
+			Icon:                   icons.Get(icons.ActionMarkUnread),
+			IsDefault:              len(actions) == 0,
+			PreventHideAfterAction: true,
+			Hotkey:                 util.PrimaryHotkey("enter"),
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				a.setReadAndPublish(ctx, item.IdentityKey, false)
 				a.api.RefreshQuery(ctx, plugin.RefreshQueryParam{PreserveSelectedIndex: true})
 			},
 		})
@@ -170,8 +184,23 @@ func (a *AttentionPlugin) buildItemActions(ctx context.Context, item database.At
 }
 
 func (a *AttentionPlugin) markReadAndPublish(ctx context.Context, identityKey string) {
-	if err := a.getManager().MarkRead(ctx, identityKey); err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to mark attention item read: %v", err))
+	a.setReadAndPublish(ctx, identityKey, true)
+}
+
+// setReadAndPublish updates one item and refreshes the query-box unread badge.
+func (a *AttentionPlugin) setReadAndPublish(ctx context.Context, identityKey string, read bool) {
+	var err error
+	if read {
+		err = a.getManager().MarkRead(ctx, identityKey)
+	} else {
+		err = a.getManager().MarkUnread(ctx, identityKey)
+	}
+	if err != nil {
+		state := "read"
+		if !read {
+			state = "unread"
+		}
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to mark attention item %s: %v", state, err))
 		return
 	}
 	if a.manager != nil {

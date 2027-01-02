@@ -9,14 +9,16 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"wox/common"
 	"wox/test/automationdriver"
 	"wox/test/smoke"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
 
-const shellPluginID = "8a4b5c6d-7e8f-9a0b-1c2d-3e4f5a6b7c8d"
+const shellPluginID = common.ShellPluginID
 
 func shellResult(snapshot woxwidget.AutomationSnapshot, command string) (string, bool) {
 	return smoke.FindLauncherResult(snapshot, command)
@@ -64,6 +66,21 @@ func activateShellAction(t *testing.T, ctx context.Context, client *automationdr
 func assertShellSnapshot(t *testing.T, snapshot woxwidget.AutomationSnapshot) {
 	t.Helper()
 	smoke.AssertNoDiagnostics(t, snapshot)
+}
+
+// isShellLastRunDescription validates that a saved command description matches the localized
+// plugin_shell_command_last_run template wrapping a "2006-01-02 15:04:05" timestamp.
+func isShellLastRunDescription(description, localizedTemplate string) bool {
+	prefix, suffix, ok := strings.Cut(localizedTemplate, "%s")
+	if !ok {
+		return false
+	}
+	if !strings.HasPrefix(description, prefix) || !strings.HasSuffix(description, suffix) {
+		return false
+	}
+	timestamp := strings.TrimSuffix(strings.TrimPrefix(description, prefix), suffix)
+	_, err := time.Parse("2006-01-02 15:04:05", timestamp)
+	return err == nil
 }
 
 func openShellPluginSettings(t *testing.T, ctx context.Context, client *automationdriver.Client) {

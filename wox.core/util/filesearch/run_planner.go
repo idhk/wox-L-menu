@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"wox/util"
+	"wox/util/diagnostic"
+	"wox/util/filesearch/directoryread"
 )
 
 // RunPlanner builds one sealed indexing workload shape in memory before execution.
@@ -16,17 +18,12 @@ import (
 // in one loop. The current planner only seals ownership boundaries; streaming
 // execution owns the real recursive walk and live file counts.
 type RunPlanner struct {
-	policy         *policyState
-	budget         splitBudget
-	onProgress     func(RunPlannerProgress)
-	rootExclusions map[string][]string
+	policy     *policyState
+	budget     splitBudget
+	onProgress func(RunPlannerProgress)
 	// Full planning skips unreadable roots instead of aborting the whole run.
 	// Scanner owns the durable status update after the sealed plan is available.
 	skippedRoots []runPlannerSkippedRoot
-	// Tests use this hook to assert when subtree scans actually hit the
-	// filesystem, so planner optimizations can prove they removed redundant
-	// rescans without changing the sealed plan shape.
-	onSubtreeScan func(scopePath string)
 
 	// planningRootBuffers are intentionally released after sealing so the planner
 	// does not retain a second copy of a giant scope tree through execution.
@@ -72,9 +69,8 @@ func NewRunPlanner(policy *policyState) *RunPlanner {
 		policy = newPolicyState(Policy{})
 	}
 	return &RunPlanner{
-		policy:         policy,
-		budget:         defaultSplitBudget(),
-		rootExclusions: map[string][]string{},
+		policy: policy,
+		budget: defaultSplitBudget(),
 	}
 }
 
@@ -92,13 +88,6 @@ func (p *RunPlanner) SkippedRoots() []runPlannerSkippedRoot {
 	skipped := make([]runPlannerSkippedRoot, len(p.skippedRoots))
 	copy(skipped, p.skippedRoots)
 	return skipped
-}
-
-func (p *RunPlanner) SetRootExclusions(exclusions map[string][]string) {
-	if p == nil {
-		return
-	}
-	p.rootExclusions = copyRootExclusions(exclusions)
 }
 
 func (p *RunPlanner) PlanFullRun(ctx context.Context, roots []RootRecord) (RunPlan, error) {
@@ -235,7 +224,7 @@ func (p *RunPlanner) planRoots(ctx context.Context, roots []RootRecord) ([]*runP
 				// Bug fix: one unreadable macOS-owned dynamic root must not abort a
 				// user-requested full rebuild. Keep the failure attached to that root
 				// for diagnostics and continue planning the remaining configured roots.
-				util.GetLogger().Warn(ctx, fmt.Sprintf("filesearch skipped unreadable root during full planning: root=%s path=%s err=%s", root.ID, filepath.Clean(root.Path), err.Error()))
+				util.GetLogger().Warn(ctx, fmt.Sprintf("filesearch skipped unreadable root during full planning: root=%s pathKind=%s err=%s", root.ID, diagnostic.PathKind(filepath.Clean(root.Path)), diagnostic.ErrorKind(err)))
 				p.skippedRoots = append(p.skippedRoots, runPlannerSkippedRoot{Root: root, Err: err})
 				continue
 			}
@@ -280,7 +269,7 @@ func (p *RunPlanner) planIncrementalRoots(ctx context.Context, roots []RootRecor
 			rootOrder = append(rootOrder, root.ID)
 		}
 
-		if batch.Mode == ReconcileModeRoot || len(batch.Paths) == 0 {
+		if batch.Mode == ReconcileModeRoot || (len(batch.Paths) == 0 && len(batch.DirectoryPaths) == 0) {
 			if batch.Mode == ReconcileModeDirectDelta && len(batch.DirectDeltas) > 0 {
 				if draft.rootScope != nil {
 					// A previously planned root repair already contains this file.
@@ -358,6 +347,20 @@ func (p *RunPlanner) planIncrementalRoots(ctx context.Context, roots []RootRecor
 			draft.children = append(draft.children, &runPlannerScopeBuffer{
 				scopePath:       cleanScope,
 				scopeKind:       scopeKind,
+				parentScopePath: filepath.Clean(root.Path),
+			})
+		}
+		for _, scopePath := range batch.DirectoryPaths {
+			cleanScope := filepath.Clean(scopePath)
+			if !pathWithinScope(root.Path, cleanScope) {
+				return nil, &runRootError{
+					RootID: root.ID,
+					Err:    fmt.Errorf("incremental directory path %q is outside root path %q", cleanScope, root.Path),
+				}
+			}
+			draft.children = append(draft.children, &runPlannerScopeBuffer{
+				scopePath:       cleanScope,
+				scopeKind:       ScopeKindDirectory,
 				parentScopePath: filepath.Clean(root.Path),
 			})
 		}
@@ -448,7 +451,7 @@ func (p *RunPlanner) planRootTopLevelScopes(ctx context.Context, root RootRecord
 		parentScopePath: cleanRootPath,
 	}}
 
-	dirEntries, err := os.ReadDir(cleanRootPath)
+	dirEntries, err := directoryread.ReadDir(ctx, cleanRootPath)
 	if err != nil {
 		return nil, fmt.Errorf("read root top-level scopes %q: %w", cleanRootPath, err)
 	}
@@ -467,15 +470,12 @@ func (p *RunPlanner) planRootTopLevelScopes(ctx context.Context, root RootRecord
 				continue
 			}
 			if shouldSkipUnreadableTraversalError(infoErr) {
-				util.GetLogger().Warn(ctx, "filesearch skipped unreadable root child "+childPath+": "+infoErr.Error())
+				util.GetLogger().Warn(ctx, "filesearch skipped unreadable root child: location="+string(diagnostic.PathKind(childPath))+": "+diagnostic.ErrorKind(infoErr))
 				continue
 			}
 			return nil, infoErr
 		}
 		if !isDir {
-			continue
-		}
-		if p.isExcludedPath(root.ID, childPath) {
 			continue
 		}
 		// Optimization: the launcher's default ~/ root should not behave like
@@ -495,18 +495,6 @@ func (p *RunPlanner) planRootTopLevelScopes(ctx context.Context, root RootRecord
 		})
 	}
 	return children, nil
-}
-
-func (p *RunPlanner) isExcludedPath(rootID string, path string) bool {
-	if p == nil || len(p.rootExclusions) == 0 {
-		return false
-	}
-	for _, excludedPath := range p.rootExclusions[rootID] {
-		if pathWithinScope(excludedPath, path) {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *RunPlanner) buildDraftPlan(kind RunKind, planID string, runID string) (RunPlan, error) {
@@ -754,27 +742,12 @@ func mergePlanTotals(left PlanTotals, right PlanTotals) PlanTotals {
 	return left
 }
 
-func normalizeSplitBudget(budget splitBudget) splitBudget {
-	defaults := defaultSplitBudget()
-	if budget.LeafEntryBudget <= 0 {
-		budget.LeafEntryBudget = defaults.LeafEntryBudget
-	}
-	if budget.LeafWriteBudget <= 0 {
-		budget.LeafWriteBudget = defaults.LeafWriteBudget
-	}
-	if budget.LeafMemoryBudget <= 0 {
-		budget.LeafMemoryBudget = defaults.LeafMemoryBudget
-	}
-	if budget.DirectFileBatchSize <= 0 {
-		budget.DirectFileBatchSize = defaults.DirectFileBatchSize
-	}
-	return budget
-}
-
 func jobKindForScope(scopeKind ScopeKind) JobKind {
 	switch scopeKind {
 	case ScopeKindDirectFiles:
 		return JobKindDirectFiles
+	case ScopeKindDirectory:
+		return JobKindDirectory
 	default:
 		return JobKindSubtree
 	}

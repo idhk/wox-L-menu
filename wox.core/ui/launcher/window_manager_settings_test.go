@@ -41,7 +41,7 @@ func TestWindowManagerGroupsTableUsesInlineCloneHiddenContract(t *testing.T) {
 func TestWindowGroupEditorBuildsDialog(t *testing.T) {
 	dialog, ok := launcherview.WindowGroupEditor(launcherview.WindowGroupEditorProps{
 		Width: 1200, Height: 800, Title: "Create workspace", GroupName: "Coding", NamePlaceholder: "Name",
-		CancelLabel: "Cancel", SaveLabel: "Save", Theme: woxcomponent.Theme{}, OnCancel: func() {},
+		CancelLabel: "Cancel", SaveLabel: "Save", Theme: woxcomponent.ControlTheme{}, OnCancel: func() {},
 	}).(woxwidget.Stateful)
 	if !ok {
 		t.Fatal("window group editor should use shared dialog shell")
@@ -60,7 +60,7 @@ func TestWindowGroupEditorAcceptsNameInput(t *testing.T) {
 	host := woxwidget.NewHost(func(woxui.FrameInfo) woxwidget.Widget {
 		return launcherview.WindowGroupEditor(launcherview.WindowGroupEditorProps{
 			Width: 1200, Height: 800, Title: "Create workspace", GroupName: name, NamePlaceholder: "Name",
-			CancelLabel: "Cancel", SaveLabel: "Save", Theme: woxcomponent.Theme{}, OnNameChanged: func(value string) { name = value },
+			CancelLabel: "Cancel", SaveLabel: "Save", Theme: woxcomponent.ControlTheme{}, OnNameChanged: func(value string) { name = value },
 		})
 	})
 	host.AttachServices(formTableHostServices{})
@@ -84,11 +84,16 @@ func TestWindowGroupEditorLeavesPrintableKeysToNativeTextInput(t *testing.T) {
 	deps := CommonDeps{}
 	plugins := newPluginSettingsController(deps)
 	plugins.SetForm(&pluginSettingsFormState{pluginID: windowManagerPluginID, formFieldsState: target})
-	app := &App{
-		settingsOpen: true, settingTab: "plugins", pluginSettings: plugins,
-		aiSettings: newAISettingsController(deps), hotkeySettings: newHotkeySettingsController(deps),
-	}
-	app.settingsTableEditor = &formTableEditorState{
+	app := bindTestApp(&App{
+		settingsWindow: settingsWindowController{
+			open: true,
+			tab:  "plugins",
+		},
+		pluginSettings: plugins,
+		aiSettings:     newAISettingsController(deps),
+		hotkeySettings: newHotkeySettingsController(deps),
+	})
+	app.formTables.settingsEditor = &formTableEditorState{
 		target: &plugins.Form().formFieldsState, definition: definition,
 		windowGroupEditor: &windowGroupEditorState{group: windowManagerGroupUI{}},
 	}
@@ -99,7 +104,7 @@ func TestWindowGroupEditorLeavesPrintableKeysToNativeTextInput(t *testing.T) {
 	if !app.onSettingsWindowKey(woxui.KeyEvent{Key: woxui.KeyEscape, Down: true}) {
 		t.Fatal("Escape should cancel the workspace editor")
 	}
-	if app.settingsTableEditor.windowGroupEditor != nil {
+	if app.formTables.settingsEditor.windowGroupEditor != nil {
 		t.Fatal("Escape did not cancel the workspace editor")
 	}
 }

@@ -25,10 +25,8 @@ func Test002LauncherEmojiCopyAndFrequentlyUsed(t *testing.T) {
 		if len(results) != 1 {
 			t.Fatalf("robot results = %+v, want one result", results)
 		}
-		if err := client.Perform(ctx, results[0].AutomationID, woxui.AccessibilityActionActivate, ""); err != nil {
-			t.Fatalf("copy robot emoji: %v", err)
-		}
-		waitForClipboardText(t, ctx, "🤖")
+		smoke.CopySelectedResultText(t, ctx, client, "plugin_emoji_copy", "🤖")
+		waitForEmojiUsagePersisted(t, ctx, "🤖")
 
 		smoke.ShowLauncher(t, ctx, client)
 		snapshot = smoke.ReplaceLauncherQuery(t, ctx, client, "emoji 🤖")
@@ -38,16 +36,21 @@ func Test002LauncherEmojiCopyAndFrequentlyUsed(t *testing.T) {
 		}
 		previousResultID := results[0].AutomationID
 		snapshot = smoke.OpenResultActionPanel(t, ctx, client)
-		removeAction, found := emojiActionByLabel(snapshot,
-			"Remove from frequently used", "从常用中移除", "Remover dos frequentes", "Удалить из часто используемых")
-		if !found {
-			t.Fatal("remove-from-frequently-used action was not exposed after copying")
+		snapshot, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
+			_, found := emojiActionByLabel(snapshot,
+				"Remove from frequently used", "从常用中移除", "Remover dos frequentes", "Удалить из часто используемых")
+			return found
+		})
+		if err != nil {
+			t.Fatalf("remove-from-frequently-used action was not exposed after copying: %v; actions=%+v", err, emojiActions(snapshot))
 		}
+		removeAction, _ := emojiActionByLabel(snapshot,
+			"Remove from frequently used", "从常用中移除", "Remover dos frequentes", "Удалить из часто используемых")
 		if err := client.Perform(ctx, removeAction.AutomationID, woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("remove robot from frequently used: %v", err)
 		}
 
-		snapshot, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
+		snapshot, err = client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 			currentResults := emojiResults(snapshot)
 			resultsNode, resultsFound := automationdriver.Find(snapshot, "launcher.results")
 			_, panelOpen := automationdriver.Find(snapshot, "action-search")

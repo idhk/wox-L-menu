@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+	"wox/account"
+	"wox/cloudsync"
 	"wox/database"
-	"wox/diagnostic"
 	"wox/setting"
+	"wox/supervisor"
+	"wox/updater"
 	"wox/util"
 	"wox/util/shell"
 )
@@ -35,7 +40,18 @@ type PreservedSettings struct {
 	LangCode                  string             `json:"lang_code"`
 	MainHotkey                string             `json:"main_hotkey"`
 	SelectionHotkey           string             `json:"selection_hotkey"`
+	RefinementHotkey          string             `json:"refinement_hotkey,omitempty"`
+	ActionPanelHotkey         string             `json:"action_panel_hotkey,omitempty"`
+	PreviewToggleHotkey       *string            `json:"preview_toggle_hotkey,omitempty"`
+	ClearQueryHotkey          *string            `json:"clear_query_hotkey,omitempty"`
+	RecallQueryHotkey         *string            `json:"recall_query_hotkey,omitempty"`
+	NavigationBindings        string             `json:"navigation_bindings,omitempty"`
+	NavigationUpHotkey        string             `json:"navigation_up_hotkey,omitempty"`
+	NavigationDownHotkey      string             `json:"navigation_down_hotkey,omitempty"`
+	NavigationLeftHotkey      string             `json:"navigation_left_hotkey,omitempty"`
+	NavigationRightHotkey     string             `json:"navigation_right_hotkey,omitempty"`
 	UiDensity                 string             `json:"ui_density"`
+	EnableOfflineMode         bool               `json:"enable_offline_mode"`
 	EnableAnonymousUsageStats bool               `json:"enable_anonymous_usage_stats"`
 	EnableGlance              *bool              `json:"enable_glance,omitempty"`
 	PrimaryGlance             *setting.GlanceRef `json:"primary_glance,omitempty"`
@@ -58,6 +74,16 @@ func IsCleanupProcess(args []string) bool {
 
 // PrepareAtStartup removes data left by the previous private session before Wox opens logs or databases.
 func PrepareAtStartup() error {
+	return prepareAtStartup(false)
+}
+
+// PrepareAtStartupForSupervisedChild cleans private session data while preserving
+// log/supervisor.log, supervisor/, and diagnostics/ owned by the running supervisor.
+func PrepareAtStartupForSupervisedChild() error {
+	return prepareAtStartup(true)
+}
+
+func prepareAtStartup(preserveSupervisorRuntime bool) error {
 	root, err := dataDirectory()
 	if err != nil {
 		return err
@@ -65,7 +91,7 @@ func PrepareAtStartup() error {
 	if !profileExists(root) {
 		return nil
 	}
-	return cleanup(root)
+	return errors.Join(clearKeyringSecrets(), cleanup(root, preserveSupervisorRuntime))
 }
 
 func IsEnabled() bool {
@@ -134,6 +160,7 @@ func ApplyPreservedSettings(woxSetting *setting.WoxSetting) error {
 
 	preserved := profile.PreservedSettings
 	var applyErrors []error
+	applyErrors = appendIfError(applyErrors, woxSetting.EnableOfflineMode.SetLocal(preserved.EnableOfflineMode))
 	if preserved.LangCode != "" {
 		applyErrors = appendIfError(applyErrors, woxSetting.LangCode.SetFromString(preserved.LangCode))
 	}
@@ -142,6 +169,36 @@ func ApplyPreservedSettings(woxSetting *setting.WoxSetting) error {
 	}
 	if preserved.SelectionHotkey != "" {
 		applyErrors = appendIfError(applyErrors, woxSetting.SelectionHotkey.SetFromString(preserved.SelectionHotkey))
+	}
+	if preserved.RefinementHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.RefinementHotkey.SetFromString(preserved.RefinementHotkey))
+	}
+	if preserved.ActionPanelHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.ActionPanelHotkey.SetFromString(preserved.ActionPanelHotkey))
+	}
+	if preserved.PreviewToggleHotkey != nil {
+		applyErrors = appendIfError(applyErrors, woxSetting.PreviewToggleHotkey.SetLocal(*preserved.PreviewToggleHotkey))
+	}
+	if preserved.ClearQueryHotkey != nil {
+		applyErrors = appendIfError(applyErrors, woxSetting.ClearQueryHotkey.SetLocal(*preserved.ClearQueryHotkey))
+	}
+	if preserved.RecallQueryHotkey != nil {
+		applyErrors = appendIfError(applyErrors, woxSetting.RecallQueryHotkey.SetLocal(*preserved.RecallQueryHotkey))
+	}
+	if preserved.NavigationBindings != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.NavigationBindings.SetFromString(preserved.NavigationBindings))
+	}
+	if preserved.NavigationUpHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.NavigationUpHotkey.SetLocal(preserved.NavigationUpHotkey))
+	}
+	if preserved.NavigationDownHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.NavigationDownHotkey.SetLocal(preserved.NavigationDownHotkey))
+	}
+	if preserved.NavigationLeftHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.NavigationLeftHotkey.SetLocal(preserved.NavigationLeftHotkey))
+	}
+	if preserved.NavigationRightHotkey != "" {
+		applyErrors = appendIfError(applyErrors, woxSetting.NavigationRightHotkey.SetLocal(preserved.NavigationRightHotkey))
 	}
 	if preserved.UiDensity != "" {
 		applyErrors = appendIfError(applyErrors, woxSetting.UiDensity.SetFromString(preserved.UiDensity))
@@ -158,6 +215,10 @@ func ApplyPreservedSettings(woxSetting *setting.WoxSetting) error {
 	}
 	// A privacy profile can only be enabled after onboarding, so a cleaned session must not show it again.
 	applyErrors = appendIfError(applyErrors, woxSetting.OnboardingFinished.SetLocal(true))
+	applyErrors = appendIfError(applyErrors, woxSetting.FeatureTipUsage.SetLocal(setting.FeatureTipUsage{}))
+	applyErrors = appendIfError(applyErrors, woxSetting.FeatureTipVersion.SetLocal(setting.FeatureTipVersion{
+		LastSeenVersion: updater.CURRENT_VERSION,
+	}))
 
 	db := database.GetDB()
 	if db != nil && profile.DeviceID != "" {
@@ -193,12 +254,13 @@ func StartExitCleanup(woxSetting *setting.WoxSetting) error {
 	if err := saveProfile(profile); err != nil {
 		return err
 	}
+	keyErr := clearKeyringSecrets()
 
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	return shell.BuildCommand(executable, nil, CleanupArg, strconv.Itoa(os.Getpid())).Start()
+	return errors.Join(keyErr, shell.BuildCommand(executable, nil, CleanupArg, strconv.Itoa(os.Getpid())).Start())
 }
 
 // RunCleanupProcess retries until the exiting Wox process and UI release their files.
@@ -209,14 +271,14 @@ func RunCleanupProcess(args []string) int {
 	}
 	parentPID, _ := strconv.Atoi(args[2])
 	deadline := time.Now().Add(30 * time.Second)
-	for diagnostic.IsProcessRunning(parentPID) && time.Now().Before(deadline) {
+	for supervisor.IsProcessRunning(parentPID) && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	for time.Now().Before(deadline) {
 		if !profileExists(root) {
 			return 0
 		}
-		if err := cleanup(root); err == nil {
+		if err := errors.Join(clearKeyringSecrets(), cleanup(root, false)); err == nil {
 			return 0
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -228,12 +290,26 @@ func captureSettings(woxSetting *setting.WoxSetting) PreservedSettings {
 	enableGlance := woxSetting.EnableGlance.Get()
 	primaryGlance := woxSetting.PrimaryGlance.Get()
 	hideGlanceIcon := woxSetting.HideGlanceIcon.Get()
+	previewToggleHotkey := woxSetting.PreviewToggleHotkey.Get()
+	clearQueryHotkey := woxSetting.ClearQueryHotkey.Get()
+	recallQueryHotkey := woxSetting.RecallQueryHotkey.Get()
 	return PreservedSettings{
 		LangCode:                  string(woxSetting.LangCode.Get()),
 		MainHotkey:                woxSetting.MainHotkey.Get(),
 		SelectionHotkey:           woxSetting.SelectionHotkey.Get(),
+		RefinementHotkey:          woxSetting.RefinementHotkey.Get(),
+		ActionPanelHotkey:         woxSetting.ActionPanelHotkey.Get(),
+		PreviewToggleHotkey:       &previewToggleHotkey,
+		ClearQueryHotkey:          &clearQueryHotkey,
+		RecallQueryHotkey:         &recallQueryHotkey,
+		NavigationBindings:        string(woxSetting.NavigationBindings.Get()),
+		NavigationUpHotkey:        woxSetting.NavigationUpHotkey.Get(),
+		NavigationDownHotkey:      woxSetting.NavigationDownHotkey.Get(),
+		NavigationLeftHotkey:      woxSetting.NavigationLeftHotkey.Get(),
+		NavigationRightHotkey:     woxSetting.NavigationRightHotkey.Get(),
 		UiDensity:                 string(woxSetting.UiDensity.Get()),
 		EnableAnonymousUsageStats: woxSetting.EnableAnonymousUsageStats.Get(),
+		EnableOfflineMode:         woxSetting.EnableOfflineMode.Get(),
 		EnableGlance:              &enableGlance,
 		PrimaryGlance:             &primaryGlance,
 		HideGlanceIcon:            &hideGlanceIcon,
@@ -332,14 +408,14 @@ func saveProfile(profile Profile) error {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(profile, "", "  ")
+	data, err := json.Marshal(profile)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(root, profileFileName), data, 0600)
 }
 
-func cleanup(root string) error {
+func cleanup(root string, preserveSupervisorRuntime bool) error {
 	info, err := os.Lstat(root)
 	if os.IsNotExist(err) {
 		return nil
@@ -355,14 +431,66 @@ func cleanup(root string) error {
 	if err != nil {
 		return err
 	}
+
+	sup := supervisor.GetManager()
+	diagnosticsDirName := filepath.Base(sup.DiagnosticsDirectory())
+	runtimeDirName := filepath.Base(sup.RuntimeDirectory())
+	logDirName := filepath.Base(sup.LogDirectory())
+	supervisorLogName := filepath.Base(sup.SupervisorLogPath())
+
 	var cleanupErrors []error
 	for _, entry := range entries {
-		if entry.Name() == profileFileName {
+		name := entry.Name()
+		if name == profileFileName {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+		entryPath := filepath.Join(root, name)
+		if preserveSupervisorRuntime {
+			if name == diagnosticsDirName || name == runtimeDirName {
+				continue
+			}
+			if name == logDirName {
+				entryInfo, lstatErr := os.Lstat(entryPath)
+				if lstatErr == nil && entryInfo.Mode()&os.ModeSymlink == 0 && entryInfo.IsDir() {
+					if err := cleanupLogDirectory(entryPath, supervisorLogName); err != nil {
+						cleanupErrors = append(cleanupErrors, err)
+					}
+					continue
+				}
+			}
+		}
+		if err := os.RemoveAll(entryPath); err != nil {
 			cleanupErrors = append(cleanupErrors, err)
 		}
 	}
 	return errors.Join(cleanupErrors...)
+}
+
+func cleanupLogDirectory(logDir, preserveFileName string) error {
+	entries, err := os.ReadDir(logDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var cleanupErrors []error
+	for _, entry := range entries {
+		if entry.Name() == preserveFileName {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(logDir, entry.Name())); err != nil {
+			cleanupErrors = append(cleanupErrors, err)
+		}
+	}
+	return errors.Join(cleanupErrors...)
+}
+
+// clearKeyringSecrets leaves cleanup retryable when the OS keyring is unavailable.
+func clearKeyringSecrets() error {
+	if util.GetTestWoxDataDirectoryOverride() != "" || testing.Testing() {
+		return nil
+	}
+	ctx := context.Background()
+	return errors.Join(account.ClearKeyringCredentials(ctx), cloudsync.ClearDefaultKeyringKey(ctx))
 }

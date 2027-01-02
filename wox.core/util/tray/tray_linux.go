@@ -16,6 +16,7 @@ import (
 	"github.com/godbus/dbus/v5/prop"
 
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 const (
@@ -30,8 +31,9 @@ const (
 )
 
 var (
-	trayMu    sync.Mutex
-	linuxHost *linuxTray
+	trayMu     sync.Mutex
+	linuxHost  *linuxTray
+	queryHosts []*linuxTray
 )
 
 type sniIconPixmap struct {
@@ -65,15 +67,17 @@ type linuxTray struct {
 
 	mu        sync.Mutex
 	leftClick func()
+	activate  func(int32, int32)
 	items     []menuEntry
 	revision  uint32
 	iconFile  string
 }
 
 type menuEntry struct {
-	id       int32
-	title    string
-	callback func()
+	id        int32
+	title     string
+	callback  func()
+	separator bool
 }
 
 type sniServer struct {
@@ -102,17 +106,46 @@ func RemoveTray() {
 	trayMu.Lock()
 	host := linuxHost
 	linuxHost = nil
+	queries := queryHosts
+	queryHosts = nil
 	trayMu.Unlock()
 	if host != nil {
 		host.close()
 	}
+	for _, query := range queries {
+		query.close()
+	}
 }
 
 func SetQueryIcons(items []QueryIconItem) {
-	// Linux query tray icons are not implemented yet.
+	if !isOmarchyTraySession() {
+		return
+	}
+	trayMu.Lock()
+	defer trayMu.Unlock()
+	for _, host := range queryHosts {
+		host.close()
+	}
+	queryHosts = nil
+	if linuxHost == nil {
+		return
+	}
+	for _, item := range items {
+		host, err := startOmarchyQueryTray(item)
+		if err != nil {
+			util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("Linux query tray: %s", err))
+			continue
+		}
+		queryHosts = append(queryHosts, host)
+	}
 }
 
 func startLinuxTray(appIcon []byte, onClick func(), items []MenuItem) (*linuxTray, error) {
+	return startLinuxTrayItem(appIcon, util.LinuxDesktopAppID, "Wox", onClick, nil, items, false)
+}
+
+// startLinuxTrayItem exports one independent StatusNotifierItem and its menu.
+func startLinuxTrayItem(appIcon []byte, id, title string, onClick func(), onActivate func(int32, int32), items []MenuItem, query bool) (*linuxTray, error) {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return nil, fmt.Errorf("connect to session bus: %w", err)
@@ -122,18 +155,32 @@ func startLinuxTray(appIcon []byte, onClick func(), items []MenuItem) (*linuxTra
 		conn:      conn,
 		done:      make(chan struct{}),
 		leftClick: onClick,
+		activate:  onActivate,
 		items:     makeMenuEntries(items),
 		revision:  1,
 	}
 
-	pixmaps, iconName, iconThemePath, iconFile := prepareTrayIcon(appIcon)
+	prepareIcon := prepareTrayIcon
+	if !query && isOmarchyTraySession() {
+		prepareIcon = prepareOmarchyTrayIcon
+	}
+	var pixmaps []sniIconPixmap
+	var iconName, iconThemePath, iconFile string
+	if query {
+		pixmaps = []sniIconPixmap{}
+		if decoded := decodeTrayIcon(appIcon); decoded != nil {
+			pixmaps = buildSNIIconPixmaps(decoded)
+		}
+	} else {
+		pixmaps, iconName, iconThemePath, iconFile = prepareIcon(appIcon)
+	}
 	host.iconFile = iconFile
 
 	sniProps := map[string]map[string]*prop.Prop{
 		sniInterface: {
 			"Category":            {Value: "ApplicationStatus", Writable: false, Emit: prop.EmitTrue},
-			"Id":                  {Value: util.LinuxDesktopAppID, Writable: false, Emit: prop.EmitTrue},
-			"Title":               {Value: "Wox", Writable: false, Emit: prop.EmitTrue},
+			"Id":                  {Value: id, Writable: false, Emit: prop.EmitTrue},
+			"Title":               {Value: title, Writable: false, Emit: prop.EmitTrue},
 			"Status":              {Value: "Active", Writable: false, Emit: prop.EmitTrue},
 			"WindowId":            {Value: int32(0), Writable: false, Emit: prop.EmitTrue},
 			"IconName":            {Value: iconName, Writable: false, Emit: prop.EmitTrue},
@@ -143,7 +190,7 @@ func startLinuxTray(appIcon []byte, onClick func(), items []MenuItem) (*linuxTra
 			"AttentionIconName":   {Value: "", Writable: false, Emit: prop.EmitTrue},
 			"AttentionIconPixmap": {Value: []sniIconPixmap{}, Writable: false, Emit: prop.EmitTrue},
 			"AttentionMovieName":  {Value: "", Writable: false, Emit: prop.EmitTrue},
-			"ToolTip":             {Value: sniToolTip{IconName: iconName, IconPixmap: pixmaps, Title: "Wox"}, Writable: false, Emit: prop.EmitTrue},
+			"ToolTip":             {Value: sniToolTip{IconName: iconName, IconPixmap: pixmaps, Title: title}, Writable: false, Emit: prop.EmitTrue},
 			"ItemIsMenu":          {Value: false, Writable: false, Emit: prop.EmitTrue},
 			"Menu":                {Value: dbus.ObjectPath(sniMenuPath), Writable: false, Emit: prop.EmitTrue},
 			"IconThemePath":       {Value: iconThemePath, Writable: false, Emit: prop.EmitTrue},
@@ -271,7 +318,12 @@ func (h *linuxTray) watchWatcher(signals <-chan *dbus.Signal) {
 func (s *sniServer) Activate(x int32, y int32) *dbus.Error {
 	s.host.mu.Lock()
 	callback := s.host.leftClick
+	activate := s.host.activate
 	s.host.mu.Unlock()
+	if activate != nil {
+		go activate(x, y)
+		return nil
+	}
 	if callback != nil {
 		go callback()
 	}
@@ -357,9 +409,15 @@ func (m *dbusMenuServer) AboutToShow(id int32) (bool, *dbus.Error) {
 	return false, nil
 }
 
+// makeMenuEntries keeps command IDs stable while giving separators their own IDs.
 func makeMenuEntries(items []MenuItem) []menuEntry {
 	entries := make([]menuEntry, 0, len(items))
+	separatorID := int32(len(items) + 1)
 	for i, item := range items {
+		if i > 0 && item.SeparatorBefore {
+			entries = append(entries, menuEntry{id: separatorID, separator: true})
+			separatorID++
+		}
 		entries = append(entries, menuEntry{
 			id:       int32(i + 1),
 			title:    item.Title,
@@ -408,6 +466,13 @@ func menuItemProperties(items []menuEntry, id int32) (map[string]dbus.Variant, b
 	}
 	for _, item := range items {
 		if item.id == id {
+			if item.separator {
+				return map[string]dbus.Variant{
+					"type":    dbus.MakeVariant("separator"),
+					"enabled": dbus.MakeVariant(false),
+					"visible": dbus.MakeVariant(true),
+				}, true
+			}
 			return map[string]dbus.Variant{
 				"label":   dbus.MakeVariant(item.title),
 				"enabled": dbus.MakeVariant(true),
@@ -443,13 +508,13 @@ func prepareTrayIcon(appIcon []byte) (pixmaps []sniIconPixmap, iconName string, 
 
 	iconDir := filepath.Join(util.GetLocation().GetCacheDirectory(), "tray-icons")
 	if err := os.MkdirAll(iconDir, 0o700); err != nil {
-		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("Linux tray: create icon cache: %s", err.Error()))
+		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("Linux tray: create icon cache failed: %s", diagnostic.ErrorKind(err)))
 		return pixmaps, util.LinuxDesktopAppID, "", ""
 	}
 
 	iconFile = filepath.Join(iconDir, "wox-tray.png")
 	if err := os.WriteFile(iconFile, appIcon, 0o600); err != nil {
-		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("Linux tray: write icon file: %s", err.Error()))
+		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("Linux tray: write icon file failed: %s", diagnostic.ErrorKind(err)))
 		return pixmaps, util.LinuxDesktopAppID, "", ""
 	}
 

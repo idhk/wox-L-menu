@@ -143,6 +143,42 @@ func renderTestFrame(host *Host) {
 	host.Frame(&displayList, woxui.FrameInfo{Size: woxui.Size{Width: 100, Height: 100}, PixelSize: woxui.PixelSize{Width: 100, Height: 100}, Scale: 1})
 }
 
+// TestAutomationActionResolvesReplacementNode reproduces a redraw replacing a queued action's numeric target.
+func TestAutomationActionResolvesReplacementNode(t *testing.T) {
+	key := Key("before-resize")
+	var received string
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return Semantics{
+			Key: key, AutomationID: "launcher.query.input", Role: woxui.AccessibilityRoleTextField,
+			OnAction: func(action woxui.AccessibilityAction, value string) error {
+				received = value
+				return nil
+			},
+			Child: Container{Width: 100, Height: 30},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+	stale := host.Snapshot()
+	oldID := stale.Tree.Nodes[0].ID
+	key = "after-resize"
+	renderTestFrame(host)
+	if err := host.performAccessibilityAction(oldID, woxui.AccessibilityActionSetValue, "stale"); err == nil {
+		t.Fatal("old numeric node ID unexpectedly survived replacement")
+	}
+	// A retained snapshot must not decide which live node receives the action.
+	host.snapshot.Store(stale)
+	if err := host.performAutomationAction("launcher.query.input", woxui.AccessibilityActionSetValue, "new query"); err != nil {
+		t.Fatal(err)
+	}
+	if received != "new query" {
+		t.Fatalf("received %q, want action on replacement node", received)
+	}
+	if err := host.performAutomationAction("missing", woxui.AccessibilityActionSetValue, ""); err == nil {
+		t.Fatal("missing automation target did not return an error")
+	}
+}
+
 func findAutomationNode(t *testing.T, tree woxui.AccessibilityTree, automationID string) woxui.AccessibilityNode {
 	t.Helper()
 	for _, current := range tree.Nodes {
@@ -168,6 +204,29 @@ func TestLoopAnimationAdvancesAndWraps(t *testing.T) {
 	frame.now = start.Add(1250 * time.Millisecond)
 	if progress := host.loopValue(frame, "demo", time.Second, false); progress != .25 {
 		t.Fatalf("wrapped loop progress = %v, want 0.25", progress)
+	}
+}
+
+func TestFrameAnimationAdvancesOnFrameBoundary(t *testing.T) {
+	host := &animationHost{}
+	start := time.Now()
+	delays := []time.Duration{100 * time.Millisecond, 100 * time.Millisecond}
+	frame := animationFrame{host: host, generation: 1, now: start}
+	if index := host.frameIndex(frame, "gif", delays, false); index != 0 {
+		t.Fatalf("initial frame = %d, want 0", index)
+	}
+	if !host.active {
+		t.Fatal("frame animation did not request another frame")
+	}
+	frame.generation++
+	frame.now = start.Add(150 * time.Millisecond)
+	if index := host.frameIndex(frame, "gif", delays, false); index != 1 {
+		t.Fatalf("second frame = %d, want 1", index)
+	}
+	frame.generation++
+	frame.now = start.Add(250 * time.Millisecond)
+	if index := host.frameIndex(frame, "gif", delays, false); index != 0 {
+		t.Fatalf("wrapped frame = %d, want 0", index)
 	}
 }
 
@@ -300,6 +359,25 @@ func TestHostExposesWindowFocusedOnFrameInfo(t *testing.T) {
 	renderTestFrame(host)
 	if focused || host.WindowFocused() {
 		t.Fatal("unfocused window still reported as focused to the widget tree")
+	}
+}
+
+func TestHostPublishesWindowFocusedOnAccessibilityTree(t *testing.T) {
+	services := &fakeHostServices{}
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return Semantics{AutomationID: "note", Role: woxui.AccessibilityRoleTextField, Label: "Note", Child: Container{Width: 20, Height: 20}}
+	})
+	host.AttachServices(services)
+	defer host.Dispose()
+
+	renderTestFrame(host)
+	if !services.tree.WindowFocused {
+		t.Fatal("focused host did not publish WindowFocused on the accessibility tree")
+	}
+	host.SetWindowFocused(false)
+	renderTestFrame(host)
+	if services.tree.WindowFocused {
+		t.Fatal("unfocused host still published WindowFocused")
 	}
 }
 
@@ -569,6 +647,36 @@ func TestHostRawPointerTransfersFocusWithoutJoiningTabOrder(t *testing.T) {
 	}
 }
 
+func TestHostSemanticsExposesEnabledCursorRect(t *testing.T) {
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return EditableText{
+			Key: "caret-field", AutomationID: "caret-field", Value: "hello", Autofocus: true,
+			TextInput: func(bounds woxui.Rect) woxui.TextInputState {
+				return woxui.TextInputState{Enabled: true, CursorRect: woxui.Rect{X: bounds.X + 40, Y: bounds.Y + 4, Width: 2, Height: 20}}
+			},
+			Child: Container{Width: 80, Height: 30},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+	node := findAutomationNode(t, host.Snapshot().Tree, "caret-field")
+	if node.CursorRect != (woxui.Rect{X: 40, Y: 4, Width: 2, Height: 20}) {
+		t.Fatalf("cursor rect = %#v, want the enabled IME caret in client space", node.CursorRect)
+	}
+}
+
+func TestHostSemanticsExposesHovered(t *testing.T) {
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return Semantics{Key: "row", AutomationID: "row", Role: woxui.AccessibilityRoleListItem, Label: "Row", Hovered: true, Child: Container{Width: 10, Height: 10}}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+	node := findAutomationNode(t, host.Snapshot().Tree, "row")
+	if !node.Hovered {
+		t.Fatal("hovered semantics were missing from the host snapshot")
+	}
+}
+
 func TestHostSemanticsProtectsValuesAndReportsDuplicateAutomationIDs(t *testing.T) {
 	host := NewHost(func(frame woxui.FrameInfo) Widget {
 		return Flex{Children: []Widget{
@@ -655,6 +763,90 @@ func TestHorizontalScrollViewMapsVerticalWheelWhenRequested(t *testing.T) {
 	after := findAutomationNode(t, host.Snapshot().Tree, "target")
 	if after.Bounds.X != before.Bounds.X-40 {
 		t.Fatalf("target x after mapped vertical wheel = %v, want %v", after.Bounds.X, before.Bounds.X-40)
+	}
+}
+
+func TestNestedHorizontalScrollIgnoresVerticalTrackpadDrift(t *testing.T) {
+	outer := NewScrollController(0)
+	inner := NewScrollController(40)
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return ScrollView{
+			Key: "outer-vertical-scroll", Width: 100, Height: 60, ContentHeight: 300, Controller: outer,
+			Child: Container{
+				Width: 100, Height: 300,
+				Child: ScrollView{
+					Key: "inner-horizontal-scroll", Width: 100, Height: 120, ContentWidth: 200, Horizontal: true, Controller: inner,
+					Child: Container{Width: 200, Height: 120},
+				},
+			},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+
+	// Phase-less vertical wheel with slight horizontal drift must bubble to outer vertical scroll.
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: 3, Y: -40}})
+	renderTestFrame(host)
+	if inner.Offset() != 40 || outer.Offset() != 40 {
+		t.Fatalf("phase-less vertical drift = inner %v outer %v, want 40/40", inner.Offset(), outer.Offset())
+	}
+
+	// Trackpad vertical gesture locks onto Y even if lift-off or momentum drifts horizontally.
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, ScrollPhase: woxui.ScrollPhaseBegan})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: 2, Y: -20}, ScrollPhase: woxui.ScrollPhaseDirect})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: 4, Y: -1}, ScrollPhase: woxui.ScrollPhaseDirect})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: 3, Y: -1}, ScrollPhase: woxui.ScrollPhaseMomentum})
+	renderTestFrame(host)
+	if inner.Offset() != 40 || outer.Offset() != 62 {
+		t.Fatalf("trackpad vertical gesture = inner %v outer %v, want 40/62", inner.Offset(), outer.Offset())
+	}
+
+	// A new trackpad horizontal gesture locks onto X and leaves outer vertical scroll unchanged.
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, ScrollPhase: woxui.ScrollPhaseBegan})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: -20, Y: 2}, ScrollPhase: woxui.ScrollPhaseDirect})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 20, Y: 20}, Scroll: woxui.Point{X: -1, Y: 4}, ScrollPhase: woxui.ScrollPhaseDirect})
+	renderTestFrame(host)
+	if inner.Offset() != 61 || outer.Offset() != 62 {
+		t.Fatalf("trackpad horizontal gesture = inner %v outer %v, want 61/62", inner.Offset(), outer.Offset())
+	}
+}
+
+func TestHorizontalScrollViewMapsVerticalWheelWithTrackpadDrift(t *testing.T) {
+	controller := NewScrollController(0)
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return ScrollView{
+			Key: "mapped-horizontal-drift", Width: 100, Height: 20, ContentWidth: 200, Horizontal: true, MapVerticalWheel: true, Controller: controller,
+			Child: Container{Width: 200, Height: 20},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: woxui.Point{X: 5, Y: 5}, Scroll: woxui.Point{X: 2, Y: -40}})
+	renderTestFrame(host)
+	if controller.Offset() != 40 {
+		t.Fatalf("mapped horizontal offset = %v, want 40", controller.Offset())
+	}
+}
+
+func TestHostScrollAxisUnlockAfterPause(t *testing.T) {
+	var host Host
+	now := time.Unix(10, 0)
+	// Lock onto vertical.
+	host.lockScrollAxis(woxui.PointerEvent{Kind: woxui.PointerScroll, ScrollPhase: woxui.ScrollPhaseBegan}, now)
+	ev := host.lockScrollAxis(woxui.PointerEvent{Kind: woxui.PointerScroll, Scroll: woxui.Point{X: 1, Y: -10}, ScrollPhase: woxui.ScrollPhaseDirect}, now.Add(8*time.Millisecond))
+	if ev.Scroll.X != 0 || ev.Scroll.Y != -10 {
+		t.Fatalf("locked vertical event = %+v, want {0, -10}", ev.Scroll)
+	}
+	// Momentum stays locked even after a long coast.
+	ev = host.lockScrollAxis(woxui.PointerEvent{Kind: woxui.PointerScroll, Scroll: woxui.Point{X: 8, Y: -1}, ScrollPhase: woxui.ScrollPhaseMomentum}, now.Add(200*time.Millisecond))
+	if ev.Scroll.X != 0 || ev.Scroll.Y != -1 {
+		t.Fatalf("momentum event = %+v, want {0, -1}", ev.Scroll)
+	}
+	// Direct input after scrollAxisPause unlocks and can switch to horizontal.
+	ev = host.lockScrollAxis(woxui.PointerEvent{Kind: woxui.PointerScroll, Scroll: woxui.Point{X: -12, Y: 1}, ScrollPhase: woxui.ScrollPhaseDirect}, now.Add(200*time.Millisecond+scrollAxisPause))
+	if ev.Scroll.X != -12 || ev.Scroll.Y != 0 {
+		t.Fatalf("unlocked horizontal event = %+v, want {-12, 0}", ev.Scroll)
 	}
 }
 
@@ -1097,6 +1289,36 @@ func TestHostDispatchesPositionedDoubleAndTripleTap(t *testing.T) {
 	}
 }
 
+func TestHostShiftClickSelectionSkipsTapAndDoubleTap(t *testing.T) {
+	var starts, ends, taps, doubleTaps int
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return Gesture{
+			ID:               "shift-select",
+			OnSelectionStart: func(woxui.Point, woxui.KeyModifiers) { starts++ },
+			OnSelectionEnd:   func() { ends++ },
+			OnTapAt:          func(woxui.Point) { taps++ },
+			OnDoubleTapAt:    func(woxui.Point) { doubleTaps++ },
+			Child:            Container{Width: 100, Height: 20},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+
+	point := woxui.Point{X: 10, Y: 10}
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: point})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: point})
+	// Shift+Click at the same point (even if Shift is released before PointerUp) must not fire tap or double-tap.
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: point, Modifiers: woxui.KeyModifierShift})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: point})
+
+	if starts != 2 || ends != 2 {
+		t.Fatalf("selection lifecycle = starts %d ends %d, want 2 and 2", starts, ends)
+	}
+	if taps != 1 || doubleTaps != 0 {
+		t.Fatalf("tap counts = single %d double %d, want 1 and 0", taps, doubleTaps)
+	}
+}
+
 func TestHostMultiTapRequiresNearbyClicks(t *testing.T) {
 	var taps, doubleTaps int
 	host := NewHost(func(frame woxui.FrameInfo) Widget {
@@ -1114,6 +1336,90 @@ func TestHostMultiTapRequiresNearbyClicks(t *testing.T) {
 	}
 	if taps != 2 || doubleTaps != 0 {
 		t.Fatalf("distant click counts = single %d, double %d, want 2 and 0", taps, doubleTaps)
+	}
+}
+
+func TestHostCoverHoverDeliversPointerMoveToAncestor(t *testing.T) {
+	var parentMoves int
+	var parentHover []bool
+	phase := 0
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		if phase == 0 {
+			return Container{Width: 100, Height: 20}
+		}
+		return Gesture{
+			ID: "parent", CoverHover: true,
+			OnHover: func(inside bool) { parentHover = append(parentHover, inside) },
+			OnPointer: func(event woxui.PointerEvent) bool {
+				if event.Kind == woxui.PointerMove {
+					parentMoves++
+				}
+				return false
+			},
+			Child: Gesture{ID: "child", Child: Container{Width: 100, Height: 20}},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 10, Y: 5}})
+	phase = 1
+	renderTestFrame(host)
+	if parentMoves != 0 || len(parentHover) != 1 || !parentHover[0] {
+		t.Fatalf("still pointer under rebuilt cover hover = moves %d hover %v, want hover without motion", parentMoves, parentHover)
+	}
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 12, Y: 6}})
+	if parentMoves != 1 {
+		t.Fatalf("cover hover pointer moves = %d, want 1 after a real move over the child", parentMoves)
+	}
+}
+
+func TestHostCoverHoverSurvivesDescendantHit(t *testing.T) {
+	var parent []bool
+	var first []bool
+	var second []bool
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return Gesture{
+			ID: "parent", CoverHover: true, OnHover: func(inside bool) { parent = append(parent, inside) },
+			Child: Flex{Axis: Horizontal, Children: []Widget{
+				Gesture{ID: "first", OnHover: func(inside bool) { first = append(first, inside) }, Child: Container{Width: 50, Height: 20}},
+				Gesture{ID: "second", OnHover: func(inside bool) { second = append(second, inside) }, Child: Container{Width: 50, Height: 20}},
+			}},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerEnter, Position: woxui.Point{X: 10, Y: 5}})
+	if len(parent) != 1 || !parent[0] || len(first) != 1 || !first[0] || len(second) != 0 {
+		t.Fatalf("enter cover hover = parent %v first %v second %v, want parent and first entered", parent, first, second)
+	}
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 70, Y: 5}})
+	if len(parent) != 1 || len(first) != 2 || first[1] || len(second) != 1 || !second[0] {
+		t.Fatalf("move across children = parent %v first %v second %v, want parent to stay hovered", parent, first, second)
+	}
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerLeave, Position: woxui.Point{X: 70, Y: 40}})
+	if len(parent) != 2 || parent[1] || len(second) != 2 || second[1] {
+		t.Fatalf("leave cover hover = parent %v second %v, want both left", parent, second)
+	}
+}
+
+func TestHostHoverDoesNotNotifyAncestorWithoutCoverHover(t *testing.T) {
+	var parent []bool
+	var child []bool
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return Gesture{
+			ID: "parent", OnHover: func(inside bool) { parent = append(parent, inside) },
+			Child: Gesture{ID: "child", OnHover: func(inside bool) { child = append(child, inside) }, Child: Container{Width: 100, Height: 20}},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerEnter, Position: woxui.Point{X: 5, Y: 5}})
+	if len(parent) != 0 || len(child) != 1 || !child[0] {
+		t.Fatalf("nested hover without CoverHover = parent %v child %v, want only the child", parent, child)
 	}
 }
 
@@ -1229,6 +1535,43 @@ func TestHostRebuildRemapsHoverWithoutLeave(t *testing.T) {
 	}
 }
 
+// TestHostRemovedTooltipAnchorDismisses also covers native overlays generating an early owner leave.
+func TestHostRemovedTooltipAnchorDismisses(t *testing.T) {
+	for _, leaveFirst := range []bool{false, true} {
+		visible := true
+		dismissed := 0
+		host := NewHost(func(woxui.FrameInfo) Widget {
+			if !visible {
+				return Container{Width: 10, Height: 10}
+			}
+			return Gesture{ID: "tooltip-anchor", OnHoverAt: func(inside bool, bounds woxui.Rect) {
+				if !inside && bounds == (woxui.Rect{}) {
+					dismissed++
+				}
+			}, Child: Container{Width: 100, Height: 20}}
+		})
+		host.AttachServices(&fakeHostServices{})
+		renderTestFrame(host)
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerEnter, Position: woxui.Point{X: 5, Y: 5}})
+		if leaveFirst {
+			host.Pointer(woxui.PointerEvent{Kind: woxui.PointerLeave})
+		}
+		renderTestFrame(host)
+		if dismissed != 0 {
+			t.Fatal("retained trigger or ordinary pointer leave must not dismiss the tooltip")
+		}
+		visible = false
+		renderTestFrame(host)
+		if dismissed != 1 {
+			t.Fatalf("removed trigger dismissals = %d, want 1 (leaveFirst=%v)", dismissed, leaveFirst)
+		}
+		host.Dispose()
+		if dismissed != 1 {
+			t.Fatal("disposed host must not dismiss an already removed trigger again")
+		}
+	}
+}
+
 func TestHostRemovedHoverableLeavesHover(t *testing.T) {
 	visible := true
 	var hoverStates []bool
@@ -1336,6 +1679,37 @@ func TestHostUpdatesPointerCursorWithinGesture(t *testing.T) {
 	}
 }
 
+func TestHostKeepsPanCursorAcrossOtherTargets(t *testing.T) {
+	dragging := false
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		cursor := woxui.PointerCursorDefault
+		if dragging {
+			cursor = woxui.PointerCursorGrab
+		}
+		return Flex{Axis: Horizontal, Children: []Widget{
+			Gesture{ID: "drag", Cursor: cursor, OnPanStart: func(woxui.Point) {}, OnPanUpdate: func(woxui.Point) { dragging = true }, OnPanEnd: func() { dragging = false }, Child: Container{Width: 40, Height: 20}},
+			Gesture{ID: "other", Cursor: woxui.PointerCursorText, Child: Container{Width: 40, Height: 20}},
+		}}
+	})
+	services := &fakeHostServices{}
+	host.AttachServices(services)
+	renderTestFrame(host)
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 5, Y: 5}})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 15, Y: 5}})
+	renderTestFrame(host)
+	if services.pointerCursor != woxui.PointerCursorGrab {
+		t.Fatal("pan cursor did not update after drag began")
+	}
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 50, Y: 5}})
+	if services.pointerCursor != woxui.PointerCursorGrab {
+		t.Fatal("another target replaced the active pan cursor")
+	}
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 50, Y: 5}})
+	if services.pointerCursor != woxui.PointerCursorText {
+		t.Fatal("pointer cursor was not restored when the pan ended")
+	}
+}
+
 func TestHostUnfocusesOptedInControlOnOutsidePointerDown(t *testing.T) {
 	var focusChanges []bool
 	host := NewHost(func(frame woxui.FrameInfo) Widget {
@@ -1429,5 +1803,385 @@ func TestHostOverlayClearsWhenOwnerUnmounts(t *testing.T) {
 	}
 	if baseTaps != 1 {
 		t.Fatalf("base taps = %d, want 1 after overlay cleared from the hit-test tree", baseTaps)
+	}
+}
+
+func TestHostPassiveAndInteractiveOverlay(t *testing.T) {
+	showOwner := true
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		if !showOwner {
+			return Container{Width: 100, Height: 40}
+		}
+		return Focusable{Key: "owner-tip", Child: Container{Width: 100, Height: 40}}
+	})
+	host.AttachServices(&fakeHostServices{})
+	renderTestFrame(host)
+
+	token := host.SetPassiveOverlay("owner-tip", Container{Width: 40, Height: 20})
+	if !host.HasOverlay() {
+		t.Fatal("passive overlay must report HasOverlay() == true")
+	}
+	if host.HasInteractiveOverlay() {
+		t.Fatal("passive overlay must report HasInteractiveOverlay() == false")
+	}
+
+	// Replacing a passive overlay with an interactive one marks it interactive.
+	interactiveToken := host.SetOverlay("owner-tip", Container{Width: 40, Height: 20})
+	if !host.HasOverlay() || !host.HasInteractiveOverlay() {
+		t.Fatal("interactive overlay must report both HasOverlay and HasInteractiveOverlay true")
+	}
+
+	// Replacing back with a passive overlay clears the interactive flag.
+	passiveToken := host.SetPassiveOverlay("owner-tip", Container{Width: 40, Height: 20})
+	if !host.HasOverlay() || host.HasInteractiveOverlay() {
+		t.Fatal("replacing interactive overlay with passive overlay must clear HasInteractiveOverlay")
+	}
+	host.ClearOverlay("owner-tip", token)
+	if !host.HasOverlay() {
+		t.Fatal("clear with stale token must keep current passive overlay")
+	}
+	host.ClearOverlay("owner-tip", interactiveToken)
+	if !host.HasOverlay() {
+		t.Fatal("clear with stale interactive token must keep current passive overlay")
+	}
+	host.ClearOverlay("owner-tip", passiveToken)
+	if host.HasOverlay() || host.HasInteractiveOverlay() {
+		t.Fatal("clear must reset both HasOverlay and HasInteractiveOverlay")
+	}
+
+	// Unmounting the owner clears a passive overlay cleanly.
+	host.SetPassiveOverlay("owner-tip", Container{Width: 40, Height: 20})
+	showOwner = false
+	renderTestFrame(host)
+	if host.HasOverlay() || host.HasInteractiveOverlay() {
+		t.Fatal("unmounting owner must reset both HasOverlay and HasInteractiveOverlay")
+	}
+}
+
+func TestHostRestoresTextInputStateImmediatelyOnWindowFocus(t *testing.T) {
+	services := &fakeHostServices{}
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return EditableText{
+			Key:          "note",
+			AutomationID: "note",
+			Label:        "Note",
+			Autofocus:    true,
+			TextInput: func(bounds woxui.Rect) woxui.TextInputState {
+				return woxui.TextInputState{Enabled: true, CursorRect: bounds}
+			},
+			Child: Container{Width: 100, Height: 40},
+		}
+	})
+	host.AttachServices(services)
+	defer host.Dispose()
+
+	renderTestFrame(host)
+	if !services.textInput.Enabled {
+		t.Fatal("initial frame did not enable text input")
+	}
+
+	host.SetWindowFocused(false)
+	if services.textInput.Enabled {
+		t.Fatal("losing window focus did not disable text input")
+	}
+	renderTestFrame(host)
+	if services.textInput.Enabled {
+		t.Fatal("frames rendered while unfocused re-enabled text input")
+	}
+
+	host.SetWindowFocused(true)
+	if !services.textInput.Enabled {
+		t.Fatal("regaining window focus did not re-enable text input before the next frame")
+	}
+}
+
+type focusNodeReparentTestState struct {
+	focusNode  *FocusNode
+	attachment *FocusAttachment
+}
+
+func (s *focusNodeReparentTestState) InitState(ctx StateContext, _ any) {
+	s.attachment = ctx.BindFocusNode(s.focusNode, "editor")
+}
+
+func (s *focusNodeReparentTestState) DidUpdateWidget(StateContext, any, any) {}
+
+func (s *focusNodeReparentTestState) Build(_ StateContext, widget any) Widget {
+	return EditableText{
+		Key:          "editor",
+		AutomationID: "editor",
+		Label:        "Editor",
+		Autofocus:    true,
+		OnFocusChange: func(focused bool) {
+			s.focusNode.UpdateFocus(focused)
+		},
+		TextInput: func(bounds woxui.Rect) woxui.TextInputState {
+			if !s.focusNode.HasFocus() {
+				return woxui.TextInputState{}
+			}
+			return woxui.TextInputState{Enabled: true, CursorRect: bounds}
+		},
+		Child: Container{Width: 80, Height: 30},
+	}
+}
+
+func (s *focusNodeReparentTestState) Dispose() {
+	if s.attachment != nil {
+		s.attachment.Detach()
+		s.attachment = nil
+	}
+}
+
+func TestFocusNodeSurvivesSameFrameReparent(t *testing.T) {
+	focusNode := NewFocusNode()
+	wrapped := true
+	services := &fakeHostServices{}
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		var child Widget = Stateful{
+			Key:    "editor-state",
+			Type:   (*focusNodeReparentTestState)(nil),
+			Widget: struct{}{},
+			CreateState: func() State {
+				return &focusNodeReparentTestState{focusNode: focusNode}
+			},
+		}
+		if wrapped {
+			child = Container{Width: 100, Height: 40, Child: child}
+		}
+		return Flex{
+			Axis: Vertical,
+			Children: []Widget{
+				child,
+				testButton("other", nil),
+			},
+		}
+	})
+	host.AttachServices(services)
+	defer host.Dispose()
+
+	renderTestFrame(host)
+	if !focusNode.HasFocus() || host.FocusedKey() != "editor" {
+		t.Fatalf("initial focus: hasFocus=%v focusedKey=%q, want true/editor", focusNode.HasFocus(), host.FocusedKey())
+	}
+
+	for _, nextWrapped := range []bool{false, true} {
+		wrapped = nextWrapped
+		renderTestFrame(host)
+		if !focusNode.HasFocus() || host.FocusedKey() != "editor" {
+			t.Fatalf("after reparent wrapped=%v: hasFocus=%v focusedKey=%q, want true/editor", wrapped, focusNode.HasFocus(), host.FocusedKey())
+		}
+		if !services.textInput.Enabled {
+			t.Fatalf("after reparent wrapped=%v: textInput.Enabled = false, want true", wrapped)
+		}
+	}
+
+	if !host.RequestFocus("other") {
+		t.Fatal("failed to move focus to other control")
+	}
+	if !focusNode.RequestFocus() || host.FocusedKey() != "editor" || !focusNode.HasFocus() {
+		t.Fatalf("RequestFocus after reparent failed: focusedKey=%q hasFocus=%v", host.FocusedKey(), focusNode.HasFocus())
+	}
+}
+
+func TestHostPressedTapSurvivesOverlayRootMount(t *testing.T) {
+	taps := 0
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return Container{
+			Width:  200,
+			Height: 120,
+			Child: Gesture{
+				ID:    "nav-back",
+				OnTap: func() { taps++ },
+				Child: Container{Width: 40, Height: 30},
+			},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	renderTestFrame(host)
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 16, Y: 16}})
+	// Mounting an overlay while the button is pressed wraps the base tree in overlay-stack, shifting node IDs.
+	host.SetOverlay("", Stack{Width: 200, Height: 120, Children: []StackChild{{Left: 10, Top: 40, Child: Container{Width: 60, Height: 24}}}})
+	renderTestFrame(host)
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 16, Y: 16}})
+
+	if taps != 1 {
+		t.Fatalf("expected tap to survive overlay mount during press, got %d taps", taps)
+	}
+}
+
+func TestHostSelectionGestureAllowsSmallClickJitter(t *testing.T) {
+	extendCalls, tapCalls := 0, 0
+	host := NewHost(func(frame woxui.FrameInfo) Widget {
+		return Gesture{
+			ID:                "editor-link",
+			OnTap:             func() { tapCalls++ },
+			OnSelectionStart:  func(woxui.Point, woxui.KeyModifiers) {},
+			OnSelectionExtend: func(woxui.Point) { extendCalls++ },
+			Child:             Container{Width: 120, Height: 40},
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	renderTestFrame(host)
+
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 10, Y: 10}})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 12, Y: 10}})
+	host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: woxui.Point{X: 12, Y: 10}})
+
+	if extendCalls != 0 {
+		t.Fatalf("expected 2px click jitter not to trigger selection extend, got %d", extendCalls)
+	}
+	if tapCalls != 1 {
+		t.Fatalf("expected 2px click jitter to dispatch tap once, got %d", tapCalls)
+	}
+}
+
+// A paint tick can change the display list without replacing focus targets or
+// republishing an unchanged accessibility tree.
+func TestHostRepaintRetainsLayout(t *testing.T) {
+	builds, taps := 0, 0
+	var color woxui.Color
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		builds++
+		return PaintOverlay{
+			Child: testButton("target", func() { taps++ }),
+			Paint: func(list *woxui.DisplayList, bounds woxui.Rect) { list.FillRect(bounds, color) },
+		}
+	})
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	frame := woxui.FrameInfo{Size: woxui.Size{Width: 100, Height: 100}, Scale: 1.5, Damage: woxui.Rect{Width: 10, Height: 10}}
+	before := &woxui.DisplayList{}
+	host.Frame(before, frame)
+	snapshot := host.Snapshot()
+	actual := &woxui.DisplayList{}
+	if !host.TryRepaint(actual, frame, func() { color = woxui.Color{R: 190, A: 255} }) {
+		t.Fatal("paint tick rebuilt the tree")
+	}
+	if builds != 1 || host.Snapshot().Tree.Generation != snapshot.Tree.Generation || actual.Compare(before) == nil {
+		t.Fatal("expected fresh paint and retained semantics")
+	}
+	want := &woxui.DisplayList{}
+	host.Frame(want, frame)
+	if err := actual.Compare(want); err != nil || actual.NativeDamage() != want.NativeDamage() || actual.RasterScale != frame.Scale {
+		t.Fatalf("retained paint differs from normal paint: %v", err)
+	}
+	if !host.TryRepaint(&woxui.DisplayList{}, frame, nil) {
+		t.Fatal("second paint tick rejected")
+	}
+	if err := host.performAutomationAction("target", woxui.AccessibilityActionActivate, ""); err != nil || taps != 1 {
+		t.Fatalf("retained button activation: taps=%d, err=%v", taps, err)
+	}
+}
+
+// A theme can service successive blink requests without another layout or input event.
+func TestHostRepaintContinuesCaretBlink(t *testing.T) {
+	var visible bool
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		return CaretPainter{Width: 20, Height: 20, Active: true, Paint: func(_ *woxui.DisplayList, _ woxui.Rect, _, show bool) {
+			visible = show
+		}}
+	})
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	host.SetCaretBlinkInterval(time.Hour)
+	frame := woxui.FrameInfo{Size: woxui.Size{Width: 100, Height: 100}, Scale: 1}
+	host.Frame(&woxui.DisplayList{}, frame)
+	if !visible {
+		t.Fatal("initial caret is hidden")
+	}
+	for i, want := range []bool{false, true, false, true} {
+		// Fire the scheduled timer synchronously and let the theme own the damage.
+		if host.caretBlinkTimer == nil || !host.caretBlinkTimer.Stop() {
+			t.Fatalf("blink %d was not scheduled", i+1)
+		}
+		frame.Damage = woxui.Rect{}
+		host.blinkCaret(host.caretBlinkGeneration, func(_ time.Time, damage woxui.Rect) bool {
+			frame.Damage = damage
+			return true
+		})
+		if !host.TryRepaint(&woxui.DisplayList{}, frame, nil) || visible != want {
+			t.Fatalf("blink %d did not repaint with visible=%v", i+1, want)
+		}
+	}
+}
+
+// A coalesced widget update must survive the rejected paint attempt, even
+// when its rectangle is entirely inside the animation's damage.
+func TestHostRepaintYieldsToLayout(t *testing.T) {
+	host := NewHost(func(woxui.FrameInfo) Widget { return Container{Width: 100, Height: 100} })
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	frame := woxui.FrameInfo{Size: woxui.Size{Width: 100, Height: 100}, Scale: 1, Damage: woxui.Rect{Width: 60, Height: 60}}
+	reject := func(f woxui.FrameInfo) {
+		t.Helper()
+		if host.TryRepaint(&woxui.DisplayList{}, f, func() { t.Fatal("advanced a rejected frame") }) {
+			t.Fatal("unexpected paint-only frame")
+		}
+	}
+	reject(frame)
+	renderTestFrame(host)
+	changed := frame
+	changed.Scale = 2
+	reject(changed)
+	changed = frame
+	changed.Size.Height++
+	reject(changed)
+	changed = frame
+	changed.Damage = woxui.Rect{}
+	reject(changed)
+	host.invalidateRect(woxui.Rect{X: 5, Y: 5, Width: 20, Height: 20})
+	reject(frame)
+	host.invalidate()
+	reject(frame)
+	list := &woxui.DisplayList{}
+	host.Frame(list, frame)
+	if list.NativeDamage() != (woxui.Rect{}) {
+		t.Fatal("lost pending full invalidation")
+	}
+	host.SetAnimationClock(time.Now)
+	host.build = func(woxui.FrameInfo) Widget {
+		return LoopAnimation{Key: "pulse", Duration: time.Second, Builder: func(float32) Widget { return Container{Width: 20, Height: 20} }}
+	}
+	renderTestFrame(host)
+	reject(frame)
+}
+
+// Rainbow advances with paint, while verification and counts inspect layout.
+func TestHostRepaintWithDiagnostics(t *testing.T) {
+	builds := 0
+	host := NewHost(func(woxui.FrameInfo) Widget {
+		builds++
+		return Container{Width: 100, Height: 100}
+	})
+	host.AttachServices(&fakeHostServices{})
+	defer host.Dispose()
+	frame := woxui.FrameInfo{Size: woxui.Size{Width: 100, Height: 100}, Scale: 1, Damage: woxui.Rect{X: 20, Y: 10, Width: 12, Height: 8}}
+	for _, mode := range []RepaintDebugMode{RepaintDebugRainbow, RepaintDebugCounts, RepaintDebugVerify, RepaintDebugOff} {
+		if err := host.SetRepaintDebugMode(mode); err != nil {
+			t.Fatal(err)
+		}
+		if host.TryRepaint(&woxui.DisplayList{}, frame, nil) {
+			t.Fatalf("skipped mode switch to %s", mode)
+		}
+		renderTestFrame(host)
+		before := builds
+		first, second := &woxui.DisplayList{}, &woxui.DisplayList{}
+		for _, list := range []*woxui.DisplayList{first, second} {
+			want := mode == RepaintDebugRainbow || mode == RepaintDebugOff
+			if host.TryRepaint(list, frame, nil) != want || builds != before {
+				t.Fatalf("unexpected layout or repaint in %s", mode)
+			}
+		}
+		// An offscreen list has no presentation layer. Its outline must
+		// still change color on consecutive ticks with the same layout.
+		if mode == RepaintDebugRainbow && (first.CommandCount() != 1 || first.Compare(second) == nil) {
+			t.Fatal("missing or stationary retained repaint highlight")
+		}
+		if mode == RepaintDebugOff && (first.CommandCount() != 0 || first.NativeDamage() == (woxui.Rect{})) {
+			t.Fatal("disabling highlights left a stroke or widened damage")
+		}
 	}
 }

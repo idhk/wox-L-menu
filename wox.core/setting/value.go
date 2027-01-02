@@ -4,8 +4,22 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"wox/cloudsync"
 	"wox/util"
 )
+
+// PluginNetworkPermissionPrefix identifies per-device custom network host approvals granted to sandboxed plugins.
+const PluginNetworkPermissionPrefix = "PluginNetworkPermission."
+
+// PluginFilesystemPermissionPrefix identifies per-device custom filesystem read path approvals granted to sandboxed plugins.
+const PluginFilesystemPermissionPrefix = "PluginFilesystemPermission."
+
+// PluginFilesystemWritePermissionPrefix identifies per-device custom filesystem write grants for sandboxed plugins.
+const PluginFilesystemWritePermissionPrefix = "PluginFilesystemWritePermission."
+
+// PluginRuntimeTriggerKeywordsPrefix identifies per-device runtime trigger keywords registered by managed plugins.
+const PluginRuntimeTriggerKeywordsPrefix = "PluginRuntimeTriggerKeywords."
 
 // ValidatorFunc is a function type for validating setting values
 type ValidatorFunc[T any] func(T) bool
@@ -97,6 +111,20 @@ func NewPlatformValue[T any](store *WoxSettingStore, key string, winValue T, mac
 	}
 }
 
+// NewLocalPlatformValue creates a platform-keyed Wox setting that stays local to this device.
+func NewLocalPlatformValue[T any](store *WoxSettingStore, key string, winValue T, macValue T, linuxValue T) *PlatformValue[T] {
+	currentDefaultValue := linuxValue
+	if util.IsWindows() {
+		currentDefaultValue = winValue
+	} else if util.IsMacOS() {
+		currentDefaultValue = macValue
+	}
+
+	return &PlatformValue[T]{
+		WoxSettingValue: NewLocalWoxSettingValue(store, PlatformSettingKey(key, util.GetCurrentPlatform()), currentDefaultValue),
+	}
+}
+
 // PlatformSettingKey builds the same physical key shape used by plugin platform settings.
 func PlatformSettingKey(baseKey string, platform string) string {
 	return fmt.Sprintf("%s@%s", baseKey, strings.ToLower(strings.TrimSpace(platform)))
@@ -164,28 +192,38 @@ func (v *SettingValue[T]) Get() T {
 }
 
 // Set updates the value of the setting and persists it to the store.
+// The sync lock is taken before v.mu. Remote apply already holds the sync lock
+// and then takes v.mu through SetLocal, so the local path must use that same order.
 func (v *SettingValue[T]) Set(newValue T) error {
+	return cloudsync.WithLocalSyncMutation(func() error {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+
+		var err error
+		if v.settingStore != nil {
+			if syncStore, ok := v.settingStore.(SyncableStore); ok {
+				err = syncStore.SetWithSync(v.key, newValue, v.syncable)
+			} else {
+				err = v.settingStore.Set(v.key, newValue)
+			}
+		} else {
+			return fmt.Errorf("no store available")
+		}
+		if err != nil {
+			return err
+		}
+
+		v.value = newValue
+		v.isLoaded = true
+		return nil
+	})
+}
+
+// Invalidate makes the next read observe a change already committed by Cloud Sync.
+func (v *SettingValue[T]) Invalidate() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-
-	var err error
-	if v.settingStore != nil {
-		if syncStore, ok := v.settingStore.(SyncableStore); ok {
-			err = syncStore.SetWithSync(v.key, newValue, v.syncable)
-		} else {
-			err = v.settingStore.Set(v.key, newValue)
-		}
-	} else {
-		return fmt.Errorf("no store available")
-	}
-
-	if err != nil {
-		return err
-	}
-
-	v.value = newValue
-	v.isLoaded = true
-	return nil
+	v.isLoaded = false
 }
 
 func (v *SettingValue[T]) Key() string {
@@ -217,6 +255,9 @@ func (v *SettingValue[T]) SetFromString(strValue string) error {
 	var decoded T
 	if err := deserializeValue(strValue, &decoded); err != nil {
 		return err
+	}
+	if v.validator != nil && !v.validator(decoded) {
+		return fmt.Errorf("invalid setting value for %s", v.key)
 	}
 	return v.SetLocal(decoded)
 }

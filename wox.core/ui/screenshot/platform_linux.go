@@ -4,8 +4,7 @@ package screenshot
 
 /*
 #include <stdlib.h>
-#include "../runtime/native_linux.h"
-int32_t wox_screenshot_cursor_position(float *x, float *y);
+#include "../runtime/internal/window/native_linux.h"
 int32_t wox_screenshot_set_cursor_position(int32_t x, int32_t y);
 */
 import "C"
@@ -19,6 +18,8 @@ import (
 	"os"
 	"time"
 	"unsafe"
+
+	"wox/util"
 )
 
 var errLinuxPortalCaptureRequired = errors.New("Wayland requires Portal desktop capture")
@@ -26,24 +27,41 @@ var errLinuxPortalCaptureRequired = errors.New("Wayland requires Portal desktop 
 func captureScreenshotPlatform(options ScreenshotOptions) (ScreenshotResult, error) {
 	// Give the compositor one frame to remove the launcher before copying desktop pixels.
 	time.Sleep(80 * time.Millisecond)
-	var cursorX, cursorY C.float
-	hasCapturedCursor := C.wox_screenshot_cursor_position(&cursorX, &cursorY) == 0
+	capturedCursor := linuxScreenshotCursorPosition(Rect{})
+	var selectionWindows []linuxScreenshotWindow
+	if util.IsHyprlandSession() {
+		selectionWindows = captureLinuxHyprlandScreenshotWindows()
+	} else {
+		selectionWindows = captureLinuxScreenshotWindows()
+	}
 	source, bounds, err := captureLinuxX11Desktop()
-	var waylandCapture linuxDesktopCapture
 	if errors.Is(err, errLinuxPortalCaptureRequired) {
-		waylandCapture, err = newLinuxWaylandDesktopCapture()
-		if err == nil {
-			defer waylandCapture.close()
-			source, err = waylandCapture.capture()
-			bounds = waylandCapture.logicalBounds()
+		capture, openErr := newLinuxWaylandDesktopCapture()
+		if openErr != nil {
+			return ScreenshotResult{}, openErr
 		}
+		defer capture.close()
+		return captureLinuxWaylandScreenshot(options, capture, capturedCursor, selectionWindows)
 	}
 	if err != nil {
 		return ScreenshotResult{}, err
 	}
+	platform := linuxScreenshotEditorPlatform(options, source, bounds, capturedCursor, selectionWindows, func() (image.Image, error) {
+		captured, _, captureErr := captureLinuxX11Desktop()
+		return captured, captureErr
+	})
+	return runScreenshotEditor(options, source, platform)
+}
+
+// linuxScreenshotEditorPlatform maps one output's logical editor to its original capture pixels.
+func linuxScreenshotEditorPlatform(options ScreenshotOptions, source image.Image, bounds Rect, capturedCursor *Point, selectionWindows []linuxScreenshotWindow, capture func() (image.Image, error)) screenshotEditorPlatform {
+	windowCandidates, objectQuery := linuxScreenshotObjectSelection(selectionWindows, bounds, source)
 	platform := screenshotEditorPlatform{
+		windowCandidates:  windowCandidates,
+		displayCandidates: screenshotSelectionDisplayBounds(options.capturedDisplays, bounds, false),
+		objectQuery:       objectQuery,
 		setWindowBounds: func(window *Window) error {
-			return window.SetBounds(bounds)
+			return window.SetFullscreenBounds(bounds)
 		},
 		logicalSelection: func(selection Rect, _ Size) Rect {
 			return Rect{
@@ -54,11 +72,7 @@ func captureScreenshotPlatform(options ScreenshotOptions) (ScreenshotResult, err
 			}
 		},
 		captureDesktop: func() (screenshotDesktopCapture, error) {
-			if waylandCapture != nil {
-				captured, captureErr := waylandCapture.capture()
-				return screenshotDesktopCapture{source: captured}, captureErr
-			}
-			captured, _, captureErr := captureLinuxX11Desktop()
+			captured, captureErr := capture()
 			return screenshotDesktopCapture{source: captured}, captureErr
 		},
 		desktopPixelOrigin: screenshotEditorDesktopPixelOrigin(bounds, source),
@@ -71,11 +85,7 @@ func captureScreenshotPlatform(options ScreenshotOptions) (ScreenshotResult, err
 			return nil
 		},
 		cursorPosition: func() *Point {
-			var x, y C.float
-			if C.wox_screenshot_cursor_position(&x, &y) != 0 {
-				return nil
-			}
-			return &Point{X: float32(x) - bounds.X, Y: float32(y) - bounds.Y}
+			return linuxScreenshotCursorPosition(bounds)
 		},
 		setRecordingBounds: func(window *Window, selection Rect, _ Size, margin float32) error {
 			return window.SetBounds(Rect{
@@ -83,13 +93,14 @@ func captureScreenshotPlatform(options ScreenshotOptions) (ScreenshotResult, err
 				Width: selection.Width + margin*2, Height: selection.Height + margin*2,
 			})
 		},
-		retainRecordingBorder: true,
-		recordingFrameIsRGBA:  true,
+		prepareRecordingToolbar: linuxRecordingToolbarPreparation(),
+		retainRecordingBorder:   true,
+		recordingFrameIsRGBA:    true,
 	}
-	if hasCapturedCursor {
-		platform.cursorPixel = screenshotEditorCursorPixelFromDesktop(Point{X: float32(cursorX), Y: float32(cursorY)}, bounds, source)
+	if capturedCursor != nil {
+		platform.cursorPixel = screenshotEditorCursorPixelFromDesktop(*capturedCursor, bounds, source)
 	}
-	return runScreenshotEditor(options, source, platform)
+	return platform
 }
 
 // captureLinuxX11Desktop captures the root window or reports that Wayland needs the Portal path.

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"wox/setting"
+	woxcomponent "wox/ui/launcher/component"
 )
 
 const launcherQueryMaxLines = 4
@@ -21,13 +22,7 @@ type launcherDensityMetrics struct {
 
 // launcherDensityMetricsFor keeps native launcher geometry aligned with Flutter's density buckets.
 func launcherDensityMetricsFor(value string) launcherDensityMetrics {
-	scale := float32(1)
-	switch setting.NormalizeUiDensity(value) {
-	case setting.UiDensityCompact:
-		scale = 0.9
-	case setting.UiDensityComfortable:
-		scale = 1.1
-	}
+	scale := setting.UiDensityScale(setting.NormalizeUiDensity(value))
 	metrics := launcherDensityMetrics{scale: scale}
 	metrics.queryBoxHeight = metrics.scaled(55)
 	metrics.resultRowBaseHeight = metrics.scaled(50)
@@ -63,7 +58,7 @@ func (metrics launcherDensityMetrics) groupHeaderHeight() float32 {
 func (metrics launcherDensityMetrics) queryLineHeight(measuredHeight float32) float32 {
 	// Native text renderers clip to the supplied line rectangle, so configured
 	// fonts with a taller line box must expand it to preserve descenders.
-	return max(metrics.scaled(34), float32(math.Ceil(float64(measuredHeight))))
+	return max(metrics.scaled(woxcomponent.QueryLineHeight), float32(math.Ceil(float64(measuredHeight))))
 }
 
 func (metrics launcherDensityMetrics) queryBoxHeightForText(text string, lineHeight float32) float32 {

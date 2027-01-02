@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"wox/common"
+	woxcomponent "wox/ui/launcher/component"
 
 	"github.com/google/uuid"
 
@@ -15,7 +17,7 @@ import (
 )
 
 const (
-	windowManagerPluginID          = "5b7d9f22-4d87-4c0f-a2c1-8e2b50c8bca0"
+	windowManagerPluginID          = common.WindowManagerPluginID
 	windowManagerGroupsSettingKey  = "windowGroups"
 	windowManagerExtensionStoreURL = "https://chromewebstore.google.com/detail/wox/bjbkdpjdnagiongdfemjhepkkglnailh"
 )
@@ -148,11 +150,10 @@ func isWindowManagerGroupsTable(definition formDefinition) bool {
 	return definition.Type == "table" && definition.Value.Key == windowManagerGroupsSettingKey
 }
 
-func isWindowManagerGroupsEditor(a *App, state *formTableEditorState) bool {
+func isWindowManagerGroupsEditor(pluginForm *pluginSettingsFormState, state *formTableEditorState) bool {
 	if state == nil || !isWindowManagerGroupsTable(state.definition) {
 		return false
 	}
-	pluginForm := a.pluginSettings.Form()
 	return pluginForm != nil && state.target == &pluginForm.formFieldsState && pluginForm.pluginID == windowManagerPluginID
 }
 
@@ -306,9 +307,9 @@ func windowManagerGroupDisplayValue(column formTableColumn, row map[string]any) 
 	}
 }
 
-func (a *App) beginWindowManagerGroupEdit(rowIndex int, rowEditorOnly bool) bool {
-	state := a.activeFormTableEditor()
-	if !isWindowManagerGroupsEditor(a, state) {
+func (c *windowGroupEditorController) beginWindowManagerGroupEdit(rowIndex int, rowEditorOnly bool) bool {
+	state := c.formTables.activeFormTableEditor()
+	if !isWindowManagerGroupsEditor(c.pluginSettings().Form(), state) {
 		return false
 	}
 	group := windowManagerGroupUI{Id: uuid.NewString(), Name: "", Screens: []windowManagerGroupScreenUI{}}
@@ -324,16 +325,16 @@ func (a *App) beginWindowManagerGroupEdit(rowIndex int, rowEditorOnly bool) bool
 	state.rowEditorOnly = rowEditorOnly
 	state.rowForm = nil
 	state.windowGroupEditor = &windowGroupEditorState{group: group, editing: editing, loadingDisplays: true}
-	a.loadWindowManagerDisplays(state)
-	a.invalidateFormTableWindow()
+	c.loadWindowManagerDisplays(state)
+	c.formTables.invalidateFormTableWindow()
 	return true
 }
 
-func (a *App) loadWindowManagerDisplays(state *formTableEditorState) {
-	util.Go(a.lifecycleCtx, "load window manager displays", func() {
+func (c *windowGroupEditorController) loadWindowManagerDisplays(state *formTableEditorState) {
+	util.Go(c.lifecycleCtx, "load window manager displays", func() {
 		displays, err := utilwindow.ListDisplays()
-		_ = a.runOnUI("apply window manager displays", func() {
-			current := a.activeFormTableEditor()
+		_ = c.runOnUI("apply window manager displays", func() {
+			current := c.formTables.activeFormTableEditor()
 			if current != state || current.windowGroupEditor == nil {
 				return
 			}
@@ -341,7 +342,7 @@ func (a *App) loadWindowManagerDisplays(state *formTableEditorState) {
 			editor.loadingDisplays = false
 			if err != nil {
 				editor.displaysError = err.Error()
-				a.invalidateFormTableWindow()
+				c.formTables.invalidateFormTableWindow()
 				return
 			}
 			utilwindow.SortDisplays(displays)
@@ -350,13 +351,13 @@ func (a *App) loadWindowManagerDisplays(state *formTableEditorState) {
 			if editor.selectedDisplay >= len(displays) {
 				editor.selectedDisplay = 0
 			}
-			a.invalidateFormTableWindow()
+			c.formTables.invalidateFormTableWindow()
 		})
 	})
 }
 
-func (a *App) cancelWindowManagerGroupEdit() {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) cancelWindowManagerGroupEdit() {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
@@ -365,22 +366,22 @@ func (a *App) cancelWindowManagerGroupEdit() {
 	state.rowIndex = -1
 	state.rowEditorOnly = false
 	if closeEditor {
-		a.closeFormTableEditor()
+		c.formTables.closeFormTableEditor()
 		return
 	}
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) saveWindowManagerGroupEdit() {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) saveWindowManagerGroupEdit() {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil || state.invalid || state.saving {
 		return
 	}
 	editor := state.windowGroupEditor
 	name := strings.TrimSpace(editor.group.Name)
 	if name == "" {
-		editor.nameError = a.translate("i18n:plugin_window_manager_group_name_required")
-		a.invalidateFormTableWindow()
+		editor.nameError = c.language.translate("i18n:plugin_window_manager_group_name_required")
+		c.formTables.invalidateFormTableWindow()
 		return
 	}
 	editor.group.Name = name
@@ -392,9 +393,9 @@ func (a *App) saveWindowManagerGroupEdit() {
 		state.rows = append(state.rows, row)
 		state.selected = len(state.rows) - 1
 	}
-	if err := a.commitFormTableRowsLocked(state); err != nil {
+	if err := c.formTables.commitFormTableRowsLocked(state); err != nil {
 		state.status = err.Error()
-		a.invalidateFormTableWindow()
+		c.formTables.invalidateFormTableWindow()
 		return
 	}
 	closeEditor := state.rowEditorOnly
@@ -403,15 +404,15 @@ func (a *App) saveWindowManagerGroupEdit() {
 	state.rowEditorOnly = false
 	state.status = ""
 	if closeEditor {
-		a.closeFormTableEditor()
+		c.formTables.closeFormTableEditor()
 	} else {
-		a.invalidateFormTableWindow()
+		c.formTables.invalidateFormTableWindow()
 	}
-	a.submitPluginSettings()
+	c.pluginSettings().submitPluginSettings()
 }
 
-func (a *App) setWindowManagerGroupName(value string) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) setWindowManagerGroupName(value string) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
@@ -421,21 +422,21 @@ func (a *App) setWindowManagerGroupName(value string) {
 		state.windowGroupEditor.nameError = ""
 	}
 	if hadError && state.windowGroupEditor.nameError == "" {
-		a.invalidateFormTableWindow()
+		c.formTables.invalidateFormTableWindow()
 	}
 }
 
-func (a *App) selectWindowManagerGroupDisplay(index int) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) selectWindowManagerGroupDisplay(index int) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil || index < 0 || index >= len(state.windowGroupEditor.displays) {
 		return
 	}
 	state.windowGroupEditor.selectedDisplay = index
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) setWindowManagerGroupLayout(layoutID string) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) setWindowManagerGroupLayout(layoutID string) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
@@ -456,23 +457,23 @@ func (a *App) setWindowManagerGroupLayout(layoutID string) {
 		}
 	}
 	screen.Assignments = filtered
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) openWindowManagerGroupAppPicker(slotID string) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) openWindowManagerGroupAppPicker(slotID string) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
 	state.windowGroupEditor.appPickerSlot = slotID
-	if !a.hotkeySettings.AppsLoaded() && !a.hotkeySettings.AppsLoading() {
-		util.Go(a.lifecycleCtx, "load hotkey app candidates", a.loadHotkeyAppCandidates)
+	if !c.hotkeySettings().AppsLoaded() && !c.hotkeySettings().AppsLoading() {
+		util.Go(c.lifecycleCtx, "load hotkey app candidates", c.hotkeySettings().loadHotkeyAppCandidates)
 	}
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) chooseWindowManagerGroupApp(candidate ignoredHotkeyApp) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) chooseWindowManagerGroupApp(candidate ignoredHotkeyApp) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil || state.windowGroupEditor.appPickerSlot == "" {
 		return
 	}
@@ -508,48 +509,48 @@ func (a *App) chooseWindowManagerGroupApp(candidate ignoredHotkeyApp) {
 		screen.Assignments = append(screen.Assignments, windowManagerGroupAssignmentUI{Slot: slotID, App: candidate, Urls: preserved})
 	}
 	state.windowGroupEditor.appPickerSlot = ""
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) closeWindowManagerGroupAppPicker() {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) closeWindowManagerGroupAppPicker() {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
 	state.windowGroupEditor.appPickerSlot = ""
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) openWindowManagerGroupUrlEditor(slotID string) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) openWindowManagerGroupUrlEditor(slotID string) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
 	state.windowGroupEditor.urlEditorSlot = slotID
 	state.windowGroupEditor.extensionChecking = true
 	state.windowGroupEditor.extensionConnected = false
-	a.loadWindowManagerExtensionStatus(state)
-	a.invalidateFormTableWindow()
+	c.loadWindowManagerExtensionStatus(state)
+	c.formTables.invalidateFormTableWindow()
 }
 
 // loadWindowManagerExtensionStatus resolves browser integration outside the retained build pass.
-func (a *App) loadWindowManagerExtensionStatus(state *formTableEditorState) {
-	util.Go(a.lifecycleCtx, "load browser extension status", func() {
-		connected, _ := a.services.BrowserExtensionConnected(a.lifecycleCtx, a.sessionID)
-		_ = a.runOnUI("apply browser extension status", func() {
-			current := a.activeFormTableEditor()
+func (c *windowGroupEditorController) loadWindowManagerExtensionStatus(state *formTableEditorState) {
+	util.Go(c.lifecycleCtx, "load browser extension status", func() {
+		connected, _ := c.services.BrowserExtensionConnected(c.lifecycleCtx, c.sessionID)
+		_ = c.runOnUI("apply browser extension status", func() {
+			current := c.formTables.activeFormTableEditor()
 			if current != state || current.windowGroupEditor == nil || current.windowGroupEditor.urlEditorSlot == "" {
 				return
 			}
 			current.windowGroupEditor.extensionChecking = false
 			current.windowGroupEditor.extensionConnected = connected
-			a.invalidateFormTableWindow()
+			c.formTables.invalidateFormTableWindow()
 		})
 	})
 }
 
-func (a *App) saveWindowManagerGroupUrls(urls []string) {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) saveWindowManagerGroupUrls(urls []string) {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil || state.windowGroupEditor.urlEditorSlot == "" {
 		return
 	}
@@ -561,7 +562,7 @@ func (a *App) saveWindowManagerGroupUrls(urls []string) {
 	assignment := screen.assignmentFor(slotID)
 	if assignment == nil {
 		state.windowGroupEditor.urlEditorSlot = ""
-		a.invalidateFormTableWindow()
+		c.formTables.invalidateFormTableWindow()
 		return
 	}
 	filtered := make([]string, 0, len(urls))
@@ -581,22 +582,22 @@ func (a *App) saveWindowManagerGroupUrls(urls []string) {
 	}
 	screen.Assignments = filteredAssignments
 	state.windowGroupEditor.urlEditorSlot = ""
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
-func (a *App) openWindowManagerExtensionStore() {
-	if window := a.formTableNativeWindow(); window != nil {
+func (c *windowGroupEditorController) openWindowManagerExtensionStore() {
+	if window := c.formTables.formTableNativeWindow(); window != nil {
 		_ = window.OpenExternalURL(windowManagerExtensionStoreURL)
 	}
 }
 
-func (a *App) cancelWindowManagerGroupUrlEditor() {
-	state := a.activeFormTableEditor()
+func (c *windowGroupEditorController) cancelWindowManagerGroupUrlEditor() {
+	state := c.formTables.activeFormTableEditor()
 	if state == nil || state.windowGroupEditor == nil {
 		return
 	}
 	state.windowGroupEditor.urlEditorSlot = ""
-	a.invalidateFormTableWindow()
+	c.formTables.invalidateFormTableWindow()
 }
 
 func isBrowserApp(app ignoredHotkeyApp) bool {
@@ -618,42 +619,42 @@ func isBrowserApp(app ignoredHotkeyApp) bool {
 	return linux[id]
 }
 
-func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot, palette uiPalette, width, height, imageScale float32) woxwidget.Widget {
+func (c *windowGroupEditorController) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot, palette woxcomponent.ControlTheme, width, height, imageScale float32) woxwidget.Widget {
 	if snapshot == nil {
 		return woxwidget.Container{}
 	}
 	editor := snapshot
-	iconTint := palette.resultTitle
-	addIconTint := palette.resultSubtitle
+	iconTint := palette.Text
+	addIconTint := palette.TextSecondary
 	linkTint := woxui.Color{R: 110, G: 231, B: 183, A: 255}
 	props := launcherview.WindowGroupEditorProps{
 		Width: width, Height: height, GroupName: editor.group.Name, NameError: editor.nameError,
 		LoadingDisplays: editor.loadingDisplays, DisplaysError: editor.displaysError, Editing: editor.editing,
-		SelectedDisplay: editor.selectedDisplay, Theme: palette.componentTheme(), Window: a.formTableNativeWindow(),
-		CancelLabel: a.translate("i18n:ui_cancel"), SaveLabel: a.translate("i18n:ui_save"),
-		SelectDisplayLabel:   a.translate("i18n:plugin_window_manager_group_select_display"),
-		NoDisplaysLabel:      a.translate("i18n:plugin_window_manager_group_no_displays"),
-		PrimaryDisplayLabel:  a.translate("i18n:plugin_window_manager_group_display_primary"),
-		LayoutsLabel:         a.translate("i18n:plugin_window_manager_group_layouts"),
-		LayoutsDescription:   a.translate("i18n:plugin_window_manager_group_layouts_description"),
-		ChooseAppLabel:       a.translate("i18n:plugin_window_manager_group_slot_choose_app"),
-		ChangeAppLabel:       a.translate("i18n:plugin_window_manager_group_slot_change_app"),
-		BrowserUrlsLabel:     a.translate("i18n:plugin_window_manager_group_browser_urls"),
+		SelectedDisplay: editor.selectedDisplay, Theme: palette, Window: c.formTables.formTableNativeWindow(),
+		CancelLabel: c.language.translate("i18n:ui_cancel"), SaveLabel: c.language.translate("i18n:ui_save"),
+		SelectDisplayLabel:   c.language.translate("i18n:plugin_window_manager_group_select_display"),
+		NoDisplaysLabel:      c.language.translate("i18n:plugin_window_manager_group_no_displays"),
+		PrimaryDisplayLabel:  c.language.translate("i18n:plugin_window_manager_group_display_primary"),
+		LayoutsLabel:         c.language.translate("i18n:plugin_window_manager_group_layouts"),
+		LayoutsDescription:   c.language.translate("i18n:plugin_window_manager_group_layouts_description"),
+		ChooseAppLabel:       c.language.translate("i18n:plugin_window_manager_group_slot_choose_app"),
+		ChangeAppLabel:       c.language.translate("i18n:plugin_window_manager_group_slot_change_app"),
+		BrowserUrlsLabel:     c.language.translate("i18n:plugin_window_manager_group_browser_urls"),
 		BrowserUrlEmptyLabel: "URL",
-		RetryLabel:           a.translate("i18n:plugin_window_manager_group_retry"),
-		AddSlotIcon:          a.imageForTint(settingControlIconSource("add-circle"), &addIconTint, physicalImageSize(15, imageScale)),
-		AppsIcon:             a.imageForTint(usageIconSource("apps"), &iconTint, physicalImageSize(18, imageScale)),
-		LinkIcon:             a.imageForTint(settingControlIconSource("link"), &linkTint, physicalImageSize(13, imageScale)),
-		OnCancel:             a.cancelWindowManagerGroupEdit, OnSave: a.saveWindowManagerGroupEdit, OnNameChanged: a.setWindowManagerGroupName,
-		OnSelectDisplay: a.selectWindowManagerGroupDisplay, OnSelectLayout: a.setWindowManagerGroupLayout,
-		OnOpenAppPicker: a.openWindowManagerGroupAppPicker, OnOpenUrlEditor: a.openWindowManagerGroupUrlEditor,
+		RetryLabel:           c.language.translate("i18n:plugin_window_manager_group_retry"),
+		AddSlotIcon:          c.imageForTint(settingControlIconSource("add-circle"), &addIconTint, physicalImageSize(15, imageScale)),
+		AppsIcon:             c.imageForTint(usageIconSource("apps"), &iconTint, physicalImageSize(18, imageScale)),
+		LinkIcon:             c.imageForTint(settingControlIconSource("link"), &linkTint, physicalImageSize(13, imageScale)),
+		OnCancel:             c.cancelWindowManagerGroupEdit, OnSave: c.saveWindowManagerGroupEdit, OnNameChanged: c.setWindowManagerGroupName,
+		OnSelectDisplay: c.selectWindowManagerGroupDisplay, OnSelectLayout: c.setWindowManagerGroupLayout,
+		OnOpenAppPicker: c.openWindowManagerGroupAppPicker, OnOpenUrlEditor: c.openWindowManagerGroupUrlEditor,
 	}
 	if editor.editing {
-		props.Title = a.translate("i18n:plugin_window_manager_group_edit_dialog_title")
+		props.Title = c.language.translate("i18n:plugin_window_manager_group_edit_dialog_title")
 	} else {
-		props.Title = a.translate("i18n:plugin_window_manager_group_create_dialog_title")
+		props.Title = c.language.translate("i18n:plugin_window_manager_group_create_dialog_title")
 	}
-	props.NamePlaceholder = a.translate("i18n:plugin_window_manager_group_name")
+	props.NamePlaceholder = c.language.translate("i18n:plugin_window_manager_group_name")
 	for _, display := range editor.displays {
 		props.Displays = append(props.Displays, launcherview.WindowGroupDisplayProps{
 			Id: display.Id, Bounds: display.Bounds, WorkArea: display.WorkArea, IsPrimary: display.IsPrimary,
@@ -670,11 +671,11 @@ func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot,
 		if len(layouts) == 0 {
 			continue
 		}
-		slotLabel := strings.ReplaceAll(a.translate("i18n:plugin_window_manager_group_slot_count"), "{count}", strconv.Itoa(slotCount))
+		slotLabel := strings.ReplaceAll(c.language.translate("i18n:plugin_window_manager_group_slot_count"), "{count}", strconv.Itoa(slotCount))
 		group := launcherview.WindowGroupLayoutGroupProps{SlotCountLabel: slotLabel}
 		for _, layout := range layouts {
 			option := launcherview.WindowGroupLayoutOptionProps{
-				ID: layout.Id, Label: a.translate("i18n:" + layout.TitleKey), Selected: layout.Id == selectedLayout.Id,
+				ID: layout.Id, Label: c.language.translate("i18n:" + layout.TitleKey), Selected: layout.Id == selectedLayout.Id,
 			}
 			for _, slot := range layout.Slots {
 				option.Slots = append(option.Slots, launcherview.WindowGroupSlotProps{
@@ -706,7 +707,7 @@ func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot,
 					if slotTile.AppName == "" {
 						slotTile.AppName = assignment.App.Identity
 					}
-					slotTile.AppIcon = a.imageFor(assignment.App.Icon)
+					slotTile.AppIcon = c.imageForSurface(assignment.App.Icon, 256, settingsPalette().Background)
 					slotTile.IsBrowser = isBrowserApp(assignment.App)
 					for _, url := range assignment.Urls {
 						if strings.TrimSpace(url) != "" {
@@ -721,11 +722,11 @@ func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot,
 	}
 	if editor.displaysError != "" {
 		props.OnRetryDisplays = func() {
-			if current := a.activeFormTableEditor(); current != nil && current.windowGroupEditor != nil {
+			if current := c.formTables.activeFormTableEditor(); current != nil && current.windowGroupEditor != nil {
 				current.windowGroupEditor.loadingDisplays = true
 				current.windowGroupEditor.displaysError = ""
-				a.loadWindowManagerDisplays(current)
-				a.invalidateFormTableWindow()
+				c.loadWindowManagerDisplays(current)
+				c.formTables.invalidateFormTableWindow()
 			}
 		}
 	}
@@ -737,11 +738,11 @@ func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot,
 				current = assignment.App
 			}
 		}
-		layers = append(layers, woxwidget.StackChild{Child: a.buildWindowManagerGroupAppPicker(current, palette, width, height, imageScale)})
+		layers = append(layers, woxwidget.StackChild{Child: c.buildWindowManagerGroupAppPicker(current, palette, width, height, imageScale)})
 	}
 	if editor.urlEditorSlot != "" && selectedScreen != nil {
 		if assignment := selectedScreen.assignmentFor(editor.urlEditorSlot); assignment != nil {
-			layers = append(layers, woxwidget.StackChild{Child: a.buildWindowManagerGroupUrlEditor(assignment.Urls, editor, palette, width, height, imageScale)})
+			layers = append(layers, woxwidget.StackChild{Child: c.buildWindowManagerGroupUrlEditor(assignment.Urls, editor, palette, width, height, imageScale)})
 		}
 	}
 	if len(layers) == 1 {
@@ -750,8 +751,8 @@ func (a *App) buildWindowManagerGroupEditor(snapshot *windowGroupEditorSnapshot,
 	return woxwidget.Stack{Width: width, Height: height, Children: layers}
 }
 
-func (a *App) buildWindowManagerGroupAppPicker(current ignoredHotkeyApp, palette uiPalette, width, height, imageScale float32) woxwidget.Widget {
-	apps := a.hotkeySettings.AppCandidates()
+func (c *windowGroupEditorController) buildWindowManagerGroupAppPicker(current ignoredHotkeyApp, palette woxcomponent.ControlTheme, width, height, imageScale float32) woxwidget.Widget {
+	apps := c.hotkeySettings().AppCandidates()
 	if identity := strings.TrimSpace(current.Identity); identity != "" {
 		found := false
 		for _, candidate := range apps {
@@ -771,55 +772,50 @@ func (a *App) buildWindowManagerGroupAppPicker(current ignoredHotkeyApp, palette
 			detail = candidate.Identity
 		}
 		candidates[index] = launcherview.FormAppCandidate{
-			Name: candidate.Name, Identity: candidate.Identity, Detail: detail, Icon: a.imageForSize(candidate.Icon, physicalImageSize(28, imageScale)),
+			Name: candidate.Name, Identity: candidate.Identity, Detail: detail, Icon: c.imageForSurface(candidate.Icon, physicalImageSize(28, imageScale), settingsPalette().Background),
 		}
 	}
-	theme := palette.componentTheme()
-	cancelLabel := a.translate("i18n:ui_cancel")
-	confirmLabel := a.translate("i18n:ui_ok")
+	theme := palette
+	cancelLabel := c.language.translate("i18n:ui_cancel")
+	confirmLabel := c.language.translate("i18n:ui_ok")
 	return launcherview.FormAppPickerView(launcherview.FormAppPickerProps{
-		OverlayWidth: width, OverlayHeight: height, Window: a.formTableNativeWindow(), Theme: theme,
-		Title:             a.translate("i18n:plugin_window_manager_group_app_selector_title"),
-		SearchPlaceholder: a.translate("i18n:ui_hotkey_ignore_apps_search"),
-		LoadingLabel:      a.translate("i18n:ui_hotkey_ignore_apps_loading"), EmptyLabel: a.translate("i18n:ui_hotkey_ignore_apps_empty"),
-		CancelLabel: cancelLabel, ConfirmLabel: confirmLabel, CancelWidth: a.formTableButtonWidth(cancelLabel, 70), ConfirmWidth: a.formTableButtonWidth(confirmLabel, 70),
+		OverlayWidth: width, OverlayHeight: height, Window: c.formTables.formTableNativeWindow(), Theme: theme,
+		Title:             c.language.translate("i18n:plugin_window_manager_group_app_selector_title"),
+		SearchPlaceholder: c.language.translate("i18n:ui_hotkey_ignore_apps_search"),
+		LoadingLabel:      c.language.translate("i18n:ui_hotkey_ignore_apps_loading"), EmptyLabel: c.language.translate("i18n:ui_hotkey_ignore_apps_empty"),
+		CancelLabel: cancelLabel, ConfirmLabel: confirmLabel, CancelWidth: c.formTables.formTableButtonWidth(cancelLabel, 70), ConfirmWidth: c.formTables.formTableButtonWidth(confirmLabel, 70),
 		Candidates: candidates, SelectedIdentity: current.Identity,
-		Loading: a.hotkeySettings.AppsLoading() || (!a.hotkeySettings.AppsLoaded() && a.hotkeySettings.AppsError() == ""),
-		Error:   a.hotkeySettings.AppsError(),
+		Loading: c.hotkeySettings().AppsLoading() || (!c.hotkeySettings().AppsLoaded() && c.hotkeySettings().AppsError() == ""),
+		Error:   c.hotkeySettings().AppsError(),
 		OnConfirm: func(index int) {
 			if index < 0 || index >= len(apps) {
-				a.closeWindowManagerGroupAppPicker()
+				c.closeWindowManagerGroupAppPicker()
 				return
 			}
-			a.chooseWindowManagerGroupApp(apps[index])
+			c.chooseWindowManagerGroupApp(apps[index])
 		},
-		OnCancel: a.closeWindowManagerGroupAppPicker,
+		OnCancel: c.closeWindowManagerGroupAppPicker,
 	})
 }
 
-func (a *App) buildWindowManagerGroupUrlEditor(urls []string, editor *windowGroupEditorSnapshot, palette uiPalette, width, height, imageScale float32) woxwidget.Widget {
-	theme := palette.componentTheme()
-	foreground := theme.ResultSubtitle
-	connectedAccent := woxui.Color{R: 74, G: 222, B: 128, A: 255}
-	disconnectedAccent := woxui.Color{R: 253, G: 186, B: 116, A: 255}
-	if !themeColorIsDark(palette.background) {
-		connectedAccent = woxui.Color{R: 21, G: 128, B: 61, A: 255}
-		disconnectedAccent = woxui.Color{R: 194, G: 65, B: 12, A: 255}
-	}
+func (c *windowGroupEditorController) buildWindowManagerGroupUrlEditor(urls []string, editor *windowGroupEditorSnapshot, palette woxcomponent.ControlTheme, width, height, imageScale float32) woxwidget.Widget {
+	theme := palette
+	foreground := theme.TextSecondary
+
 	return launcherview.WindowGroupUrlEditor(launcherview.WindowGroupUrlEditorProps{
-		Width: width, Height: height, URLs: urls, Window: a.formTableNativeWindow(), Theme: theme,
-		Title: a.translate("i18n:plugin_window_manager_group_browser_urls"), Description: a.translate("i18n:plugin_window_manager_group_browser_urls_description"),
-		CancelLabel: a.translate("i18n:ui_cancel"), SaveLabel: a.translate("i18n:ui_save"), AddLabel: a.translate("i18n:ui_add"), EditLabel: a.translate("i18n:ui_setting_theme_edit"),
-		DeleteLabel: a.translate("i18n:ui_delete"), OperationLabel: a.translate("i18n:ui_operation"), EmptyLabel: a.translate("i18n:ui_no_data"), DeleteConfirmation: a.translate("i18n:ui_delete_row_confirm"), RequiredLabel: a.translate("i18n:ui_validator_value_can_not_be_empty"),
+		Width: width, Height: height, URLs: urls, Window: c.formTables.formTableNativeWindow(), Theme: theme,
+		Title: c.language.translate("i18n:plugin_window_manager_group_browser_urls"), Description: c.language.translate("i18n:plugin_window_manager_group_browser_urls_description"),
+		CancelLabel: c.language.translate("i18n:ui_cancel"), SaveLabel: c.language.translate("i18n:ui_save"), AddLabel: c.language.translate("i18n:ui_add"), EditLabel: c.language.translate("i18n:ui_setting_theme_edit"),
+		DeleteLabel: c.language.translate("i18n:ui_delete"), OperationLabel: c.language.translate("i18n:ui_operation"), DeleteConfirmation: c.language.translate("i18n:ui_delete_row_confirm"), RequiredLabel: c.language.translate("i18n:ui_validator_value_can_not_be_empty"),
 		ExtensionChecking: editor.extensionChecking, ExtensionConnected: editor.extensionConnected,
-		ExtensionConnectedLabel: a.translate("i18n:plugin_window_manager_group_browser_extension_connected"), ExtensionDisconnectedLabel: a.translate("i18n:plugin_window_manager_group_browser_extension_not_connected"),
-		ExtensionInstallLabel: a.translate("i18n:plugin_window_manager_group_browser_extension_install"),
-		AddIcon:               a.imageForTint(settingControlIconSource("add"), &foreground, physicalImageSize(15, imageScale)), EditIcon: a.imageForTint(settingControlIconSource("edit"), &foreground, physicalImageSize(16, imageScale)),
-		DeleteIcon: a.imageForTint(settingControlIconSource("delete"), &foreground, physicalImageSize(16, imageScale)), EmptyIcon: a.imageForTint(settingControlIconSource("inbox"), &foreground, physicalImageSize(24, imageScale)),
-		ExtensionLoadingIcon: a.imageForTint(settingControlIconSource("loading"), &foreground, physicalImageSize(14, imageScale)), ExtensionConnectedIcon: a.imageForTint(settingControlIconSource("check-circle"), &connectedAccent, physicalImageSize(14, imageScale)),
-		ExtensionDisconnectedIcon: a.imageForTint(settingControlIconSource("warning"), &disconnectedAccent, physicalImageSize(14, imageScale)), ExtensionExternalIcon: a.imageForTint(settingControlIconSource("external"), &disconnectedAccent, physicalImageSize(11, imageScale)),
-		ExtensionConnectedAccent: connectedAccent, ExtensionDisconnectedAccent: disconnectedAccent,
-		OnCancel: a.cancelWindowManagerGroupUrlEditor,
-		OnSave:   a.saveWindowManagerGroupUrls, OnOpenExtensionStore: a.openWindowManagerExtensionStore,
+		ExtensionConnectedLabel: c.language.translate("i18n:plugin_window_manager_group_browser_extension_connected"), ExtensionDisconnectedLabel: c.language.translate("i18n:plugin_window_manager_group_browser_extension_not_connected"),
+		ExtensionInstallLabel: c.language.translate("i18n:plugin_window_manager_group_browser_extension_install"),
+		AddIcon:               c.imageForTint(settingControlIconSource("add"), &foreground, physicalImageSize(15, imageScale)), EditIcon: c.imageForTint(settingControlIconSource("edit"), &foreground, physicalImageSize(16, imageScale)),
+		DeleteIcon: c.imageForTint(settingControlIconSource("delete"), &foreground, physicalImageSize(16, imageScale)), EmptyIcon: c.imageForTint(settingControlIconSource("inbox"), &foreground, physicalImageSize(24, imageScale)),
+		ExtensionLoadingIcon: c.imageForTint(settingControlIconSource("loading"), &foreground, physicalImageSize(14, imageScale)), ExtensionConnectedIcon: c.imageForTint(settingControlIconSource("check-circle"), &palette.Success, physicalImageSize(14, imageScale)),
+		ExtensionDisconnectedIcon: c.imageForTint(settingControlIconSource("warning"), &palette.Warning, physicalImageSize(14, imageScale)), ExtensionExternalIcon: c.imageForTint(settingControlIconSource("external"), &palette.Warning, physicalImageSize(11, imageScale)),
+		ExtensionConnectedAccent: palette.Success, ExtensionDisconnectedAccent: palette.Warning,
+		OnCancel: c.cancelWindowManagerGroupUrlEditor,
+		OnSave:   c.saveWindowManagerGroupUrls, OnOpenExtensionStore: c.openWindowManagerExtensionStore,
 	})
 }

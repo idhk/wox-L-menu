@@ -1,9 +1,22 @@
 package keyboard
 
 import (
+	"errors"
 	"fmt"
-	"strings"
 )
+
+// ErrGlobalHotkeysUnavailable distinguishes a missing registration backend from a key conflict.
+var ErrGlobalHotkeysUnavailable = errors.New("global hotkey registration is unavailable in this desktop session")
+
+// ErrHotkeyConflict indicates a confirmed existing binding, rather than a backend failure.
+var ErrHotkeyConflict = errors.New("hotkey is already configured")
+
+// ErrHotkeyNeedsConfirmation means a shared listener is possible but a probe cannot prove delivery.
+var ErrHotkeyNeedsConfirmation = errors.New("hotkey requires delivery confirmation")
+
+// RawKeyboardDiagnostics snapshots backend health without collecting typed text.
+// Native counters are cumulative; compare snapshots around a recording session.
+var RawKeyboardDiagnostics = func() string { return "backend diagnostics unavailable" }
 
 var reconcileRawKeyListenerAccessWithPermissionStatusPlatform = func(accessibilityGranted bool) error { return nil }
 
@@ -121,10 +134,35 @@ const (
 	KeyRightAlt
 	KeyLeftSuper
 	KeyRightSuper
+	// Punctuation keys use the unshifted US-layout character as their identity.
+	KeyMinus
+	KeyEqual
+	KeyLeftBracket
+	KeyRightBracket
+	KeyBackslash
+	KeySemicolon
+	KeyApostrophe
+	KeyComma
+	KeyPeriod
+	KeySlash
+	KeyInsert
+	KeyNumpad0
+	KeyNumpad1
+	KeyNumpad2
+	KeyNumpad3
+	KeyNumpad4
+	KeyNumpad5
+	KeyNumpad6
+	KeyNumpad7
+	KeyNumpad8
+	KeyNumpad9
 )
 
 func ParseKey(token string) (Key, error) {
-	switch strings.ToLower(strings.TrimSpace(token)) {
+	name := normalizeKeyAlias(token)
+	switch name {
+	case "numpad0", "numpad1", "numpad2", "numpad3", "numpad4", "numpad5", "numpad6", "numpad7", "numpad8", "numpad9":
+		return KeyNumpad0 + Key(name[len("numpad")]-'0'), nil
 	case "a":
 		return KeyA, nil
 	case "b":
@@ -207,6 +245,8 @@ func ParseKey(token string) (Key, error) {
 		return KeyTab, nil
 	case "delete", "del":
 		return KeyDelete, nil
+	case "insert":
+		return KeyInsert, nil
 	case "left":
 		return KeyLeft, nil
 	case "right":
@@ -267,6 +307,26 @@ func ParseKey(token string) (Key, error) {
 		return KeyCapsLock, nil
 	case "backquote", "tilde", "~", "`":
 		return KeyBackquote, nil
+	case "-":
+		return KeyMinus, nil
+	case "=":
+		return KeyEqual, nil
+	case "[":
+		return KeyLeftBracket, nil
+	case "]":
+		return KeyRightBracket, nil
+	case "\\":
+		return KeyBackslash, nil
+	case ";":
+		return KeySemicolon, nil
+	case "'":
+		return KeyApostrophe, nil
+	case ",":
+		return KeyComma, nil
+	case ".":
+		return KeyPeriod, nil
+	case "/":
+		return KeySlash, nil
 	case "left_ctrl", "left control", "left_control":
 		return KeyLeftCtrl, nil
 	case "right_ctrl", "right control", "right_control":
@@ -289,6 +349,9 @@ func ParseKey(token string) (Key, error) {
 }
 
 func (k Key) Character() string {
+	if k >= KeyNumpad0 && k <= KeyNumpad9 {
+		return fmt.Sprintf("numpad%d", k-KeyNumpad0)
+	}
 	switch k {
 	case KeyA:
 		return "a"
@@ -412,6 +475,26 @@ func (k Key) Character() string {
 		return "f24"
 	case KeyBackquote:
 		return "~"
+	case KeyMinus:
+		return "-"
+	case KeyEqual:
+		return "="
+	case KeyLeftBracket:
+		return "["
+	case KeyRightBracket:
+		return "]"
+	case KeyBackslash:
+		return "\\"
+	case KeySemicolon:
+		return ";"
+	case KeyApostrophe:
+		return "'"
+	case KeyComma:
+		return ","
+	case KeyPeriod:
+		return "."
+	case KeySlash:
+		return "/"
 	case KeyLeftCtrl:
 		return "left_ctrl"
 	case KeyRightCtrl:
@@ -441,15 +524,22 @@ const (
 )
 
 type RawKeyEvent struct {
-	Type                         EventType
-	Key                          Key
-	Character                    string
+	Type      EventType
+	Key       Key
+	Character string
+	// Text is the character produced by this event when the backend can resolve it.
+	Text                         string
 	Modifiers                    Modifier
 	NativeKeyCode                uint32
+	NativeScanCode               uint32
 	NativeEventType              int
 	NativeFlags                  uint64
+	NativeExtraInfo              uint64
 	NativeCapsLockStateAvailable bool
 	NativeCapsLockPressed        bool
+	// UndoCapsLockToggle requests a tap after this Caps Lock release is forwarded.
+	// Call it synchronously from the raw handler when a Caps Lock combo matched.
+	UndoCapsLockToggle func()
 }
 
 type RawKeyHandler func(event RawKeyEvent) bool
@@ -488,14 +578,25 @@ type HotkeyRegistration interface {
 }
 
 type GlobalHotkeySpec struct {
-	Modifiers Modifier
-	Key       Key
-	Callback  func()
+	Modifiers   Modifier
+	Key         Key
+	Description string // Optional label for the desktop's global shortcuts settings.
+	Callback    func()
 }
 
 var registerGlobalHotkeysPlatform func(specs []GlobalHotkeySpec) (registration HotkeyRegistration, handled bool, err error)
 var isWaylandGlobalShortcutsPortalAvailablePlatform func() bool
 var isHyprlandGlobalHotkeyAvailablePlatform func(modifiers Modifier, key Key) (bool, error)
+
+var isCosmicGlobalHotkeyAvailablePlatform func(modifiers Modifier, key Key) (bool, error)
+
+// IsCosmicGlobalHotkeyAvailable checks the COSMIC desktop's effective shortcut configuration.
+func IsCosmicGlobalHotkeyAvailable(modifiers Modifier, key Key) (bool, error) {
+	if isCosmicGlobalHotkeyAvailablePlatform == nil {
+		return false, ErrGlobalHotkeysUnavailable
+	}
+	return isCosmicGlobalHotkeyAvailablePlatform(modifiers, key)
+}
 
 type globalHotkeyGroupRegistration struct {
 	registrations []HotkeyRegistration

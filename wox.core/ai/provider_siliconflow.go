@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"wox/common"
 	"wox/setting"
 )
@@ -24,12 +26,45 @@ func (p *SiliconFlowProvider) GetDefaultHost() string {
 	return siliconFlowDefaultHost
 }
 
+func (p *SiliconFlowProvider) ChatStream(ctx context.Context, model common.Model, conversations []common.Conversation, options common.ChatOptions) (ChatStream, error) {
+	if reason := siliconFlowNonChatModelReason(model.Name); reason != "" {
+		return nil, fmt.Errorf("%s", reason)
+	}
+	return p.OpenAIBaseProvider.ChatStream(ctx, model, conversations, options)
+}
+
+func siliconFlowNonChatModelReason(name string) string {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "bge-") || strings.Contains(lower, "embedding") || strings.Contains(lower, "rerank") {
+		return fmt.Sprintf("%s is a SiliconFlow embedding or rerank model and cannot be used for chat. Choose a chat model such as Qwen or DeepSeek.", name)
+	}
+	return ""
+}
+
 func NewSiliconFlowProvider(ctx context.Context, connectContext setting.AIProvider) Provider {
 	if connectContext.Host == "" {
 		connectContext.Host = siliconFlowDefaultHost
 	}
 
 	return &SiliconFlowProvider{
-		OpenAIBaseProvider: NewOpenAIBaseProvider(connectContext),
+		OpenAIBaseProvider: NewOpenAIBaseProviderWithOptions(connectContext, OpenAIBaseProviderOptions{
+			// SiliconFlow's /v1/models catalog includes embeddings, rerankers, and
+			// image models. Those IDs 400 on chat/completions, and BAAI embeddings
+			// sort first so they become the accidental default.
+			ModelsQueryParams: map[string]string{"sub_type": "chat"},
+			ChatRequestExtraBody: func(ctx context.Context, model common.Model, conversations []common.Conversation, options common.ChatOptions) map[string]any {
+				// SiliconFlow uses enable_thinking instead of OpenAI reasoning fields.
+				// Only send it when the user picks an explicit mode so models that
+				// reject the parameter keep their provider default.
+				switch options.ThinkingMode {
+				case common.ChatThinkingModeThinking:
+					return map[string]any{"enable_thinking": true}
+				case common.ChatThinkingModeNonThinking:
+					return map[string]any{"enable_thinking": false}
+				default:
+					return nil
+				}
+			},
+		}),
 	}
 }

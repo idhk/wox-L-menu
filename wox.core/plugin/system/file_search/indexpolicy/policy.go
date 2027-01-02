@@ -1,6 +1,9 @@
 package indexpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Policy owns the plugin-level filesystem ignore rules that sit above the
@@ -28,7 +32,6 @@ type Policy struct {
 type TraversalContext struct {
 	policy                    *Policy
 	rootPath                  string
-	policyRootPath            string
 	matchRootPath             string
 	dirPath                   string
 	dirRelSlash               string
@@ -281,23 +284,19 @@ func New() *Policy {
 	}
 }
 
-func (p *Policy) NewTraversalContext(rootPath string, policyRootPath string, scopePath string) *TraversalContext {
+func (p *Policy) NewTraversalContext(rootPath string, scopePath string) *TraversalContext {
 	if p == nil {
 		return nil
 	}
 
 	rootPath = cleanTraversalPath(rootPath)
-	if policyRootPath == "" {
-		policyRootPath = rootPath
-	}
-	policyRootPath = cleanTraversalPath(policyRootPath)
 	scopePath = cleanTraversalPath(scopePath)
 	if scopePath == "" || scopePath == "." {
 		scopePath = rootPath
 	}
 
 	rules := p.ignoreRulesSnapshot()
-	dirRelSlash, hasDirRel := relativePathForGitIgnoreMatch(policyRootPath, scopePath)
+	dirRelSlash, hasDirRel := relativePathForGitIgnoreMatch(rootPath, scopePath)
 	if dirRelSlash == "." {
 		dirRelSlash = ""
 	}
@@ -309,21 +308,20 @@ func (p *Policy) NewTraversalContext(rootPath string, policyRootPath string, sco
 	// policy root. A scope inside an ignored configured path must keep the old
 	// behavior where every descendant is ignored, but normal children only need
 	// to test their own basename because accepted ancestors were already checked.
-	configuredAncestorIgnored := configuredPatternMatchesPath(rules, policyRootPath, scopePath)
+	configuredAncestorIgnored := configuredPatternMatchesPath(rules, rootPath, scopePath)
 
 	diagnostics := p.diagnosticsRef()
 	return &TraversalContext{
 		policy:                    p,
 		rootPath:                  rootPath,
-		policyRootPath:            policyRootPath,
-		matchRootPath:             policyRootPath,
+		matchRootPath:             rootPath,
 		dirPath:                   scopePath,
 		dirRelSlash:               dirRelSlash,
 		hasDirRel:                 hasDirRel,
 		dirSegmentsLower:          dirSegmentsLower,
 		ignoreRules:               rules,
 		configuredAncestorIgnored: configuredAncestorIgnored,
-		gitIgnoreFrames:           p.gitIgnoreFramesForDirectory(policyRootPath, scopePath, diagnostics),
+		gitIgnoreFrames:           p.gitIgnoreFramesForDirectory(rootPath, scopePath, diagnostics),
 		diagnostics:               diagnostics,
 	}
 }
@@ -367,7 +365,7 @@ func (c *TraversalContext) ShouldIndexPath(path string, isDir bool) bool {
 		// contexts are scoped to direct children, so unexpected callers are
 		// re-rooted at the path's parent and still evaluated through the same
 		// incremental matcher used by full indexing.
-		context := c.policy.NewTraversalContext(c.rootPath, c.policyRootPath, filepath.Dir(cleanPath))
+		context := c.policy.NewTraversalContext(c.rootPath, filepath.Dir(cleanPath))
 		if context == nil {
 			return true
 		}
@@ -427,7 +425,6 @@ func (c *TraversalContext) Descend(directoryPath string) *TraversalContext {
 	child := &TraversalContext{
 		policy:                    c.policy,
 		rootPath:                  c.rootPath,
-		policyRootPath:            c.policyRootPath,
 		matchRootPath:             c.matchRootPath,
 		dirPath:                   cleanPath,
 		dirRelSlash:               childRelSlash,
@@ -455,7 +452,7 @@ func (c *TraversalContext) WithDirectoryEntries(directoryPath string, entries []
 		return c
 	}
 	if cleanPath != c.dirPath {
-		context := c.policy.NewTraversalContext(c.rootPath, c.policyRootPath, cleanPath)
+		context := c.policy.NewTraversalContext(c.rootPath, cleanPath)
 		if context == nil {
 			return c
 		}
@@ -652,6 +649,7 @@ type fileSearchIgnoreRule struct {
 }
 
 type fileSearchIgnoreRules struct {
+	key             string
 	pathRules       []fileSearchIgnoreRule
 	segmentLiterals map[string]struct{}
 	segmentRules    []fileSearchIgnoreRule
@@ -687,7 +685,60 @@ func compileFileSearchIgnoreRules(patterns []string) fileSearchIgnoreRules {
 		}
 	}
 
+	serialized, _ := json.Marshal(patterns)
+	digest := sha256.Sum256(serialized)
+	compiled.key = hex.EncodeToString(digest[:])
 	return compiled
+}
+
+// FilenameMatcher is an immutable snapshot of the user-configured patterns.
+type FilenameMatcher struct {
+	rules     fileSearchIgnoreRules
+	terminals map[string]bool
+	anyPath   bool
+}
+
+func (m *FilenameMatcher) CacheKey() string { return m.rules.key }
+
+func (m *FilenameMatcher) IgnorePath(root, path string) bool {
+	return configuredPatternMatchesPath(m.rules, root, path)
+}
+
+// FilenameMatcher snapshots the configured rules. A literal terminal component
+// gates path checks so volume indexing can classify each interned name just once.
+func (p *Policy) FilenameMatcher() *FilenameMatcher {
+	rules := p.ignoreRulesSnapshot()
+	if len(rules.pathRules)+len(rules.segmentRules)+len(rules.segmentLiterals) == 0 {
+		return nil
+	}
+	terminals := make(map[string]bool)
+	anyPath := false
+	for _, rule := range rules.pathRules {
+		switch {
+		case rule.pathPrefix != "":
+			terminals[strings.ToLower(path.Base(rule.pathPrefix))] = true
+		case len(rule.pathSegmentParts) > 0 && rule.pathSegmentParts[len(rule.pathSegmentParts)-1] != "**":
+			terminals[rule.pathSegmentParts[len(rule.pathSegmentParts)-1]] = true
+		default:
+			anyPath = true
+		}
+	}
+	return &FilenameMatcher{rules: rules, terminals: terminals, anyPath: anyPath}
+}
+
+// ClassifyName resolves segment-only rules and requests path matching only for
+// names that can terminate a configured path rule.
+func (m *FilenameMatcher) ClassifyName(name string) (ignore, checkPath bool) {
+	lower := strings.ToLower(name)
+	if _, found := m.rules.segmentLiterals[lower]; found {
+		return true, false
+	}
+	for _, rule := range m.rules.segmentRules {
+		if rule.matchesSegment(lower) {
+			return true, false
+		}
+	}
+	return false, m.anyPath || m.terminals[strings.TrimRightFunc(lower, unicode.IsSpace)]
 }
 
 func compileFileSearchIgnoreRule(pattern string) (fileSearchIgnoreRule, bool) {

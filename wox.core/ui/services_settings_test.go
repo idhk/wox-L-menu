@@ -54,6 +54,13 @@ func TestCoreServicesRestartRuntimeRejectsUnsupportedRuntime(t *testing.T) {
 	}
 }
 
+func TestCoreServicesRefreshRuntimeRejectsUnsupportedRuntime(t *testing.T) {
+	err := NewCoreServices().RefreshRuntime(context.Background(), "session", "GO")
+	if err == nil || !strings.Contains(err.Error(), "does not support refresh") {
+		t.Fatalf("RefreshRuntime error = %v, want unsupported runtime error", err)
+	}
+}
+
 func TestCoreServicesRejectsUnsupportedPluginOperation(t *testing.T) {
 	err := NewCoreServices().OperatePlugin(context.Background(), "session", "plugin", contract.PluginOperation("unknown"))
 	if err == nil || !strings.Contains(err.Error(), "unsupported plugin operation") {
@@ -85,10 +92,20 @@ func TestDecodeTrayQueriesPreservesMissingQueryAsEmpty(t *testing.T) {
 	}
 }
 
+func TestParseQueryHotkeysPreservesHideResults(t *testing.T) {
+	queries, err := parseQueryHotkeysSettingValue(`[{"Query":"f main.go","HideQueryBox":true,"HideToolbar":true,"HideResults":true,"HidePreviewTags":true},{"HideResults":false,"HidePreviewTags":false},{}]`)
+	if err != nil {
+		t.Fatalf("parseQueryHotkeysSettingValue returned error: %v", err)
+	}
+	if len(queries) != 3 || !queries[0].HideQueryBox || !queries[0].HideToolbar || !queries[0].HideResults || !queries[0].HidePreviewTags || queries[1].HideResults || queries[1].HidePreviewTags || queries[2].HideResults || queries[2].HidePreviewTags {
+		t.Fatalf("parsed query hotkeys = %+v", queries)
+	}
+}
+
 func TestCoreServicesRejectsUnsupportedLanguage(t *testing.T) {
-	_, err := NewCoreServices().LanguageJSON(context.Background(), "session", "unsupported")
+	_, err := NewCoreServices().LanguageBundle(context.Background(), "session", "unsupported")
 	if err == nil || !strings.Contains(err.Error(), "unsupported lang code") {
-		t.Fatalf("LanguageJSON error = %v, want unsupported language error", err)
+		t.Fatalf("LanguageBundle error = %v, want unsupported language error", err)
 	}
 }
 

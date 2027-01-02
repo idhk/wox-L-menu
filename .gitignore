@@ -4,6 +4,8 @@
 .DS_Store
 publish
 wox.core/resource/hosts/
+wox.core/resource/ai/*
+!wox.core/resource/ai/placeholder
 wox.plugin.host.python/python-host/
 wox.plugin.host.python/python-host.pyz
 *.pyz
@@ -23,6 +25,7 @@ wox.core/resource/others/crash_handler
 wox.core/resource/others/file_index_service/*.exe
 wox.exe
 wox.core/wox
+wox.core/launcher.test
 *.syso
 www/docs/.vitepress/cache
 www/docs/.vitepress/dist
@@ -48,6 +51,22 @@ docs
 !www/docs/**
 www/docs/.vitepress/cache
 www/docs/.vitepress/dist
+www/docs/changelog/
+www/docs/zh/changelog/
 .deps
 wox.ui.flutter/
 .gocache/
+cache/
+output/
+manifests/
+
+# Generated compressed resource overlay
+wox.core/.build/assets/
+wox.core/.build/licenses/
+wox.core/resource/licenses/catalog/*.json
+.build/
+.issue*/
+wox.core/.build/diagnostics/
+.build
+.pnpm-store/
+target/

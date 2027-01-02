@@ -14,11 +14,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"testing"
+	"time"
+	"wox/internal/rpcprocess"
+	"wox/util/diagnostic"
 
 	"wox/util"
-	"wox/util/speech"
+	"wox/util/processmemory"
 
 	paddleocr "github.com/multippt/gopaddleocr/pkg/ocr"
 	classifystub "github.com/multippt/gopaddleocr/pkg/ocr/classify/stub"
@@ -99,18 +104,28 @@ var paddlePPOCRv6SmallFiles = []paddleModelFile{
 }
 
 // PaddleModelManager owns the optional PP-OCRv6 small model and its ONNX
-// Runtime workflow. It shares the Wox-managed native runtime with dictation.
+// Runtime workflow. It uses the Wox-managed native runtime.
 type PaddleModelManager struct {
 	modelsDir      string
 	modelDir       string
-	runtimeManager *speech.NativeLibManager
+	runtimeManager *NativeLibManager
 
 	downloadMu sync.Mutex
 	status     PaddleModelStatus
 
 	engineMu sync.Mutex
 	workflow *paddleocr.Workflow
-	runMu    sync.Mutex
+	// Keep consumer changes, inference and idle shutdown under one lock to avoid
+	// taking the consumer and inference locks in opposite orders on disable.
+	runMu             sync.Mutex
+	helper            *rpcprocess.Process
+	helperTimer       *time.Timer
+	workflowConsumers map[string]struct{}
+
+	workflowMemoryBaseline      uint64
+	workflowMemoryBaselineValid bool
+	workflowMemoryEstimate      uint64
+	workflowMemoryMeasured      bool
 }
 
 var paddleModelManagerOnce sync.Once
@@ -128,10 +143,9 @@ func GetPaddleModelManager() (*PaddleModelManager, error) {
 			return
 		}
 
-		runtimeManager, err := speech.NewNativeLibManager(
-			location.GetSherpaONNXRuntimeDirectory(speech.NativeLibVersion),
-			location.GetONNXRuntimeDirectory(speech.ONNXRuntimeVersion),
-			filepath.Join(location.GetDictationModelsDirectory(), "silero-vad"),
+		runtimeManager, err := NewNativeLibManager(
+			location.GetSherpaONNXRuntimeDirectory(NativeLibVersion),
+			location.GetONNXRuntimeDirectory(ONNXRuntimeVersion),
 		)
 		if err != nil {
 			paddleModelManagerErr = fmt.Errorf("create ONNX runtime manager: %w", err)
@@ -167,6 +181,26 @@ func GetPaddleEngineStatus() (PaddleEngineStatus, error) {
 		return PaddleEngineStatus{}, err
 	}
 	return manager.GetEngineStatus(), nil
+}
+
+// GetPaddleWorkflowMemoryDiagnostics reports loaded state and the measured non-Go resident increase.
+func GetPaddleWorkflowMemoryDiagnostics() (bool, uint64) {
+	manager, err := GetPaddleModelManager()
+	if err != nil {
+		return false, 0
+	}
+	manager.engineMu.Lock()
+	defer manager.engineMu.Unlock()
+	return manager.workflow != nil, manager.workflowMemoryEstimate
+}
+
+// SetPaddleWorkflowConsumer releases the shared workflow after its last configured consumer leaves.
+func SetPaddleWorkflowConsumer(ctx context.Context, consumer string, needed bool) {
+	manager, err := GetPaddleModelManager()
+	if err != nil {
+		return
+	}
+	manager.setWorkflowConsumer(ctx, consumer, needed)
 }
 
 // DownloadPaddleEngine installs the shared ONNX Runtime needed by PaddleOCR.
@@ -218,7 +252,7 @@ func (m *PaddleModelManager) GetStatus() PaddleModelStatus {
 }
 
 // GetEngineStatus returns the runtime download state without requiring the
-// dictation-only VAD model.
+// unrelated speech models.
 func (m *PaddleModelManager) GetEngineStatus() PaddleEngineStatus {
 	status := m.runtimeManager.GetStatus()
 	return PaddleEngineStatus{
@@ -391,12 +425,12 @@ func verifyPaddleModelFile(path string, expectedSize int64, expectedSHA256 strin
 }
 
 // downloadPaddleModelFile streams one upstream file while validating its digest.
-func downloadPaddleModelFile(ctx context.Context, url string, destination string, expectedSize int64, expectedSHA256 string, onProgress func(int64)) error {
+func downloadPaddleModelFile(ctx context.Context, url string, destination string, expectedSize int64, expectedSHA256 string, onProgress func(int64)) (resultErr error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := util.GetHTTPClient(ctx).Do(request)
 	if err != nil {
 		return err
 	}
@@ -412,7 +446,15 @@ func downloadPaddleModelFile(ctx context.Context, url string, destination string
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() {
+		closeErr := file.Close()
+		if resultErr == nil {
+			resultErr = closeErr
+		}
+		if resultErr != nil {
+			_ = os.Remove(destination)
+		}
+	}()
 
 	hasher := sha256.New()
 	buffer := make([]byte, paddleModelDownloadBufferLen)
@@ -477,6 +519,21 @@ func writePaddleCharacterDictionary(configPath string, dictionaryPath string) er
 // Recognize runs the selected PP-OCRv6 small model and returns line-level
 // text with the quadrilateral bounds supplied by the detector.
 func (m *PaddleModelManager) Recognize(ctx context.Context, imagePath string) (Result, error) {
+	if testing.Testing() {
+		return m.recognizeDirect(ctx, imagePath)
+	}
+	return m.recognizeViaHelper(ctx, imagePath)
+}
+
+func (m *PaddleModelManager) recognizeDirect(ctx context.Context, imagePath string) (Result, error) {
+	m.runMu.Lock()
+	defer func() {
+		if len(m.workflowConsumers) == 0 {
+			m.closeDirect(ctx)
+		}
+		m.runMu.Unlock()
+	}()
+
 	if err := m.ensureWorkflow(ctx); err != nil {
 		return Result{}, err
 	}
@@ -491,9 +548,8 @@ func (m *PaddleModelManager) Recognize(ctx context.Context, imagePath string) (R
 		return Result{}, fmt.Errorf("decode OCR image: %w", err)
 	}
 
-	m.runMu.Lock()
 	results, err := m.workflow.RunOCR(convertRGBToBGR(decoded))
-	m.runMu.Unlock()
+	m.finishWorkflowMemoryMeasurement()
 	if err != nil {
 		return Result{}, fmt.Errorf("PaddleOCR recognition: %w", err)
 	}
@@ -516,6 +572,48 @@ func (m *PaddleModelManager) Recognize(ctx context.Context, imagePath string) (R
 	return ocrResult, nil
 }
 
+// setWorkflowConsumer updates one configured owner and closes the workflow when none remain.
+func (m *PaddleModelManager) setWorkflowConsumer(ctx context.Context, consumer string, needed bool) {
+	m.runMu.Lock()
+	defer m.runMu.Unlock()
+	if m.workflowConsumers == nil {
+		m.workflowConsumers = map[string]struct{}{}
+	}
+	if needed {
+		m.workflowConsumers[consumer] = struct{}{}
+		return
+	}
+	delete(m.workflowConsumers, consumer)
+	if len(m.workflowConsumers) == 0 {
+		m.closeDirect(ctx)
+	}
+}
+
+// closeDirect releases native sessions or their remote owner while runMu excludes inference.
+func (m *PaddleModelManager) closeDirect(ctx context.Context) {
+	m.stopHelperLocked()
+	m.engineMu.Lock()
+	workflow := m.workflow
+	m.workflow = nil
+	m.workflowMemoryBaseline = 0
+	m.workflowMemoryBaselineValid = false
+	m.workflowMemoryEstimate = 0
+	m.workflowMemoryMeasured = false
+	m.engineMu.Unlock()
+
+	if workflow == nil {
+		return
+	}
+	closeErr := workflow.Close()
+	if closeErr != nil {
+		util.GetLogger().Warn(ctx, "failed to close PaddleOCR workflow: "+diagnostic.ErrorKind(closeErr))
+	} else if ort.IsInitialized() {
+		if err := ort.DestroyEnvironment(); err != nil {
+			util.GetLogger().Warn(ctx, "failed to release PaddleOCR ONNX Runtime: "+diagnostic.ErrorKind(err))
+		}
+	}
+}
+
 // ensureWorkflow initializes the process-wide PaddleOCR workflow on first use.
 func (m *PaddleModelManager) ensureWorkflow(ctx context.Context) error {
 	m.engineMu.Lock()
@@ -523,6 +621,7 @@ func (m *PaddleModelManager) ensureWorkflow(ctx context.Context) error {
 	if m.workflow != nil {
 		return nil
 	}
+	m.workflowMemoryBaseline, m.workflowMemoryBaselineValid = currentNonGoResidentBytes()
 	if err := verifyPaddleModelFiles(m.modelDir); err != nil {
 		return fmt.Errorf("PaddleOCR model is not ready: %w", err)
 	}
@@ -558,6 +657,38 @@ func (m *PaddleModelManager) ensureWorkflow(ctx context.Context) error {
 	}
 	m.workflow = workflow
 	return nil
+}
+
+// finishWorkflowMemoryMeasurement records one complete initialization-and-inference delta.
+func (m *PaddleModelManager) finishWorkflowMemoryMeasurement() {
+	m.engineMu.Lock()
+	defer m.engineMu.Unlock()
+	if m.workflowMemoryMeasured || !m.workflowMemoryBaselineValid {
+		return
+	}
+	current, ok := currentNonGoResidentBytes()
+	if !ok {
+		return
+	}
+	m.workflowMemoryMeasured = true
+	if current > m.workflowMemoryBaseline {
+		m.workflowMemoryEstimate = current - m.workflowMemoryBaseline
+	}
+}
+
+// currentNonGoResidentBytes removes Go's retained estimate from the platform process metric.
+func currentNonGoResidentBytes() (uint64, bool) {
+	processBytes, err := processmemory.GetProcessMemoryBytes(os.Getpid())
+	if err != nil {
+		return 0, false
+	}
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	goRetained := stats.Sys - stats.HeapReleased
+	if goRetained >= processBytes {
+		return 0, false
+	}
+	return processBytes - goRetained, true
 }
 
 type paddleConfigSource struct {

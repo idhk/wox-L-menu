@@ -3,14 +3,21 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
+	"strings"
 	"wox/common"
+	"wox/common/icons"
 	"wox/database"
 	"wox/i18n"
+	"wox/network"
 	"wox/setting"
 	"wox/updater"
 	"wox/util"
+	"wox/util/diagnostic"
+	"wox/util/hotkey"
 	"wox/util/permission"
+	"wox/util/shell"
 )
 
 type DoctorCheckType string
@@ -21,6 +28,8 @@ const (
 	DoctorCheckDatabase               DoctorCheckType = "database"
 	DoctorCheckTriggerKeywordConflict DoctorCheckType = "triggerKeywordConflict"
 	DoctorCheckGnomeTrayIndicator     DoctorCheckType = "gnomeTrayIndicator"
+	DoctorCheckGnomeExtension         DoctorCheckType = "gnomeExtension"
+	DoctorCheckWaylandLayerShell      DoctorCheckType = "waylandLayerShell"
 	DoctorCheckWaylandDesktopLaunch   DoctorCheckType = "waylandDesktopLaunch"
 	DoctorCheckLinuxInputGroup        DoctorCheckType = "linuxInputGroup"
 	DoctorCheckLinuxUinputGroup       DoctorCheckType = "linuxUinputGroup"
@@ -46,6 +55,7 @@ type DoctorCheckResult struct {
 	Ignored                bool
 	Description            string
 	ActionName             string
+	ActionIconName         string                                                 `json:"-"`
 	Action                 func(ctx context.Context, actionContext ActionContext) `json:"-"`
 	PreventHideAfterAction bool
 }
@@ -61,13 +71,26 @@ func RunDoctorChecks(ctx context.Context) []DoctorCheckResult {
 	if util.IsMacOS() {
 		permissionStatus, err := permission.ProbeMacOSPermissionStatus(ctx)
 		if err != nil {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to run isolated macOS permission probe for Doctor: %s", err.Error()))
+			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to run isolated macOS permission probe for Doctor: %s", diagnostic.ErrorKind(err)))
 			permissionStatus = permission.GetMacOSPermissionStatusDirect(ctx)
 		}
-		results = append(results, checkAccessibilityPermission(ctx, permissionStatus.Accessibility == permission.MacOSPermissionGranted))
+		hasAccessibility := permissionStatus.Accessibility == permission.MacOSPermissionGranted
+		results = append(results, checkAccessibilityPermission(
+			hasAccessibility, hotkey.HasRegisteredCapsLockCombos(), permission.MacOSUsesDeviceControlAndDataAccess(),
+		))
+	}
+	if result, ok := checkGnomeExtension(ctx); ok {
+		results = append(results, result)
 	}
 	if result, ok := checkGnomeTrayIndicator(ctx); ok {
 		results = append(results, result)
+	}
+	if diagnostic.LayerShellLoadFailed.Load() {
+		results = append(results, DoctorCheckResult{
+			Name:        "i18n:plugin_doctor_wayland_layer_shell",
+			Type:        DoctorCheckWaylandLayerShell,
+			Description: "i18n:plugin_doctor_wayland_layer_shell_missing",
+		})
 	}
 	if result, ok := checkWaylandDesktopLaunch(ctx); ok {
 		results = append(results, result)
@@ -135,6 +158,7 @@ func checkTriggerKeywordConflicts(ctx context.Context) DoctorCheckResult {
 		Passed:                 false,
 		Description:            description,
 		ActionName:             "i18n:plugin_doctor_trigger_keyword_conflict_action",
+		ActionIconName:         icons.ActionSettings,
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext ActionContext) {
 			GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{
@@ -146,9 +170,8 @@ func checkTriggerKeywordConflicts(ctx context.Context) DoctorCheckResult {
 }
 
 func translateDoctorCheckResult(ctx context.Context, result DoctorCheckResult) DoctorCheckResult {
-	// Bug fix: doctor checks are consumed by both plugin query results and the /doctor/check API.
-	// The query-result path can resolve i18n keys later, but the toolbar renders API descriptions
-	// directly, so normalize every user-visible doctor field before returning the shared result.
+	// The query can resolve i18n keys later, but the toolbar also reads these
+	// descriptions directly from the check results.
 	result.Name = translateDoctorCheckText(ctx, result.Name)
 	result.Description = translateDoctorCheckText(ctx, result.Description)
 	result.ActionName = translateDoctorCheckText(ctx, result.ActionName)
@@ -164,6 +187,29 @@ func translateDoctorCheckText(ctx context.Context, text string) string {
 }
 
 func checkWoxVersion(ctx context.Context) DoctorCheckResult {
+	if command := updater.ManagedUpdateCommand(); command != "" {
+		return DoctorCheckResult{
+			Name:        "i18n:plugin_doctor_version",
+			Type:        DoctorCheckUpdate,
+			Passed:      true,
+			Description: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_update_homebrew_instructions"), command),
+		}
+	}
+	if network.IsOffline() {
+		return DoctorCheckResult{
+			Name:                   "i18n:plugin_doctor_version",
+			Type:                   DoctorCheckUpdate,
+			Passed:                 true,
+			Severity:               DoctorCheckSeverityWarning,
+			Description:            i18n.GetI18nManager().TranslateWox(ctx, "ui_offline_paused"),
+			ActionName:             "i18n:ui_offline_open_settings",
+			ActionIconName:         icons.ActionSettings,
+			PreventHideAfterAction: true,
+			Action: func(ctx context.Context, actionContext ActionContext) {
+				GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/privacy"})
+			},
+		}
+	}
 	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
 	if woxSetting != nil && !woxSetting.EnableAutoUpdate.Get() {
 		return DoctorCheckResult{
@@ -178,20 +224,37 @@ func checkWoxVersion(ctx context.Context) DoctorCheckResult {
 		}
 	}
 
-	updateInfo := updater.GetUpdateInfo()
+	return doctorCheckResultForUpdateInfo(ctx, updater.GetUpdateInfo())
+}
+
+// doctorCheckResultForUpdateInfo converts updater state into a Doctor check result.
+// Transient manifest fetch errors stay visible as warnings in Doctor without blocking the launcher toolbar.
+func doctorCheckResultForUpdateInfo(ctx context.Context, updateInfo updater.UpdateInfo) DoctorCheckResult {
 	if updateInfo.Status == updater.UpdateStatusError || updateInfo.UpdateError != nil {
 		description := i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_version_update_error")
 		if updateInfo.UpdateError != nil {
 			description = updateInfo.UpdateError.Error()
 		}
+		passed := false
+		severity := DoctorCheckSeverityDefault
+		if updateInfo.ManifestFetchFailed {
+			passed = true
+			severity = DoctorCheckSeverityWarning
+		}
 
 		return DoctorCheckResult{
-			Name:        i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_version"),
-			Type:        DoctorCheckUpdate,
-			Passed:      false,
-			Description: description,
-			ActionName:  "",
+			Name:                   i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_version"),
+			Type:                   DoctorCheckUpdate,
+			Passed:                 passed,
+			Severity:               severity,
+			Description:            description,
+			ActionName:             i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_doctor_go_to_update"),
+			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext ActionContext) {
+				GetPluginManager().GetUI().ChangeQuery(ctx, common.PlainQuery{
+					QueryType: QueryTypeInput,
+					QueryText: "update ",
+				})
 			},
 		}
 	}
@@ -224,14 +287,31 @@ func checkWoxVersion(ctx context.Context) DoctorCheckResult {
 	}
 }
 
-func checkAccessibilityPermission(ctx context.Context, hasPermission bool) DoctorCheckResult {
+// checkAccessibilityPermission describes the shortcut failure when a Caps Lock binding depends on this permission.
+func checkAccessibilityPermission(hasPermission, hasCapsLockCombos, usesCombinedSetting bool) DoctorCheckResult {
+	name := "i18n:plugin_doctor_accessibility"
+	grantedDescription := "i18n:plugin_doctor_accessibility_granted"
+	if usesCombinedSetting {
+		name = "i18n:plugin_doctor_device_control_and_data_access"
+		grantedDescription = "i18n:plugin_doctor_device_control_and_data_access_granted"
+	}
+
 	if !hasPermission {
+		description := "i18n:plugin_doctor_accessibility_required"
+		if hasCapsLockCombos {
+			description = "i18n:ui_hotkey_caps_lock_permission_required"
+		}
+		actionName := "i18n:plugin_doctor_accessibility_open_settings"
+		if hasCapsLockCombos || usesCombinedSetting {
+			actionName = "i18n:plugin_sys_open_system_settings"
+		}
 		return DoctorCheckResult{
-			Name:        "i18n:plugin_doctor_accessibility",
-			Type:        DoctorCheckAccessibility,
-			Passed:      false,
-			Description: "i18n:plugin_doctor_accessibility_required",
-			ActionName:  "i18n:plugin_doctor_accessibility_open_settings",
+			Name:           name,
+			Type:           DoctorCheckAccessibility,
+			Passed:         false,
+			Description:    description,
+			ActionName:     actionName,
+			ActionIconName: icons.ActionSettings,
 			Action: func(ctx context.Context, actionContext ActionContext) {
 				GetPluginManager().GetUI().OpenMacOSPermissionFlow(ctx, string(permission.MacOSPermissionAccessibility))
 			},
@@ -239,10 +319,10 @@ func checkAccessibilityPermission(ctx context.Context, hasPermission bool) Docto
 	}
 
 	return DoctorCheckResult{
-		Name:        "i18n:plugin_doctor_accessibility",
+		Name:        name,
 		Type:        DoctorCheckAccessibility,
 		Passed:      hasPermission,
-		Description: "i18n:plugin_doctor_accessibility_granted",
+		Description: grantedDescription,
 		ActionName:  "",
 		Action: func(ctx context.Context, actionContext ActionContext) {
 		},
@@ -272,38 +352,52 @@ func checkDatabaseHealth(ctx context.Context) DoctorCheckResult {
 	}
 
 	actionName := ""
+	actionIcon := icons.ActionOpenContainingFolder
 	action := func(ctx context.Context, actionContext ActionContext) {}
+	if event, _ := database.LatestRecovery(util.GetLocation().GetBackupDirectory()); passed && event.Timestamp > 0 {
+		desc = databaseRecoverySummary(ctx, event)
+		actionName = "i18n:ui_toolbar_show_recovered_file"
+		action = func(ctx context.Context, _ ActionContext) {
+			notice := DatabaseRecoveryToast(ctx, event)
+			notice.Action.Action(ctx)
+		}
+		if event.Mode == database.RecoveryEmpty {
+			actionName = "i18n:plugin_doctor_database_open_cloud"
+			actionIcon = icons.ActionSettings
+		}
+	}
 	if !passed {
 		actionName = "i18n:plugin_doctor_database_repair_action"
+		actionIcon = icons.ActionExecute
 		action = func(ctx context.Context, actionContext ActionContext) {
-			GetPluginManager().GetUI().Notify(ctx, common.NotifyMsg{
+			GetPluginManager().GetUI().ShowToast(ctx, common.ToastMsg{
 				Text:           i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_database_repair_start"),
-				Icon:           common.PluginDoctorIcon.String(),
+				Icon:           icons.Get(icons.PluginDoctor).String(),
 				DisplaySeconds: 6,
 			})
 
 			result, err := database.RecoverDatabase(ctx)
 			if err != nil {
-				util.GetLogger().Error(ctx, fmt.Sprintf("database repair failed: %v", err))
+				util.GetLogger().Error(ctx, fmt.Sprintf("database repair failed: %s", diagnostic.ErrorKind(err)))
 				if result.RecoveredPath != "" && !result.Swapped {
 					msg := fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_database_repair_manual"), result.RecoveredPath)
-					GetPluginManager().GetUI().Notify(ctx, common.NotifyMsg{Text: msg, Icon: common.PluginDoctorIcon.String(), DisplaySeconds: 6})
+					GetPluginManager().GetUI().ShowToast(ctx, databaseRecoveryManualNotify(msg, result.RecoveredPath))
 					return
 				}
 				msg := i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_database_repair_failed")
-				GetPluginManager().GetUI().Notify(ctx, common.NotifyMsg{Text: msg, Icon: common.PluginDoctorIcon.String(), DisplaySeconds: 6})
+				GetPluginManager().GetUI().ShowToast(ctx, common.ToastMsg{Text: msg, Icon: icons.Get(icons.PluginDoctor).String(), DisplaySeconds: 6})
 				GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/data"})
 				return
 			}
 
 			if result.Swapped {
 				msg := i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_database_repair_success")
-				GetPluginManager().GetUI().Notify(ctx, common.NotifyMsg{Text: msg, Icon: common.PluginDoctorIcon.String(), DisplaySeconds: 6})
+				GetPluginManager().GetUI().ShowToast(ctx, common.ToastMsg{Text: msg, Icon: icons.Get(icons.PluginDoctor).String(), DisplaySeconds: 6})
 				return
 			}
 
 			msg := fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_doctor_database_repair_manual"), result.RecoveredPath)
-			GetPluginManager().GetUI().Notify(ctx, common.NotifyMsg{Text: msg, Icon: common.PluginDoctorIcon.String(), DisplaySeconds: 6})
+			GetPluginManager().GetUI().ShowToast(ctx, databaseRecoveryManualNotify(msg, result.RecoveredPath))
 		}
 	}
 
@@ -313,7 +407,45 @@ func checkDatabaseHealth(ctx context.Context) DoctorCheckResult {
 		Passed:                 passed,
 		Description:            desc,
 		ActionName:             actionName,
+		ActionIconName:         actionIcon,
 		PreventHideAfterAction: !passed,
 		Action:                 action,
 	}
+}
+
+// DatabaseRecoveryToast keeps paths local and offers the appropriate recovery entry point.
+func DatabaseRecoveryToast(ctx context.Context, event database.RecoveryEvent) common.ToastMsg {
+	notice := databaseRecoveryManualNotify(databaseRecoverySummary(ctx, event), filepath.Join(event.QuarantineDir, database.FileName))
+	notice.DisplaySeconds = 10
+	if event.Mode == database.RecoveryEmpty {
+		notice.Action = &common.ToastAction{Name: "i18n:plugin_doctor_database_open_cloud", Action: func(ctx context.Context) {
+			GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/cloud"})
+		}}
+	}
+	return notice
+}
+
+func databaseRecoverySummary(ctx context.Context, event database.RecoveryEvent) string {
+	translate := i18n.GetI18nManager().TranslateWox
+	switch event.Mode {
+	case database.RecoveryBackup:
+		return fmt.Sprintf(translate(ctx, "plugin_doctor_database_recovered_backup"), util.FormatTimestamp(event.BackupTime), event.QuarantineDir)
+	case database.RecoveryEmpty:
+		return fmt.Sprintf(translate(ctx, "plugin_doctor_database_recovered_empty"), event.QuarantineDir)
+	default:
+		return fmt.Sprintf(translate(ctx, "plugin_doctor_database_recovered_salvage"), event.SalvagedRows, event.QuarantineDir)
+	}
+}
+
+// databaseRecoveryManualNotify lets the user locate a recovered database without replacing it automatically.
+func databaseRecoveryManualNotify(message, path string) common.ToastMsg {
+	notice := common.ToastMsg{Text: message, Icon: icons.Get(icons.PluginDoctor).String(), DisplaySeconds: 6}
+	if strings.TrimSpace(path) != "" {
+		notice.Action = &common.ToastAction{Name: "i18n:ui_toolbar_show_recovered_file", Action: func(ctx context.Context) {
+			if err := shell.OpenFileInFolder(path); err != nil {
+				util.GetLogger().Error(ctx, "open recovered database folder: "+diagnostic.ErrorKind(err))
+			}
+		}}
+	}
+	return notice
 }

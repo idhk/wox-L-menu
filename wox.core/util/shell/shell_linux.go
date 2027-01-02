@@ -8,16 +8,20 @@ import (
 	"wox/util"
 )
 
-func Open(path string) error {
+func openSystem(path string) error {
 	cmd := exec.Command("xdg-open", path)
 	cmd.Dir = getWorkingDirectory(path)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	reapCommand(cmd)
+	return nil
 }
 
 func Run(name string, arg ...string) (*exec.Cmd, error) {
 	cmd := BuildCommand(name, nil, arg...)
-	cmd.Stdout = util.GetLogger().GetWriter()
-	cmd.Stderr = util.GetLogger().GetWriter()
+	cmd.Stdout = util.GetLogger().ExternalOutputWriter()
+	cmd.Stderr = util.GetLogger().ExternalOutputWriter()
 	cmd.Dir = getWorkingDirectory(name)
 	cmdErr := cmd.Start()
 	if cmdErr != nil {
@@ -33,8 +37,8 @@ func RunWithEnv(name string, envs []string, arg ...string) (*exec.Cmd, error) {
 	}
 
 	cmd := BuildCommand(name, envs, arg...)
-	cmd.Stdout = util.GetLogger().GetWriter()
-	cmd.Stderr = util.GetLogger().GetWriter()
+	cmd.Stdout = util.GetLogger().ExternalOutputWriter()
+	cmd.Stderr = util.GetLogger().ExternalOutputWriter()
 	// Set working directory: use file's directory if name is a file path, otherwise use user home directory
 	cmd.Dir = getWorkingDirectory(name)
 	cmdErr := cmd.Start()
@@ -55,7 +59,7 @@ func RunElevated(file string, parameters string, directory string) (WaitFunc, er
 	return nil, fmt.Errorf("elevated execution is only supported on Windows")
 }
 
-func OpenFileInFolder(path string) error {
+func revealSystem(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -70,7 +74,12 @@ func OpenFileInFolder(path string) error {
 		targetPath = filepath.Dir(path)
 	}
 
-	return exec.Command("xdg-open", targetPath).Start()
+	cmd := exec.Command("xdg-open", targetPath)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	reapCommand(cmd)
+	return nil
 }
 
 // HideWindowCmd is a no-op on Linux as there's no console window to hide

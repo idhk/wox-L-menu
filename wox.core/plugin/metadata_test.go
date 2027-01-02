@@ -1,7 +1,11 @@
 package plugin
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"testing"
+	"wox/common"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,6 +76,33 @@ func TestGetFeatureParamsForDebounceParsesJSONNumbers(t *testing.T) {
 	assert.Equal(t, 200, params.IntervalMs)
 }
 
+// TestValidateDebounce rejects malformed scoped settings without requiring the plugin-wide feature.
+func TestValidateDebounce(t *testing.T) {
+	for _, test := range []struct {
+		payload string
+		valid   bool
+	}{
+		{`{}`, true},
+		{`{"TriggerDebounceMs":{"web":500,"fast":0},"Commands":[{"Command":"run","DebounceMs":0}]}`, true},
+		{`{"Commands":[{"Command":"run","DebounceMs":null}]}`, true},
+		{`{"TriggerDebounceMs":{"web":-1}}`, false},
+		{`{"TriggerDebounceMs":{"*":100}}`, false},
+		{`{"TriggerDebounceMs":{"two words":100}}`, false},
+		{`{"TriggerDebounceMs":{"web":1.5}}`, false},
+		{`{"Commands":[{"Command":"run","DebounceMs":-1}]}`, false},
+		{`{"Commands":[{"Command":"run","DebounceMs":1.5}]}`, false},
+	} {
+		var metadata Metadata
+		err := json.Unmarshal([]byte(test.payload), &metadata)
+		if err == nil {
+			err = metadata.ValidateDebounce()
+		}
+		if (err == nil) != test.valid {
+			t.Fatalf("%s: err=%v", test.payload, err)
+		}
+	}
+}
+
 func TestGetFeatureParamsForQueryEnvParsesFolderOnlyRequirement(t *testing.T) {
 	metadata := Metadata{
 		Features: []MetadataFeature{
@@ -102,6 +133,19 @@ func TestValidateGlancesRejectsDuplicateIds(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "duplicate glance id")
+}
+
+func TestMetadataTranslateCachesOnlyTranslatedText(t *testing.T) {
+	metadata := Metadata{I18n: map[string]map[string]string{"en_US": {"plugin_name": "Notes"}}}
+	ctx := context.Background()
+
+	assert.Equal(t, "Notes", metadata.translate(ctx, "i18n:plugin_name"))
+	for index := 0; index < 50; index++ {
+		dynamic := fmt.Sprintf("%d MB", index)
+		assert.Equal(t, dynamic, metadata.translate(ctx, common.I18nString(dynamic)))
+	}
+
+	assert.Equal(t, 1, metadata.translateCache.Len(), "dynamic untranslated text must not accumulate in the cache")
 }
 
 func TestValidateGlancesAcceptsPluginLocalIds(t *testing.T) {

@@ -3,119 +3,201 @@ package modules
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"math"
+	"math/big"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
-	"wox/plugin"
-	"wox/plugin/system/converter/core"
+	"wox/network"
 	"wox/util"
+	"wox/util/diagnostic"
 
-	"github.com/PuerkitoBio/goquery"
-	"github.com/shopspring/decimal"
+	"golang.org/x/net/html"
 )
 
 type CurrencyModule struct {
-	*regexBaseModule
 	rates         *util.HashMap[string, float64]
+	snapshotMu    sync.RWMutex
 	rateUpdatedAt atomic.Int64
 }
 
-var supportedCurrencyCodes = []string{
-	"usd", "eur", "gbp", "jpy", "cny", "aud", "cad",
-	"hkd", "sgd", "chf", "nzd", "sek", "nok", "dkk",
-	"pln", "czk", "huf", "ron", "bgn", "isk", "try",
-	"inr", "krw", "mxn", "brl", "zar", "thb", "myr",
-	"idr", "ils", "php",
+// defaultCurrencyRates is the fiat allowlist and offline fallback, quoted as units
+// per USD. New entries use the 2026-10-03 Currency API snapshot. It covers the
+// circulating ISO 4217 currencies available in that feed; funds, metals, and
+// crypto are excluded. BGN remains registered for existing queries.
+var defaultCurrencyRates = map[string]float64{
+	"AED": 3.6725,
+	"AFN": 64.45639444,
+	"ALL": 81.68598718,
+	"AMD": 362.49696104,
+	"AOA": 918.21835868,
+	"ARS": 1522.21036116,
+	"AUD": 1.52,
+	"AWG": 1.79,
+	"AZN": 1.70000081,
+	"BAM": 1.73800154,
+	"BBD": 2,
+	"BDT": 122.92463913,
+	"BGN": 1.8,
+	"BHD": 0.376,
+	"BIF": 2997.75742065,
+	"BMD": 1,
+	"BND": 1.27936025,
+	"BOB": 11.95448871,
+	"BRL": 5.0,
+	"BSD": 1,
+	"BTN": 96.18688524,
+	"BWP": 14.17293222,
+	"BYN": 3.01311953,
+	"BZD": 2.01437225,
+	"CAD": 1.36,
+	"CDF": 2296.56,
+	"CHF": 0.88,
+	"CLP": 990.17293844,
+	"CNY": 7.2,
+	"COP": 3271.03599926,
+	"CRC": 458.14403338,
+	"CUP": 24.00822304,
+	"CVE": 97.98879727,
+	"CZK": 23.0,
+	"DJF": 178.28952,
+	"DKK": 6.85,
+	"DOP": 59.98680996,
+	"DZD": 133.99726837,
+	"EGP": 52.22,
+	"ERN": 15,
+	"ETB": 161.00075764,
+	"EUR": 0.92,
+	"FJD": 2.26390904,
+	"FKP": 0.75533999,
+	"GBP": 0.79,
+	"GEL": 2.60140097,
+	"GHS": 11.73506829,
+	"GIP": 0.75533999,
+	"GMD": 73.46796927,
+	"GNF": 8745.8442211,
+	"GTQ": 7.64151504,
+	"GYD": 208.87720187,
+	"HKD": 7.82,
+	"HNL": 26.92430836,
+	"HTG": 130.93958012,
+	"HUF": 360.0,
+	"IDR": 15600.0,
+	"ILS": 3.7,
+	"INR": 83.0,
+	"IQD": 1310.47936967,
+	"IRR": 1747474.87834207,
+	"ISK": 140.0,
+	"JMD": 158.29928012,
+	"JOD": 0.709,
+	"JPY": 150.0,
+	"KES": 128.50616091,
+	"KGS": 87.45541528,
+	"KHR": 4055.05461866,
+	"KMF": 437.17537062,
+	"KPW": 900.48232116,
+	"KRW": 1350.0,
+	"KWD": 0.309,
+	"KYD": 0.83219962,
+	"KZT": 448.36878322,
+	"LAK": 22546.45253105,
+	"LBP": 90043.54103005,
+	"LKR": 330.61722673,
+	"LRD": 171.33637683,
+	"LSL": 16.64673909,
+	"LYD": 6.39995241,
+	"MAD": 9.93526897,
+	"MDL": 17.80731155,
+	"MGA": 4426.08840084,
+	"MKD": 54.60664593,
+	"MMK": 2100.78315534,
+	"MNT": 3597.06716958,
+	"MOP": 8.08219416,
+	"MRU": 40.07836951,
+	"MUR": 48.12862858,
+	"MVR": 15.45736307,
+	"MWK": 1736.42004856,
+	"MXN": 17.0,
+	"MYR": 4.7,
+	"MZN": 63.83045317,
+	"NAD": 16.64673909,
+	"NGN": 1330.5021385,
+	"NIO": 36.65519515,
+	"NOK": 10.8,
+	"NPR": 153.97115654,
+	"NZD": 1.65,
+	"OMR": 0.38399587,
+	"PAB": 1,
+	"PEN": 3.43405515,
+	"PGK": 4.41865972,
+	"PHP": 56.0,
+	"PKR": 276.65545745,
+	"PLN": 4.0,
+	"PYG": 5856.05149084,
+	"QAR": 3.64,
+	"RON": 4.6,
+	"RSD": 104.33620221,
+	"RUB": 83.67816657,
+	"RWF": 1474.4635649,
+	"SAR": 3.75,
+	"SBD": 8.07561826,
+	"SCR": 13.69664553,
+	"SDG": 600.2056294,
+	"SEK": 10.5,
+	"SGD": 1.34,
+	"SHP": 0.75533999,
+	"SLE": 23.0565525,
+	"SOS": 570.49738707,
+	"SRD": 37.76216782,
+	"SSP": 5712.59152749,
+	"STN": 22.21947614,
+	"SVC": 8.75,
+	"SYP": 13008.96358905,
+	"SZL": 16.64673909,
+	"THB": 36.0,
+	"TJS": 9.21439386,
+	"TMT": 3.49571986,
+	"TND": 2.9939329,
+	"TOP": 2.40245467,
+	"TRY": 32.0,
+	"TTD": 6.7785177,
+	"TWD": 31.82188553,
+	"TZS": 2635.45091593,
+	"UAH": 44.96739468,
+	"UGX": 3992.99711488,
+	"USD": 1.0,
+	"UYU": 40.28565824,
+	"UZS": 11818.02055136,
+	"VED": 865.51774908,
+	"VES": 865.51774908,
+	"VND": 26002.63646348,
+	"VUV": 119.62299348,
+	"WST": 2.78859075,
+	"XAF": 582.90049416,
+	"XCD": 2.70247843,
+	"XCG": 1.79938342,
+	"XOF": 582.90049416,
+	"XPF": 106.04129771,
+	"YER": 236.39642372,
+	"ZAR": 18.5,
+	"ZMW": 19.63923759,
+	"ZWG": 26.77164445,
 }
 
-// Use one supported-currency pattern for tokenizer and handlers. The previous
-// duplicated regex fragments made it easy to add a rate without making the
-// query parseable, so this shared pattern keeps both stages in sync.
-var supportedCurrencyPattern = `(?i)(` + strings.Join(supportedCurrencyCodes, "|") + `)`
-
-func NewCurrencyModule(ctx context.Context, api plugin.API) *CurrencyModule {
+// NewCurrencyModule initializes offline rates without starting network access.
+func NewCurrencyModule() *CurrencyModule {
 	m := &CurrencyModule{
 		rates: util.NewHashMap[string, float64](),
 	}
-
-	// Keep offline fallback rates aligned with the tokenizer-supported currency list.
-	// The old hard-coded seven-currency list rejected common queries such as
-	// "10000hkd in cny" before the converter could calculate anything. These
-	// approximate USD-based rates let common currencies work until HKAB/ECB sync
-	// replaces them with live data.
-	defaultRates := map[string]float64{
-		"USD": 1.0,     // Base currency
-		"EUR": 0.92,    // Approximate
-		"GBP": 0.79,    // Approximate
-		"JPY": 150.0,   // Approximate
-		"CNY": 7.2,     // Approximate
-		"AUD": 1.52,    // Approximate
-		"CAD": 1.36,    // Approximate
-		"HKD": 7.82,    // Approximate
-		"SGD": 1.34,    // Approximate
-		"CHF": 0.88,    // Approximate
-		"NZD": 1.65,    // Approximate
-		"SEK": 10.5,    // Approximate
-		"NOK": 10.8,    // Approximate
-		"DKK": 6.85,    // Approximate
-		"PLN": 4.0,     // Approximate
-		"CZK": 23.0,    // Approximate
-		"HUF": 360.0,   // Approximate
-		"RON": 4.6,     // Approximate
-		"BGN": 1.8,     // Approximate
-		"ISK": 140.0,   // Approximate
-		"TRY": 32.0,    // Approximate
-		"INR": 83.0,    // Approximate
-		"KRW": 1350.0,  // Approximate
-		"MXN": 17.0,    // Approximate
-		"BRL": 5.0,     // Approximate
-		"ZAR": 18.5,    // Approximate
-		"THB": 36.0,    // Approximate
-		"MYR": 4.7,     // Approximate
-		"IDR": 15600.0, // Approximate
-		"ILS": 3.7,     // Approximate
-		"PHP": 56.0,    // Approximate
-	}
-	for currency, rate := range defaultRates {
+	for currency, rate := range defaultCurrencyRates {
 		m.rates.Store(currency, rate)
 	}
-
-	const (
-		numberPattern = `([0-9]+(?:\.[0-9]+)?)`
-	)
-
-	// Initialize pattern handlers with atomic patterns
-	handlers := []*patternHandler{
-		{
-			Pattern:     numberPattern + `\s*` + supportedCurrencyPattern,
-			Priority:    1000,
-			Description: "Handle currency amount (e.g., 10 USD)",
-			Handler:     m.handleSingleCurrency,
-		},
-		{
-			Pattern:     `in\s+` + supportedCurrencyPattern,
-			Priority:    900,
-			Description: "Handle 'in' conversion format (e.g., in EUR)",
-			Handler:     m.handleInConversion,
-		},
-		{
-			Pattern:     `to\s+` + supportedCurrencyPattern,
-			Priority:    800,
-			Description: "Handle 'to' conversion format (e.g., to EUR)",
-			Handler:     m.handleToConversion,
-		},
-		{
-			Pattern:     `=\s*\?\s*` + supportedCurrencyPattern,
-			Priority:    700,
-			Description: "Handle '=?' conversion format (e.g., =?EUR)",
-			Handler:     m.handleToConversion,
-		},
-	}
-
-	m.regexBaseModule = NewRegexBaseModule(api, "currency", handlers)
 	return m
 }
 
@@ -126,20 +208,32 @@ type exchangeRateSource struct {
 	parse func(context.Context) (map[string]float64, error)
 }
 
+// StartExchangeRateSyncSchedule refreshes rates until the plugin lifecycle ends.
 func (m *CurrencyModule) StartExchangeRateSyncSchedule(ctx context.Context) {
 	util.Go(ctx, "currency_exchange_rate_sync", func() {
 		// Try named data sources so successful refreshes can be surfaced in the
 		// result tail. Previously users could see a converted value without any
 		// signal that live rates had actually refreshed.
+		// HKAB and ECB do not cover all supported fiat currencies.
+		// Try the broader daily feed and its independent mirror before them.
 		sources := []exchangeRateSource{
+			{name: "Currency API (jsDelivr)", parse: func(ctx context.Context) (map[string]float64, error) {
+				return m.parseExchangeRateFromCurrencyAPI(ctx, "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json")
+			}},
+			{name: "Currency API (Cloudflare)", parse: func(ctx context.Context) (map[string]float64, error) {
+				return m.parseExchangeRateFromCurrencyAPI(ctx, "https://latest.currency-api.pages.dev/v1/currencies/usd.json")
+			}},
 			{name: "HKAB", parse: m.parseExchangeRateFromHKAB},
 			{name: "ECB", parse: m.parseExchangeRateFromECB},
 		}
 
 		for _, source := range sources {
+			if network.IsOffline() {
+				break
+			}
 			rates, err := source.parse(ctx)
 			if err != nil {
-				util.GetLogger().Warn(ctx, fmt.Sprintf("Failed to update rates from %s: %s", source.name, err.Error()))
+				util.GetLogger().Warn(ctx, fmt.Sprintf("Failed to update rates from %s: %s", source.name, diagnostic.ErrorKind(err)))
 				continue
 			}
 			if len(rates) == 0 {
@@ -155,8 +249,18 @@ func (m *CurrencyModule) StartExchangeRateSyncSchedule(ctx context.Context) {
 			break
 		}
 
-		for range time.NewTicker(1 * time.Hour).C {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 			for _, source := range sources {
+				if network.IsOffline() {
+					break
+				}
 				rates, err := source.parse(ctx)
 				if err != nil {
 					util.GetLogger().Warn(ctx, fmt.Sprintf("Failed to update rates from %s: %s", source.name, err.Error()))
@@ -179,6 +283,8 @@ func (m *CurrencyModule) StartExchangeRateSyncSchedule(ctx context.Context) {
 }
 
 func (m *CurrencyModule) applyLiveRates(rates map[string]float64) {
+	m.snapshotMu.Lock()
+	defer m.snapshotMu.Unlock()
 	// Record the refresh timestamp only after rates are stored. That keeps the UI
 	// tail tied to data the converter can actually use, instead of showing a
 	// misleading "fresh" marker for a failed refresh attempt.
@@ -204,243 +310,86 @@ func (m *CurrencyModule) LastRateUpdatedAt() int64 {
 	return m.rateUpdatedAt.Load()
 }
 
-func (m *CurrencyModule) Convert(ctx context.Context, value core.Result, toUnit core.Unit) (core.Result, error) {
-	fromCurrency := value.Unit.Name
-	toCurrency := toUnit.Name
-
-	// Check if currencies are supported
-	fromRate, fromOk := m.rates.Load(fromCurrency)
-	toRate, toOk := m.rates.Load(toCurrency)
-
-	if !fromOk {
-		return core.Result{}, fmt.Errorf("unsupported currency: %s", fromCurrency)
-	}
-	if !toOk {
-		return core.Result{}, fmt.Errorf("unsupported currency: %s", toCurrency)
-	}
-
-	// Convert to USD first (as base currency), then to target currency
-	amountFloat, _ := value.RawValue.Float64()
-	amountInUSD := amountFloat / fromRate
-	result := amountInUSD * toRate
-	resultDecimal := decimal.NewFromFloat(result)
-
-	return core.Result{
-		DisplayValue: m.formatWithCurrencySymbol(resultDecimal, toCurrency),
-		RawValue:     resultDecimal,
-		Unit:         toUnit,
-		Module:       m,
-	}, nil
-}
-
-func (m *CurrencyModule) CanConvertTo(unit string) bool {
-	return m.rates.Exist(strings.ToUpper(unit))
-}
-
-// Helper functions
-
-func (m *CurrencyModule) handleSingleCurrency(ctx context.Context, matches []string) (core.Result, error) {
-	amount, err := decimal.NewFromString(matches[1])
-	if err != nil {
-		return core.Result{}, fmt.Errorf("invalid amount: %s", matches[1])
-	}
-
-	currency := strings.ToUpper(matches[2])
-
-	// Check if the currency is supported
-	if !m.rates.Exist(currency) {
-		return core.Result{}, fmt.Errorf("unsupported currency: %s", currency)
-	}
-
-	return core.Result{
-		DisplayValue: m.formatWithCurrencySymbol(amount, currency),
-		RawValue:     amount,
-		Unit:         core.Unit{Name: currency, Type: core.UnitTypeCurrency},
-		Module:       m,
-	}, nil
-}
-
-func (m *CurrencyModule) handleInConversion(ctx context.Context, matches []string) (core.Result, error) {
-	currency := strings.ToUpper(matches[1])
-	if !m.rates.Exist(currency) {
-		return core.Result{}, fmt.Errorf("unsupported currency: %s", currency)
-	}
-	return core.Result{
-		DisplayValue: fmt.Sprintf("in %s", currency),
-		RawValue:     decimal.NewFromInt(0),
-		Unit:         core.Unit{Name: currency, Type: core.UnitTypeCurrency},
-		Module:       m,
-	}, nil
-}
-
-func (m *CurrencyModule) handleToConversion(ctx context.Context, matches []string) (core.Result, error) {
-	currency := strings.ToUpper(matches[1])
-	if !m.rates.Exist(currency) {
-		return core.Result{}, fmt.Errorf("unsupported currency: %s", currency)
-	}
-	return core.Result{
-		DisplayValue: fmt.Sprintf("to %s", currency),
-		RawValue:     decimal.NewFromInt(0),
-		Unit:         core.Unit{Name: currency, Type: core.UnitTypeCurrency},
-		Module:       m,
-	}, nil
-}
-
-func (m *CurrencyModule) formatWithCurrencySymbol(amount decimal.Decimal, currency string) string {
-	var symbol string
-	// Format newly supported currencies with recognizable symbols or code prefixes.
-	// A bare numeric result was not enough once the converter accepted more
-	// currencies because several share the same local symbol.
-	switch currency {
-	case "USD":
-		symbol = "$"
-	case "EUR":
-		symbol = "€"
-	case "GBP":
-		symbol = "£"
-	case "JPY":
-		symbol = "¥"
-	case "CNY":
-		symbol = "¥"
-	case "AUD":
-		symbol = "A$"
-	case "CAD":
-		symbol = "C$"
-	case "HKD":
-		symbol = "HK$"
-	case "SGD":
-		symbol = "S$"
-	case "CHF":
-		symbol = "CHF "
-	case "NZD":
-		symbol = "NZ$"
-	case "SEK":
-		symbol = "kr "
-	case "NOK":
-		symbol = "kr "
-	case "DKK":
-		symbol = "kr "
-	case "PLN":
-		symbol = "zł "
-	case "CZK":
-		symbol = "Kč "
-	case "HUF":
-		symbol = "Ft "
-	case "RON":
-		symbol = "lei "
-	case "BGN":
-		symbol = "лв "
-	case "ISK":
-		symbol = "kr "
-	case "TRY":
-		symbol = "₺"
-	case "INR":
-		symbol = "₹"
-	case "KRW":
-		symbol = "₩"
-	case "MXN":
-		symbol = "MX$"
-	case "BRL":
-		symbol = "R$"
-	case "ZAR":
-		symbol = "R "
-	case "THB":
-		symbol = "฿"
-	case "MYR":
-		symbol = "RM "
-	case "IDR":
-		symbol = "Rp "
-	case "ILS":
-		symbol = "₪"
-	case "PHP":
-		symbol = "₱"
-	default:
-		symbol = ""
-	}
-
-	// Format with exactly 2 decimal places
-	return fmt.Sprintf("%s%s", symbol, amount.Round(2))
-}
-
 func (m *CurrencyModule) parseExchangeRateFromHKAB(ctx context.Context) (rates map[string]float64, err error) {
 	util.GetLogger().Info(ctx, "Starting to parse exchange rates from HKAB")
 
-	// Initialize maps
-	rates = make(map[string]float64)
-	rawRates := make(map[string]float64)
-
 	body, err := util.HttpGet(ctx, "https://www.hkab.org.hk/en/rates/exchange-rates")
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to get exchange rates from HKAB: %s", err.Error()))
+		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to get exchange rates from HKAB: %s", diagnostic.ErrorKind(err)))
 		return nil, err
 	}
 
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	return parseHKABExchangeRateHTML(ctx, body)
+}
+
+// parseHKABExchangeRateHTML extracts USD-normalized fiat exchange rates from HKAB's HTML page.
+func parseHKABExchangeRateHTML(ctx context.Context, body []byte) (map[string]float64, error) {
+	doc, err := html.Parse(bytes.NewReader(body))
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse HTML: %s", err.Error()))
+		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse HTML: %s", diagnostic.ErrorKind(err)))
 		return nil, err
 	}
 
-	// Find the first general_table_container
-	firstTable := doc.Find(".general_table_container").First()
-	if firstTable.Length() == 0 {
+	firstTable := findFirstElementWithClasses(doc, "general_table_container")
+	if firstTable == nil {
 		util.GetLogger().Error(ctx, "Failed to find exchange rate table")
 		return nil, fmt.Errorf("exchange rate table not found")
 	}
 
+	rates := make(map[string]float64)
+	rawRates := make(map[string]float64)
+
 	// First pass: collect all raw rates from the first table only
-	firstTable.Find(".general_table_row.exchange_rate").Each(func(i int, s *goquery.Selection) {
-		// Get currency code
-		currencyCode := strings.TrimSpace(s.Find(".exchange_rate_1 div:last-child").Text())
+	for _, row := range findElementsWithClasses(firstTable, "general_table_row", "exchange_rate") {
+		codeContainer := findFirstElementWithClasses(row, "exchange_rate_1")
+		if codeContainer == nil {
+			continue
+		}
+		currencyCode := strings.TrimSpace(collectLastChildDivText(codeContainer))
 		if currencyCode == "" {
-			return
+			continue
 		}
 
-		// Get selling rate and buying rate
 		var sellingRateStr, buyingRateStr string
-		s.Find("div").Each(func(j int, sel *goquery.Selection) {
-			text := strings.TrimSpace(sel.Text())
+		for _, div := range findElementsByTag(row, "div") {
+			text := strings.TrimSpace(collectNodeText(div))
 			if text == "Selling:" {
-				sellingRateStr = strings.TrimSpace(sel.Parent().Find("div:last-child").Text())
+				sellingRateStr = strings.TrimSpace(collectLastChildDivText(div.Parent))
 			} else if text == "Buying TT:" {
-				buyingRateStr = strings.TrimSpace(sel.Parent().Find("div:last-child").Text())
+				buyingRateStr = strings.TrimSpace(collectLastChildDivText(div.Parent))
 			}
-		})
+		}
 
 		if sellingRateStr == "" || buyingRateStr == "" {
-			return
+			continue
 		}
 
-		// Clean up rate strings and parse
 		sellingRate, err := strconv.ParseFloat(strings.ReplaceAll(sellingRateStr, ",", ""), 64)
 		if err != nil {
 			util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse selling rate for %s: %v", currencyCode, err))
-			return
+			continue
 		}
 
 		buyingRate, err := strconv.ParseFloat(strings.ReplaceAll(buyingRateStr, ",", ""), 64)
 		if err != nil {
 			util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse buying rate for %s: %v", currencyCode, err))
-			return
+			continue
 		}
 
 		if sellingRate <= 0 || buyingRate <= 0 {
-			return
+			continue
 		}
 
-		// Calculate middle rate
 		middleRate := (sellingRate + buyingRate) / 2
 		rawRates[strings.ToUpper(currencyCode)] = middleRate
-	})
+	}
 
-	// Find USD rate first
 	usdRate, exists := rawRates["USD"]
 	if !exists {
 		util.GetLogger().Error(ctx, "USD rate not found")
 		return nil, fmt.Errorf("USD rate not found")
 	}
 
-	// Set base USD rate
 	rates["USD"] = 1.0
 	usdToHkd := usdRate / 100.0
 
@@ -450,12 +399,9 @@ func (m *CurrencyModule) parseExchangeRateFromHKAB(ctx context.Context) (rates m
 	// queries use the same live snapshot as the other HKAB currencies.
 	rates["HKD"] = usdToHkd
 
-	// Second pass: calculate all rates relative to USD
 	for currency, rate := range rawRates {
-		// Convert rates relative to USD
 		currencyToHkd := rate / 100.0
-		currencyPerUsd := usdToHkd / currencyToHkd
-		rates[currency] = currencyPerUsd
+		rates[currency] = usdToHkd / currencyToHkd
 	}
 
 	if len(rates) < 2 {
@@ -465,6 +411,129 @@ func (m *CurrencyModule) parseExchangeRateFromHKAB(ctx context.Context) (rates m
 
 	util.GetLogger().Info(ctx, fmt.Sprintf("Successfully parsed %d exchange rates", len(rates)))
 	return rates, nil
+}
+
+func elementHasAllClasses(node *html.Node, classes ...string) bool {
+	if node == nil || node.Type != html.ElementNode {
+		return false
+	}
+	var classAttr string
+	for _, attr := range node.Attr {
+		if attr.Key == "class" {
+			classAttr = attr.Val
+			break
+		}
+	}
+	if classAttr == "" {
+		return false
+	}
+	present := strings.Fields(classAttr)
+	for _, target := range classes {
+		found := false
+		for _, candidate := range present {
+			if candidate == target {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func findFirstElementWithClasses(root *html.Node, classes ...string) *html.Node {
+	if root == nil {
+		return nil
+	}
+	var match *html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if match != nil {
+			return
+		}
+		if n != root && elementHasAllClasses(n, classes...) {
+			match = n
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return match
+}
+
+func findElementsWithClasses(root *html.Node, classes ...string) []*html.Node {
+	var matches []*html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n != root && elementHasAllClasses(n, classes...) {
+			matches = append(matches, n)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	if root != nil {
+		walk(root)
+	}
+	return matches
+}
+
+func findElementsByTag(root *html.Node, tag string) []*html.Node {
+	var matches []*html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n != root && n.Type == html.ElementNode && strings.EqualFold(n.Data, tag) {
+			matches = append(matches, n)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	if root != nil {
+		walk(root)
+	}
+	return matches
+}
+
+func isLastElementSibling(node *html.Node) bool {
+	for s := node.NextSibling; s != nil; s = s.NextSibling {
+		if s.Type == html.ElementNode {
+			return false
+		}
+	}
+	return true
+}
+
+func collectLastChildDivText(root *html.Node) string {
+	var b strings.Builder
+	for _, div := range findElementsByTag(root, "div") {
+		if isLastElementSibling(div) {
+			b.WriteString(collectNodeText(div))
+		}
+	}
+	return b.String()
+}
+
+func collectNodeText(node *html.Node) string {
+	if node == nil {
+		return ""
+	}
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.TextNode {
+			b.WriteString(n.Data)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(node)
+	return b.String()
 }
 
 // parseExchangeRateFromECB parses exchange rates from European Central Bank
@@ -477,7 +546,7 @@ func (m *CurrencyModule) parseExchangeRateFromECB(ctx context.Context) (rates ma
 	// ECB provides daily reference rates in XML format
 	body, err := util.HttpGet(ctx, "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml")
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to get exchange rates from ECB: %s", err.Error()))
+		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to get exchange rates from ECB: %s", diagnostic.ErrorKind(err)))
 		return nil, err
 	}
 
@@ -499,7 +568,7 @@ func (m *CurrencyModule) parseExchangeRateFromECB(ctx context.Context) (rates ma
 	var result CubeWrapper
 	err = xml.Unmarshal(body, &result)
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse XML: %s", err.Error()))
+		util.GetLogger().Error(ctx, fmt.Sprintf("Failed to parse XML: %s", diagnostic.ErrorKind(err)))
 		return nil, err
 	}
 
@@ -541,31 +610,62 @@ func (m *CurrencyModule) parseExchangeRateFromECB(ctx context.Context) (rates ma
 	return rates, nil
 }
 
-func (m *CurrencyModule) TokenPatterns() []core.TokenPattern {
-	// Currency tokens must carry their owner module into parsing. Without this,
-	// the generic parser can retry earlier regex modules and let short unit aliases
-	// reinterpret strings like "1000hkd" before currency conversion runs.
-	return []core.TokenPattern{
-		{
-			Pattern:   `([0-9]+(?:\.[0-9]+)?)\s*` + supportedCurrencyPattern,
-			Type:      core.IdentToken,
-			Priority:  1000,
-			FullMatch: false,
-			Module:    m,
-		},
-		{
-			Pattern:   `(?i)(?:in|to)\s+` + supportedCurrencyPattern,
-			Type:      core.ConversionToken,
-			Priority:  900,
-			FullMatch: false,
-			Module:    m,
-		},
-		{
-			Pattern:   `(?i)=\s*\?\s*` + supportedCurrencyPattern,
-			Type:      core.ConversionToken,
-			Priority:  800,
-			FullMatch: false,
-			Module:    m,
-		},
+// parseExchangeRateFromCurrencyAPI reads a USD-based daily feed from either mirror.
+func (m *CurrencyModule) parseExchangeRateFromCurrencyAPI(ctx context.Context, url string) (map[string]float64, error) {
+	body, err := util.HttpGet(ctx, url)
+	if err != nil {
+		return nil, err
 	}
+	return decodeCurrencyAPIRates(body)
+}
+
+// decodeCurrencyAPIRates accepts only the registered fiat currencies. The feed also
+// contains crypto and metals, which must not bypass the separate crypto service.
+func decodeCurrencyAPIRates(body []byte) (map[string]float64, error) {
+	var result struct {
+		USD map[string]float64 `json:"usd"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	if result.USD["usd"] != 1 {
+		return nil, fmt.Errorf("invalid USD base rate")
+	}
+	rates := make(map[string]float64, len(defaultCurrencyRates))
+	for code := range defaultCurrencyRates {
+		rate := result.USD[strings.ToLower(code)]
+		// A partial response must not stop failover to a complete daily feed.
+		if rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+			return nil, fmt.Errorf("missing or invalid rate for %s", code)
+		}
+		rates[code] = rate
+	}
+	return rates, nil
+}
+
+// Snapshot copies USD-per-unit prices and their timestamp under the refresh lock.
+func (m *CurrencyModule) Snapshot() (map[string]*big.Rat, int64) {
+	m.snapshotMu.RLock()
+	defer m.snapshotMu.RUnlock()
+	prices := map[string]*big.Rat{}
+	m.rates.Range(func(code string, rate float64) bool {
+		if rate > 0 {
+			r, ok := new(big.Rat).SetString(strconv.FormatFloat(rate, 'f', -1, 64))
+			if ok {
+				prices[strings.ToUpper(code)] = new(big.Rat).Inv(r)
+			}
+		}
+		return true
+	})
+	return prices, m.rateUpdatedAt.Load()
+}
+
+// CurrencyCodes exposes syntax without requiring prices or network access.
+func CurrencyCodes() []string {
+	codes := make([]string, 0, len(defaultCurrencyRates))
+	for code := range defaultCurrencyRates {
+		codes = append(codes, strings.ToLower(code))
+	}
+	sort.Strings(codes)
+	return codes
 }

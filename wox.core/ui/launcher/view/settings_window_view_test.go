@@ -35,67 +35,144 @@ func TestSettingsWindowMacKeepsTitleBarOutOfPageColumn(t *testing.T) {
 	body := root.Children[0].Child.(woxwidget.Container)
 	layout := body.Child.(woxwidget.Stack)
 	if len(layout.Children) != 3 {
-		t.Fatalf("macOS settings child count = %d, want page, rail, and title bar", len(layout.Children))
+		t.Fatalf("macOS settings child count = %d, want title bar, page, and rail", len(layout.Children))
 	}
-	if page := layout.Children[0]; page.Left != 240 || page.Top != 0 {
+	if title := layout.Children[0]; title.Left != 0 || title.Top != 0 {
+		t.Fatalf("macOS title bar position = (%v, %v), want (0, 0) behind the page", title.Left, title.Top)
+	}
+	if page := layout.Children[1]; page.Left != 240 || page.Top != 0 {
 		t.Fatalf("macOS page position = (%v, %v), want (240, 0)", page.Left, page.Top)
 	}
-	if rail := layout.Children[1]; rail.Left != 0 || rail.Top != SettingsTitleBarHeight {
+	if rail := layout.Children[2]; rail.Left != 0 || rail.Top != SettingsTitleBarHeight {
 		t.Fatalf("macOS rail position = (%v, %v), want (0, %v)", rail.Left, rail.Top, SettingsTitleBarHeight)
 	}
 }
 
-func TestSettingsWindowWindowsRetainsFullWidthTitleBarRow(t *testing.T) {
+func TestSettingsWindowWindowsSharesPageGutterWithTitleBar(t *testing.T) {
 	window := SettingsWindow(SettingsWindowProps{
 		Width: 1200, Height: 800, PageID: "ui", Platform: "windows", RailWidth: 240,
 		TitleBar: woxwidget.Container{Width: 1200, Height: SettingsTitleBarHeight},
 		Rail:     woxwidget.Container{Width: 240, Height: 760},
-		Page:     woxwidget.Container{Width: 960, Height: 760},
+		Page:     woxwidget.Container{Width: 960, Height: 780},
 	})
 
 	root := window.(woxwidget.Semantics).Child.(woxwidget.Container).Child.(woxwidget.Stack)
-	body := root.Children[0].Child.(woxwidget.Container)
-	layout, ok := body.Child.(woxwidget.Flex)
-	if !ok {
-		t.Fatalf("Windows settings layout type = %T, want woxwidget.Flex", body.Child)
+	layout := root.Children[0].Child.(woxwidget.Container).Child.(woxwidget.Stack)
+	page := layout.Children[0]
+	if page.Left != 240 || page.Top != 20 || page.Top+page.Child.(woxwidget.Semantics).Child.(woxwidget.Container).Height != 800 {
+		t.Fatalf("Windows page frame = %#v, want top 20 and bottom at window edge", page)
 	}
-	if len(layout.Children) != 2 {
-		t.Fatalf("Windows settings row count = %d, want title bar and content", len(layout.Children))
+	if layout.Children[1].Top != SettingsTitleBarHeight || layout.Children[2].Top != 0 {
+		t.Fatal("Windows rail and caption controls must retain their vertical positions")
+	}
+	// Catalogs have the smallest top inset; their first control must clear the draggable caption row.
+	catalog := PluginSettingsPage(PluginSettingsPageProps{Width: 960, Height: 780}).(woxwidget.Container)
+	if page.Top+catalog.Padding.Top < SettingsTitleBarHeight {
+		t.Fatal("Windows catalog controls overlap the draggable title bar")
 	}
 }
 
-func TestSettingsTitleBarMacLimitsDragAreaToRail(t *testing.T) {
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, RailWidth: 240, Platform: "darwin"}, "", "", nil, nil).(woxwidget.Stack)
+func TestSettingsWindowLinuxSharesPageGutterWithTitleBar(t *testing.T) {
+	window := SettingsWindow(SettingsWindowProps{
+		Width: 1200, Height: 800, PageID: "ui", Platform: "linux", RailWidth: 240,
+		TitleBar: woxwidget.Container{Width: 1200, Height: SettingsTitleBarHeight},
+		Rail:     woxwidget.Container{Width: 240, Height: 760},
+		Page:     woxwidget.Container{Width: 960, Height: 780},
+	})
+
+	root := window.(woxwidget.Semantics).Child.(woxwidget.Container).Child.(woxwidget.Stack)
+	layout := root.Children[0].Child.(woxwidget.Container).Child.(woxwidget.Stack)
+	page := layout.Children[0]
+	if page.Left != 240 || page.Top != 20 || page.Top+page.Child.(woxwidget.Semantics).Child.(woxwidget.Container).Height != 800 {
+		t.Fatalf("Linux page frame = %#v, want top 20 and bottom at window edge", page)
+	}
+	if layout.Children[1].Top != SettingsTitleBarHeight || layout.Children[2].Top != 0 {
+		t.Fatal("Linux rail stays below the caption while the page gutter shares that row")
+	}
+}
+
+func TestSettingsTitleBarMacDragsTheFullCaption(t *testing.T) {
+	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, RailWidth: 240, Platform: "darwin"}, "", nil).(woxwidget.Stack)
 	drag := titleBar.Children[1].Child.(woxwidget.Gesture)
-	if width := drag.Child.(woxwidget.Container).Width; width != 240 {
-		t.Fatalf("macOS title-bar drag width = %v, want rail width 240", width)
+	if width := drag.Child.(woxwidget.Container).Width; width != 1200 {
+		t.Fatalf("macOS title-bar drag width = %v, want the full caption", width)
 	}
 }
 
-func TestSettingsMacCloseUsesPixelPainter(t *testing.T) {
-	closeControl := woxcomponent.MacTrafficLight("close", woxui.Color{}, "×", woxui.Color{}, true, false, true, woxcomponent.Theme{}, func() {}, nil, nil).(woxwidget.Gesture)
-	symbol := closeControl.Child.(woxwidget.Align).Child.(woxwidget.Container).Child.(woxwidget.Align).Child
-	painter, ok := symbol.(woxwidget.Painter)
-	if !ok || painter.Width != 14 || painter.Height != 14 || painter.Paint == nil {
-		t.Fatalf("macOS close symbol = %#v, want 14x14 pixel painter", symbol)
+func TestSettingsWindowMacContentGutterDragsWithoutCoveringPageControls(t *testing.T) {
+	var drags int
+	var taps int
+	const railWidth = float32(240)
+	host := woxwidget.NewHost(func(woxui.FrameInfo) woxwidget.Widget {
+		return SettingsWindow(SettingsWindowProps{
+			Width: 1200, Height: 800, PageID: "appearance", Platform: "darwin", RailWidth: railWidth,
+			TitleBar: SettingsTitleBar(SettingsTitleBarProps{
+				Width: 1200, RailWidth: railWidth, Platform: "darwin", OnDrag: func() { drags++ },
+			}),
+			Rail: woxwidget.Container{Width: railWidth, Height: 760},
+			Page: WidgetManagerPage(WidgetManagerProps{Width: 960, Height: 800, Title: "Widgets", Back: "Back", SearchLabel: "Search widgets", OnBack: func() { taps++ }}),
+		})
+	})
+	host.AttachServices(settingsWindowHostServices{})
+	defer host.Dispose()
+
+	frame := woxui.FrameInfo{Size: woxui.Size{Width: 1200, Height: 800}, PixelSize: woxui.PixelSize{Width: 2400, Height: 1600}, Scale: 2}
+	var displayList woxui.DisplayList
+	host.Frame(&displayList, frame)
+
+	dragFrom := func(start, end woxui.Point) {
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerDown, Button: woxui.PointerButtonPrimary, Position: start})
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Button: woxui.PointerButtonPrimary, Position: end})
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerUp, Button: woxui.PointerButtonPrimary, Position: end})
+	}
+	dragFrom(woxui.Point{X: 420, Y: 12}, woxui.Point{X: 460, Y: 12})
+	dragFrom(woxui.Point{X: 120, Y: 12}, woxui.Point{X: 120, Y: 28})
+	if drags != 2 {
+		t.Fatalf("drags = %d, want the content gutter and the rail caption", drags)
+	}
+	before := drags
+	dragFrom(woxui.Point{X: 280, Y: 36}, woxui.Point{X: 292, Y: 36})
+	if drags != before || taps != 1 {
+		t.Fatalf("control in the caption row: drags %d taps %d, want the control to keep the press", drags, taps)
 	}
 }
 
-func TestSettingsMacTrafficLightDarkensItsNativeColorWhilePressed(t *testing.T) {
-	glyphColor := woxui.Color{R: 126, G: 100, B: 11, A: 255}
-	control := woxcomponent.MacTrafficLight("minimize", woxui.Color{R: 250, G: 200, B: 0, A: 255}, "−", glyphColor, true, true, true, woxcomponent.Theme{}, func() {}, nil, nil).(woxwidget.Gesture)
-	button := control.Child.(woxwidget.Align).Child.(woxwidget.Container)
-	if button.Color != (woxui.Color{R: 215, G: 172, B: 0, A: 255}) {
-		t.Fatalf("pressed macOS traffic light color = %#v, want darkened native yellow", button.Color)
+func TestSettingsTitleBarLinuxContinuesRailAndPlacesTitleBesideIcon(t *testing.T) {
+	theme := woxcomponent.ControlTheme{TextSecondary: woxui.Color{R: 168, G: 168, B: 179, A: 255}}
+	icon := &woxui.Image{Width: 32, Height: 32}
+	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{
+		Width: 1200, RailWidth: 240, Title: "Wox Settings", TitleWidth: 160, Platform: "linux", AppIcon: icon, Theme: theme,
+	}, "", nil).(woxwidget.Stack)
+
+	divider := titleBar.Children[1]
+	line := divider.Child.(woxwidget.Container)
+	if divider.Left != 239 || line.Width != 1 || line.Height != SettingsTitleBarHeight || line.Color != settingsColorAlpha(theme.TextSecondary, 26) {
+		t.Fatalf("Linux title-bar rail divider = %#v, want continuation at the rail edge", divider)
 	}
-	symbol := button.Child.(woxwidget.Align).Child.(woxwidget.Container)
-	if symbol.Color != glyphColor {
-		t.Fatalf("pressed macOS traffic light glyph = %#v, want unchanged %#v", symbol.Color, glyphColor)
+	iconSlot := titleBar.Children[2]
+	iconAlign := iconSlot.Child.(woxwidget.Align)
+	iconImage := iconAlign.Child.(woxwidget.Image)
+	if iconSlot.Left != 12 || iconAlign.Width != 20 || iconAlign.Height != SettingsTitleBarHeight || iconAlign.Vertical != 0.5 || iconImage.Source != icon || iconImage.Width != 20 || iconImage.Height != 20 {
+		t.Fatalf("Linux title-bar icon = %#v, want a 20px mark at the left of the rail column", iconSlot)
+	}
+	title := titleBar.Children[3]
+	titleAlignment, ok := title.Child.(woxwidget.Align)
+	if !ok || title.Left != 40 || title.Right != 46 || !title.StretchWidth || titleAlignment.Height != SettingsTitleBarHeight || titleAlignment.Vertical != 0.5 {
+		t.Fatalf("Linux title = %#v, want the caption beside the icon and clear of the close control", title)
+	}
+	closeButton := titleBar.Children[4]
+	if !closeButton.AnchorRight {
+		t.Fatal("Linux close control must stay anchored to the right")
+	}
+	for _, child := range titleBar.Children {
+		if fill, ok := child.Child.(woxwidget.Container); ok && fill.Width == 240 && fill.Height == SettingsTitleBarHeight && fill.Color.A != 0 {
+			t.Fatal("Linux title bar must not tint the rail column")
+		}
 	}
 }
 
 func TestSettingsTitleBarLinuxCloseHoverUsesDangerHighlight(t *testing.T) {
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Title: "Wox Settings", TitleWidth: 160, Platform: "linux"}, "close", "", nil, nil).(woxwidget.Stack)
+	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Title: "Wox Settings", TitleWidth: 160, Platform: "linux"}, "close", nil).(woxwidget.Stack)
 	closeButton := titleBar.Children[2].Child.(woxwidget.Gesture).Child.(woxwidget.Container)
 	circle := closeButton.Child.(woxwidget.Align).Child.(woxwidget.Container)
 	closeGlyph := circle.Child.(woxwidget.Align).Child.(woxwidget.Image)
@@ -116,13 +193,13 @@ func TestSettingsTitleBarLinuxCloseHoverUsesDangerHighlight(t *testing.T) {
 }
 
 func TestSettingsTitleBarCloseOnlyOmitsWindowsMinimize(t *testing.T) {
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "windows", CloseOnly: true}, "", "", nil, nil).(woxwidget.Stack)
-	if len(titleBar.Children) != 4 {
-		t.Fatalf("close-only Windows title-bar child count = %d, want drag, title, border, and close", len(titleBar.Children))
+	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "windows", CloseOnly: true}, "", nil).(woxwidget.Stack)
+	if len(titleBar.Children) != 3 {
+		t.Fatalf("close-only Windows title-bar child count = %d, want drag, title, and close", len(titleBar.Children))
 	}
-	closeButton, ok := titleBar.Children[3].Child.(woxwidget.Gesture)
+	closeButton, ok := titleBar.Children[2].Child.(woxwidget.Gesture)
 	if !ok || closeButton.ID != "settings-window-close" {
-		t.Fatalf("close-only Windows last control = %#v, want close button", titleBar.Children[3].Child)
+		t.Fatalf("close-only Windows last control = %#v, want close button", titleBar.Children[2].Child)
 	}
 }
 
@@ -130,7 +207,7 @@ func TestSettingsTitleBarCustomContentKeepsPlatformControlsClear(t *testing.T) {
 	content := woxwidget.Container{Width: 454, Height: SettingsTitleBarHeight}
 	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{
 		Width: 500, Platform: "windows", CloseOnly: true, Content: content,
-	}, "", "", nil, nil).(woxwidget.Stack)
+	}, "", nil).(woxwidget.Stack)
 
 	clip, ok := titleBar.Children[1].Child.(woxwidget.Clip)
 	if !ok || titleBar.Children[1].Left != 0 || clip.Width != 454 || clip.Child != content {
@@ -144,11 +221,10 @@ func TestSettingsTitleBarCustomContentKeepsPlatformControlsClear(t *testing.T) {
 }
 
 func TestSettingsTitleBarWindowsUsesInsetStretchAndRightAnchors(t *testing.T) {
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "windows"}, "", "", nil, nil).(woxwidget.Stack)
+	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "windows"}, "", nil).(woxwidget.Stack)
 	title := titleBar.Children[1]
-	border := titleBar.Children[2]
-	minimize := titleBar.Children[3]
-	closeButton := titleBar.Children[4]
+	minimize := titleBar.Children[2]
+	closeButton := titleBar.Children[3]
 
 	if title.Left != 40 || title.Right != 92 || !title.StretchWidth {
 		t.Fatalf("Windows title slot = left %.0f right %.0f stretch %v, want 40/92/true", title.Left, title.Right, title.StretchWidth)
@@ -157,49 +233,45 @@ func TestSettingsTitleBarWindowsUsesInsetStretchAndRightAnchors(t *testing.T) {
 	if !ok || title.Top != 0 || titleAlignment.Height != SettingsTitleBarHeight || titleAlignment.Vertical != 0.5 {
 		t.Fatalf("Windows title alignment = top %.0f child %#v, want full-height vertical center", title.Top, title.Child)
 	}
-	if !border.StretchWidth || !border.AnchorBottom || !minimize.AnchorRight || minimize.Right != 46 || !closeButton.AnchorRight {
-		t.Fatalf("Windows chrome anchors = border %v/%v minimize %v/%.0f close %v, want true/true true/46 true", border.StretchWidth, border.AnchorBottom, minimize.AnchorRight, minimize.Right, closeButton.AnchorRight)
+	if !minimize.AnchorRight || minimize.Right != 46 || !closeButton.AnchorRight {
+		t.Fatalf("Windows chrome anchors = minimize %v/%.0f close %v, want true/46 true", minimize.AnchorRight, minimize.Right, closeButton.AnchorRight)
 	}
 }
 
-func TestSettingsTitleBarMacTrafficLightsGrayOutWhileUnfocused(t *testing.T) {
-	theme := woxcomponent.Theme{Background: woxui.Color{R: 24, G: 24, B: 26, A: 255}}
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "darwin", Theme: theme, Active: false}, "", "", nil, nil).(woxwidget.Stack)
-	if len(titleBar.Children) != 5 {
-		t.Fatalf("macOS title-bar child count = %d, want drag, divider, and three traffic lights", len(titleBar.Children))
-	}
-	inactive := woxcomponent.MacTrafficLightInactiveColor(theme)
-	for _, child := range titleBar.Children[2:] {
-		fill := macTrafficLightFill(t, child.Child)
-		if fill != inactive {
-			t.Fatalf("unfocused macOS traffic light = %#v, want inactive gray %#v", fill, inactive)
+func TestSettingsTitleBarWindowsContinuesRailWithoutHorizontalDivider(t *testing.T) {
+	theme := woxcomponent.ControlTheme{TextSecondary: woxui.Color{R: 168, G: 168, B: 179, A: 255}}
+	for _, closeOnly := range []bool{false, true} {
+		titleBar := buildSettingsTitleBar(SettingsTitleBarProps{
+			Width: 1200, RailWidth: 240, Platform: "windows", CloseOnly: closeOnly, Theme: theme,
+		}, "", nil).(woxwidget.Stack)
+		tint := titleBar.Children[0].Child.(woxwidget.Container)
+		if tint.Width != 240 || tint.Height != SettingsTitleBarHeight || tint.Color != settingsRailBackground(theme, false) {
+			t.Fatalf("Windows title-bar rail tint = %#v, want full-height matching rail surface", tint)
+		}
+		drag := titleBar.Children[1].Child.(woxwidget.Gesture)
+		if drag.Child.(woxwidget.Container).Width != 1200 {
+			t.Fatal("Windows title bar must retain full-width dragging")
+		}
+		divider := titleBar.Children[2]
+		line := divider.Child.(woxwidget.Container)
+		if divider.Left != 239 || line.Width != 1 || line.Height != SettingsTitleBarHeight || line.Color != settingsColorAlpha(theme.TextSecondary, 26) {
+			t.Fatalf("Windows title-bar rail divider = %#v, want continuation at rail edge", divider)
+		}
+		for _, child := range titleBar.Children {
+			if line, ok := child.Child.(woxwidget.Container); ok && line.Height == 1 && child.StretchWidth {
+				t.Fatal("Windows title bar must blend into the content without a horizontal divider")
+			}
 		}
 	}
 }
 
-func TestSettingsTitleBarMacTrafficLightsKeepNativeColorsWhileFocused(t *testing.T) {
-	theme := woxcomponent.Theme{Background: woxui.Color{R: 24, G: 24, B: 26, A: 255}}
-	titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, Platform: "darwin", Theme: theme, Active: true}, "", "", nil, nil).(woxwidget.Stack)
-	closeFill := macTrafficLightFill(t, titleBar.Children[2].Child)
-	minimizeFill := macTrafficLightFill(t, titleBar.Children[3].Child)
-	if closeFill != (woxui.Color{R: 255, G: 92, B: 95, A: 255}) {
-		t.Fatalf("focused close traffic light = %#v, want native red", closeFill)
+func TestSettingsTitleBarMacLeavesCaptionsToAppKit(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		titleBar := buildSettingsTitleBar(SettingsTitleBarProps{Width: 1200, RailWidth: 240, Platform: "darwin", Active: active}, "", nil).(woxwidget.Stack)
+		if len(titleBar.Children) != 3 {
+			t.Fatalf("macOS title bar = %#v, want rail tint, drag area, and divider without simulated captions", titleBar)
+		}
 	}
-	if minimizeFill != (woxui.Color{R: 250, G: 200, B: 0, A: 255}) {
-		t.Fatalf("focused minimize traffic light = %#v, want native yellow", minimizeFill)
-	}
-}
-
-func macTrafficLightFill(t *testing.T, control woxwidget.Widget) woxui.Color {
-	t.Helper()
-	if gesture, ok := control.(woxwidget.Gesture); ok {
-		control = gesture.Child
-	}
-	align, ok := control.(woxwidget.Align)
-	if !ok {
-		t.Fatalf("traffic light widget = %T, want Align or Gesture", control)
-	}
-	return align.Child.(woxwidget.Container).Color
 }
 
 func TestSettingsWindowOverlayPreservesHoveredIdentity(t *testing.T) {

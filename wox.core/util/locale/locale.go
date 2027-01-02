@@ -5,7 +5,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"wox/util/shell"
+
+	"golang.org/x/text/language"
 )
 
 var (
@@ -27,47 +28,41 @@ func GetLocale() (string, string) {
 	return cachedLang, cachedRegion
 }
 
-func detectLocale() (string, string) {
-	osHost := runtime.GOOS
-	defaultLang := "en"
-	defaultLoc := "US"
-	switch osHost {
-	case "windows":
-		// Exec powershell Get-Culture on Windows.
-		output, err := shell.RunOutput("powershell", "Get-Culture | select -exp Name")
-		if err == nil {
-			langLocRaw := strings.TrimSpace(string(output))
-			langLoc := strings.Split(langLocRaw, "-")
-			if len(langLoc) >= 2 {
-				lang := langLoc[0]
-				loc := langLoc[1]
-				return lang, loc
-			}
-		}
-	case "darwin":
-		// Exec shell Get-Culture on MacOS.
-		output, err := shell.RunOutput("osascript", "-e", "user locale of (get system info)")
-		if err == nil {
-			langLocRaw := strings.TrimSpace(string(output))
-			langLoc := strings.Split(langLocRaw, "_")
-			if len(langLoc) >= 2 {
-				lang := langLoc[0]
-				loc := langLoc[1]
-				return lang, loc
-			}
-		}
-	case "linux":
-		envlang, ok := os.LookupEnv("LANG")
-		if ok {
-			langLocRaw := strings.TrimSpace(envlang)
-			langLocRaw = strings.Split(envlang, ".")[0]
-			langLoc := strings.Split(langLocRaw, "_")
-			if len(langLoc) >= 2 {
-				lang := langLoc[0]
-				loc := langLoc[1]
-				return lang, loc
-			}
-		}
+// GetCurrencyRegion uses Linux monetary preferences or the existing OS locale lookup.
+func GetCurrencyRegion() string {
+	if runtime.GOOS == "linux" {
+		return regionFromLocales(os.Getenv("LC_ALL"), os.Getenv("LC_MONETARY"), os.Getenv("LANG"))
 	}
-	return defaultLang, defaultLoc
+	_, region := GetLocale()
+	return region
+}
+
+// GetMeasurementRegion uses Linux measurement preferences or the existing OS locale lookup.
+func GetMeasurementRegion() string {
+	if runtime.GOOS == "linux" {
+		return regionFromLocales(os.Getenv("LC_ALL"), os.Getenv("LC_MEASUREMENT"), os.Getenv("LANG"))
+	}
+	_, region := GetLocale()
+	return region
+}
+
+// regionFromLocales follows Linux locale priority without inferring a missing region.
+func regionFromLocales(names ...string) string {
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		name, _, _ = strings.Cut(name, ".")
+		name, _, _ = strings.Cut(name, "@")
+		tag, err := language.Parse(strings.ReplaceAll(name, "_", "-"))
+		if err != nil {
+			return ""
+		}
+		_, _, region := tag.Raw()
+		if region.String() == "ZZ" {
+			return ""
+		}
+		return region.String()
+	}
+	return ""
 }

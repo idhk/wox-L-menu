@@ -1,0 +1,183 @@
+name: UI scheduled
+
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      soak_cycles:
+        description: Native soak iterations (0 skips)
+        type: number
+        default: 500
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Widget and automation contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux UI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libsecret-1-dev \
+            libx11-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxtst-dev \
+            libkeybinder-3.0-dev \
+            libpipewire-0.3-dev \
+            xclip \
+            xvfb \
+            xauth \
+            fonts-noto-cjk
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: wox.core/go.mod
+          cache: false
+      - name: Test UI contracts
+        run: make test-go-ui-unit
+      - name: Test Linux window and clipboard backends
+        working-directory: wox.core
+        run: GDK_BACKEND=x11 xvfb-run -a go test ./ui/runtime/internal/window ./util/clipboard
+      - name: Test WoxView and plugin window contracts
+        working-directory: wox.core
+        run: >-
+          GDK_BACKEND=x11 xvfb-run -a go test
+          ./ui/woxview ./ui/pluginwindow ./plugin ./plugin/host
+          ./ui/launcher ./ui/launcher/component ./ui/widget ./ui/runtime/internal/graphics -count=1
+      - name: Test Linux native dispatch
+        run: python3 wox.core/ui/runtime/internal/window/testdata/test_linux_startup.py
+
+  native-smoke:
+    name: Native launcher smoke (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            runner: env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 xvfb-run -a
+          - name: macOS
+            os: macos-latest
+            runner: ""
+          - name: Windows
+            os: windows-latest
+            runner: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux UI dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libgtk-3-dev \
+            libsecret-1-dev \
+            libx11-dev \
+            libxfixes-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxtst-dev \
+            libkeybinder-3.0-dev \
+            libpipewire-0.3-dev \
+            xclip \
+            xvfb \
+            xauth \
+            fonts-noto-cjk
+      - name: Test Linux desktop window adapter
+        if: ${{ runner.os == 'Linux' }}
+        run: python3 wox.core/ui/runtime/internal/window/testdata/test_linux_desktop.py
+      - name: Install make on Windows
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: choco install -y make
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: wox.core/go.mod
+          cache: false
+      # Host binaries are gitignored and embedded into the smoke build, so CI
+      # must produce python-host.pyz and node-host.cjs before make smoke.
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.6.0
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: false
+      - name: Build plugin hosts
+        shell: bash
+        run: make host
+      - name: Test native drawing and WoxView contracts
+        if: ${{ runner.os != 'Linux' }}
+        shell: bash
+        working-directory: wox.core
+        run: >-
+          go test ./ui/runtime/internal/window ./ui/runtime/internal/graphics
+          ./ui/widget ./ui/launcher/component ./ui/woxview ./ui/pluginwindow
+          ./plugin ./plugin/host -count=1
+      - name: Run native smoke
+        shell: bash
+        env:
+          GO_UI_SMOKE_RUNNER: ${{ matrix.runner }}
+          WOX_NIGHTLY_PERF: "1"
+          WOX_SMOKE_CONTINUE_ON_FAILURE: "1"
+          WOX_PERF_ARTIFACT_DIR: ${{ github.workspace }}/artifacts/perf
+          WOX_SMOKE_ARTIFACT_DIR: ${{ github.workspace }}/artifacts/smoke
+        run: make smoke
+      - name: Run native soak
+        if: ${{ github.event_name == 'schedule' || inputs.soak_cycles > 0 }}
+        shell: bash
+        env:
+          GO_UI_SMOKE_RUNNER: ${{ matrix.runner }}
+          WOX_SOAK_CYCLES: ${{ github.event_name == 'schedule' && '500' || inputs.soak_cycles }}
+          WOX_PERF_ARTIFACT_DIR: ${{ github.workspace }}/artifacts/perf
+          WOX_SMOKE_ARTIFACT_DIR: ${{ github.workspace }}/artifacts/smoke
+        run: make smoke-soak
+      - name: Compare performance baselines
+        if: always()
+        shell: pwsh
+        working-directory: wox.core
+        env:
+          PERF_RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          $runnerInfo = ./test/smokeperf/cmd/checkbaseline/runner-info.ps1 -RunnerLabel $env:PERF_RUNNER_LABEL
+          go run ./test/smokeperf/cmd/checkbaseline "-runner-info=$runnerInfo" -fail-on-regression=false
+      - name: Upload perf artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-perf-${{ matrix.name }}
+          path: artifacts/perf/
+          if-no-files-found: ignore
+      # The suite directory is only retained on failure and holds the Wox data,
+      # logs, and settings needed to diagnose a stuck smoke wait.
+      - name: Upload smoke failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-smoke-failure-${{ matrix.name }}
+          path: artifacts/smoke/
+          if-no-files-found: ignore

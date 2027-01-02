@@ -58,7 +58,7 @@ func Test001SettingPrivacyMode(t *testing.T) {
 // startPrivateSession records the baseline, enables private mode, and exits after representative changes.
 func startPrivateSession(t *testing.T, ctx context.Context, client *automationdriver.Client) {
 	state := lifecycleState{
-		OriginalLanguage: smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode"),
+		OriginalLanguage: smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode"),
 		OriginalMaximum:  smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount"),
 	}
 	state.PrivateLanguage = differentLanguage(state.OriginalLanguage)
@@ -68,7 +68,7 @@ func startPrivateSession(t *testing.T, ctx context.Context, client *automationdr
 
 	openPrivacySettings(t, ctx, client)
 	setPrivacyMode(t, ctx, client, true)
-	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode")
+	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-LangCode", state.PrivateLanguage)
 	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-MaxResultCount", state.ChangedMaximum)
@@ -82,13 +82,13 @@ func verifyPrivateSessionAndStartNormalSession(t *testing.T, ctx context.Context
 	if !openPrivacySettings(t, ctx, client) {
 		t.Fatal("private mode was disabled after the private restart")
 	}
-	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode"), state.PrivateLanguage, "preserved language")
+	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode"), state.PrivateLanguage, "preserved language")
 	assertChoiceChanged(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount"), state.ChangedMaximum, "private result limit")
 	assertQueryHistory(t, ctx, client, false)
 
 	openPrivacySettings(t, ctx, client)
 	setPrivacyMode(t, ctx, client, false)
-	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode")
+	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-LangCode", state.NormalLanguage)
 	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-MaxResultCount", state.ChangedMaximum)
@@ -102,7 +102,7 @@ func verifyNormalSessionAndStartCleanup(t *testing.T, ctx context.Context, clien
 	if openPrivacySettings(t, ctx, client) {
 		t.Fatal("private mode was enabled after the normal restart")
 	}
-	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode"), state.NormalLanguage, "normal language")
+	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode"), state.NormalLanguage, "normal language")
 	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount"), state.ChangedMaximum, "normal result limit")
 	assertQueryHistory(t, ctx, client, true)
 
@@ -117,13 +117,13 @@ func verifyCleanupAndRestore(t *testing.T, ctx context.Context, client *automati
 	if !openPrivacySettings(t, ctx, client) {
 		t.Fatal("private mode was disabled before final cleanup verification")
 	}
-	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode"), state.NormalLanguage, "cleanup language")
+	assertChoice(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode"), state.NormalLanguage, "cleanup language")
 	assertChoiceChanged(t, smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount"), state.ChangedMaximum, "cleanup result limit")
 	assertQueryHistory(t, ctx, client, false)
 
 	openPrivacySettings(t, ctx, client)
 	setPrivacyMode(t, ctx, client, false)
-	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/general", "LangCode")
+	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "LangCode")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-LangCode", state.OriginalLanguage)
 	smoke.OpenSettingsAndReadChoice(t, ctx, client, "/appearance", "MaxResultCount")
 	smoke.SelectSettingChoiceByLabel(t, ctx, client, "setting-choice-MaxResultCount", state.OriginalMaximum)
@@ -192,6 +192,18 @@ func recordSettingsQuery(t *testing.T, ctx context.Context, client *automationdr
 	if err := client.Perform(ctx, resultID, woxui.AccessibilityActionActivate, ""); err != nil {
 		t.Fatalf("activate calculator result to record query history: %v", err)
 	}
+	// Activating a result hides the launcher asynchronously, so the next show has to
+	// wait for a settled hidden window instead of racing it. Losing that race left
+	// the launcher hidden while its last frame still advertised the activated query
+	// and result, which no later wait could clear.
+	if err := client.Hide(ctx); err != nil {
+		t.Fatalf("hide launcher after recording query history: %v", err)
+	}
+	if _, err := client.WaitForWindowState(ctx, "primary", func(state automationdriver.WindowState) bool {
+		return state.Exists && !state.Visible
+	}); err != nil {
+		t.Fatalf("wait for launcher to hide after recording query history: %v", err)
+	}
 	waitForRecordedHistory(t, ctx, client)
 }
 
@@ -201,7 +213,12 @@ func waitForRecordedHistory(t *testing.T, ctx context.Context, client *automatio
 	smoke.ShowLauncher(t, ctx, client)
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-	query := "h " + historyQuery
+	// The second text only forces the launcher to run the search again. Its
+	// search term still has to be contained by the stored query: a trailing
+	// space is parsed into Search and can never contain-match "1+1".
+	fullQuery := "h " + historyQuery
+	alternateQuery := "h " + historyQuery[:len(historyQuery)-1]
+	query := fullQuery
 	for {
 		snapshot := smoke.ReplaceLauncherQuery(t, ctx, client, query)
 		for _, node := range snapshot.Tree.Nodes {
@@ -209,10 +226,10 @@ func waitForRecordedHistory(t *testing.T, ctx context.Context, client *automatio
 				return
 			}
 		}
-		if strings.HasSuffix(query, " ") {
-			query = strings.TrimSuffix(query, " ")
+		if query == fullQuery {
+			query = alternateQuery
 		} else {
-			query += " "
+			query = fullQuery
 		}
 		select {
 		case <-ctx.Done():
@@ -312,9 +329,9 @@ func resultIDByLabel(t *testing.T, snapshot woxwidget.AutomationSnapshot, label,
 
 func exitLabel(language string) string {
 	if language == "简体中文" {
-		return "退出Wox"
+		return "退出 Wox"
 	}
-	return "Exit"
+	return "Exit Wox"
 }
 
 func differentLanguage(current string) string {

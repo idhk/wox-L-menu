@@ -12,26 +12,30 @@ Open the core log:
 | macOS | `~/.wox/log/wox.log` |
 | Linux | `~/.wox/log/wox.log` |
 
-Start with the newest core log. If the UI opens but a plugin fails, check the plugin-specific log directory under the same Wox data folder.
+Start with the newest entries in `wox.log`. Plugin API logs are written to this same file with plugin identifiers. For runtime startup or plugin-host failures, also inspect the `log/hosts` directory.
+
+> **Privacy note:** Do not attach raw `wox.log` or `log/hosts` files directly to public GitHub issues — especially if `DEBUG` logging or Debug Mode was enabled, as they can contain third-party plugin output or local paths. Use `feedback` to generate a shareable `summary.json` package, and run `feedback` -> `Clear logs` whenever you want to remove older local logs. See [DATA_AND_PRIVACY.md](https://github.com/Wox-launcher/Wox/blob/master/DATA_AND_PRIVACY.md).
 
 ### How do I reset Wox?
 
-Quit Wox, then remove the Wox data directory:
+First create a [backup](./plugins/system/backup.md) and copy it outside the directories you will remove. Before quitting Wox, identify the active user-data location as well as the per-machine directory below:
 
-| Platform | Data directory |
+| Platform | Per-machine directory |
 | --- | --- |
 | Windows | `%USERPROFILE%\.wox` |
 | macOS | `~/.wox` |
 | Linux | `~/.wox` |
 
-This removes settings, installed plugins, plugin data, cache, and logs.
+The default user-data directory is `wox-user` inside this directory. If a `wox-user` folder exists beside the executable, that portable folder takes precedence. Otherwise, `.wox/.userdata.location` records the active user-data path, which may be a custom location.
+
+Quit Wox, then remove the per-machine directory to clear its logs, caches, local backups, and default user data. For a full reset, also remove the active portable or custom user-data directory if it is outside `.wox`. Remove only the Wox data folder, not a shared parent folder. Settings, installed plugins, plugin data, and notes in that folder will be lost. Files saved to separately configured external locations are not removed by deleting `.wox`.
 
 ## Search
 
 ### Why is an app, file, or bookmark missing?
 
 - App search may need a few seconds after installing a new app.
-- File search only returns paths inside configured roots and readable by Wox.
+- Regular file indexing searches configured roots. Windows Fast Index searches indexed NTFS volumes independently of filename roots; content search has its own roots. Check the active mode and indexing status in File plugin settings.
 - Browser bookmarks are read from supported browser profiles; browser sync can delay updates.
 - Open the related plugin settings and confirm the plugin is enabled.
 
@@ -40,6 +44,12 @@ This removes settings, installed plugins, plugin data, cache, and logs.
 Use an explicit keyword when you want one plugin. For example, `f report` searches files and `cb report` searches clipboard history. Global queries intentionally let multiple plugins answer.
 
 ## Plugins
+
+### How do I install a downloaded `.wox` plugin?
+
+Double-click the `.wox` file. Wox opens the plugin installer so you can confirm Install, Upgrade, Reinstall, or Downgrade. You can also select the file and press the **Selection Hotkey**, which uses the same installer.
+
+On Windows and Linux, start Wox once after installing or updating so it can register the `.wox` file association.
 
 ### Plugin installation failed. What should I check?
 
@@ -50,13 +60,15 @@ Use an explicit keyword when you want one plugin. For example, `f report` search
 
 ### How do I update plugins?
 
-Run `wpm`, select the plugin, and use the update action when one is available. You can also manage installed plugins from Plugin Manager settings.
+Run `wpm update` to list available updates, then update a plugin or use the update-all result. You can also manage plugins under **Settings -> Plugins -> Installed Plugins**.
 
 ## File Search
 
 ### Does Wox require Everything?
 
-No. Wox has its own File plugin and indexes the roots you configure in plugin settings. Install [Everything](https://www.voidtools.com/) only if you also want to use Everything outside Wox.
+No. Wox has its own File plugin. On Windows it can enable **Fast Indexing**, which uses the same NTFS MFT and USN journal technique as [Everything](https://www.voidtools.com/) and can index whole volumes instead of walking every folder. macOS and Linux keep the regular root-based index.
+
+Install Everything only if you also want to use Everything outside Wox. Fast Index setup is in [File Search](./plugins/system/file.md#fast-index-windows).
 
 ### Why does file search ask for permissions on macOS?
 
@@ -70,7 +82,17 @@ Run `theme` in Wox or open **Settings -> Theme**.
 
 ### How do I change the hotkey?
 
-Open **Settings -> General** and edit the hotkey field.
+Open **Settings -> Hotkey** to edit the main, selection, and query hotkeys. On supported desktops, configure Tray Queries under **Settings → General**. See [Hotkeys](./usage/hotkeys.md).
+
+### Where did Explorer go?
+
+File Explorer Search was renamed to **Quick Jump**. The trigger is now `jump`. Open Wox in File Explorer, Finder, or an open/save dialog and type to navigate. Details are in the [Quick Jump guide](./plugins/system/explorer.md).
+
+### How do I report a problem?
+
+Query `feedback` to export a shareable diagnostic summary, review crash reports, clear logs, or open a GitHub issue. You can also query `doctor` for common setup checks.
+
+If you discovered a security or privacy vulnerability, please report it privately via [SECURITY.md](https://github.com/Wox-launcher/Wox/blob/master/SECURITY.md) instead of opening a public issue.
 
 ## Wayland
 
@@ -88,7 +110,9 @@ This grants read access to `/dev/input/event*` devices. Wox passively listens to
 sudo usermod -aG input $USER
 ```
 
-Log out and back in, then restart Wox.
+Save your work and **restart your computer** to apply the new group membership, then open Wox. Run `id -nG` to verify that the current session includes `input`.
+
+Logging out and back in may leave `systemd --user` running with its old groups. Desktops and applications launched by that user service manager can inherit those old groups even after a new login. Restarting the computer ensures they pick up the updated membership.
 
 #### CapsLock combo hotkeys (e.g. `capslock+a`) — `input` group required, `uinput` group recommended
 
@@ -96,52 +120,39 @@ CapsLock combos need the `input` group (evdev read access) to detect the combo. 
 
 When CapsLock is used as a combo prefix, the system toggles the caps lock state because Wox cannot consume the raw event on Wayland. Wox undoes this toggle by injecting a CapsLock key event through a temporary uinput virtual keyboard. Without uinput, the hotkey still fires, but the caps lock LED may be left toggled and an extra character may be typed into the focused field.
 
-To enable full CapsLock restoration, add yourself to the `uinput` group:
+To enable full CapsLock restoration, copy and run this entire block in a terminal as your normal user. It adds the required groups, configures device permissions, and loads `uinput` now and at boot. If a command fails, the script stops; check the error before continuing.
 
 ```bash
-sudo groupadd -r uinput 2>/dev/null
-sudo usermod -aG input,uinput $USER
+sudo bash -s -- "$USER" <<'EOF'
+set -eu
+getent group uinput >/dev/null || groupadd -r uinput
+usermod -aG input,uinput "$1"
+echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput"' > /etc/udev/rules.d/80-uinput.rules
+echo uinput > /etc/modules-load.d/uinput.conf
+udevadm control --reload-rules
+modprobe uinput
+udevadm trigger --action=change /sys/class/misc/uinput
+udevadm settle
+EOF
 ```
 
-Then ensure `/dev/uinput` is group-writable. Many stock distros ship `/dev/uinput` as `crw------- root:root`, so group membership alone is not enough — you also need a udev rule:
+After the script completes successfully, save your work and **restart your computer** to apply the new group membership, then verify:
 
 ```bash
-echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput"' | sudo tee /etc/udev/rules.d/80-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+id -nG
+ls -l /dev/uinput
+test -w /dev/uinput && echo "uinput writable"
 ```
 
-Log out and back in, then restart Wox.
+`id -nG` should include `input` and `uinput`, the device should show `crw-rw---- root uinput`, and the last command should print `uinput writable`. Then open Wox and run `doctor` to check access.
 
-> **Troubleshooting:** If the Wox doctor check reports you are already in the `uinput` group but `/dev/uinput` is still not writable, the device node is missing group permissions. Apply the udev rule above and run `sudo udevadm trigger /dev/uinput` — re-logging in is not needed for the device-node change, but Wox must be restarted.
+If a command fails:
 
-After setup, when CapsLock is pressed alone, it toggles caps lock normally. When CapsLock is used as a combo prefix, the system's caps lock toggle is automatically undone. Regular combination hotkeys (like `ctrl+space`) continue to work via the `org.freedesktop.portal.GlobalShortcuts` portal regardless of this setting.
+- **`udevadm trigger` reports `No such device`**: run `sudo modprobe uinput` first. Check that `/sys/class/misc/uinput` exists before retrying the udev trigger command above. Creating a group or writing a rule does not load the module.
+- **`modprobe` reports `Module uinput not found`**: check whether your current kernel provides the module. If you recently upgraded your kernel, reboot into the new kernel and retry.
+- **The device still belongs to `root:root` or lacks group write permission**: check the saved udev rule, reload the rules, trigger the device event, and wait for `udevadm settle` to finish.
+- **Device permissions are correct but it is still not writable**: run `id -nG` without a username to check the current session's groups. `id -nG "$USER"` shows the account's configured groups, which may differ from the groups active in the session. If the account includes `input` and `uinput` but the session does not, restart your computer; reopening a terminal or logging out and back in may retain the old groups. If the session already has the required groups and you only change device permissions, restarting Wox is enough; a computer restart is not needed.
 
-> **Note:** Wox does NOT require root or a system daemon. It only reads evdev events passively and uses uinput solely to inject a single CapsLock key event when restoring the caps lock state after a combo. If uinput is unavailable, CapsLock combos still work — only the state restoration is skipped (a warning is logged).
+After setup, when CapsLock is pressed alone, it toggles caps lock normally. When CapsLock is used as a combo prefix, the system's caps lock toggle is automatically undone. Regular combination hotkeys (like `ctrl+space`) use the desktop-specific shortcut backend and do not require this evdev setup. See [Linux and Wayland](../features/linux-wayland.md) for the backends used by each desktop.
 
-### How do I disable the Wox window animation on Wayland? {#wayland-disable-animation}
-
-On Wayland, Wox renders its main window as a layer-shell surface (namespace `gtk-layer-shell`) on the overlay layer, not as a regular XDG toplevel. As a result, compositor animation rules that target application windows (by app id or window class) do not apply to Wox. To remove the open/close/resize transition animation, configure a layer rule that targets the `gtk-layer-shell` namespace.
-
-#### Hyprland
-
-Add a `layer_rule` to `~/.config/hypr/hyprland.conf` (or the equivalent Lua config):
-
-```ini
-layerrule noanim, gtk-layer-shell
-```
-
-With the Lua config (`hyprland.lua`):
-
-```lua
-hl.layer_rule({
-    name    = "wox-no-anim",
-    match   = { namespace = "gtk-layer-shell" },
-    no_anim = true,
-})
-```
-
-Hyprland hot-reloads the config, so the change takes effect immediately. If Wox was already visible, toggle it once so the layer surface is recreated with the new rule.
-
-#### Other compositors
-
-Look for the equivalent layer-surface animation option in your compositor's documentation and target the `gtk-layer-shell` namespace. Wox does not control compositor-side animations from within the application.
+> **Note:** The system setup above requires `sudo`, but Wox itself runs as a regular user without an extra system daemon. For CapsLock combos, Wox reads evdev events passively and uses uinput to restore CapsLock state and delete the stray combo character. Without uinput, the hotkey still fires, but these recovery operations cannot complete.

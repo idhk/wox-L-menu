@@ -12,7 +12,7 @@ func TestWoxDialogBackdropDoesNotDismiss(t *testing.T) {
 	host := woxwidget.NewHost(func(woxui.FrameInfo) woxwidget.Widget {
 		return WoxDialog(DialogProps{
 			ID: "dialog", Width: 100, Height: 100, OverlayWidth: 200, OverlayHeight: 200,
-			OnEscape: func() { cancelled++ }, Theme: Theme{}, Child: woxwidget.Container{Width: 100, Height: 100},
+			OnEscape: func() { cancelled++ }, Theme: ControlTheme{}, Child: woxwidget.Container{Width: 100, Height: 100},
 		})
 	})
 	host.AttachServices(&hotkeyRecorderHostServices{})
@@ -20,10 +20,21 @@ func TestWoxDialogBackdropDoesNotDismiss(t *testing.T) {
 	displayList := woxui.DisplayList{}
 	host.Frame(&displayList, woxui.FrameInfo{Size: woxui.Size{Width: 200, Height: 200}, PixelSize: woxui.PixelSize{Width: 200, Height: 200}, Scale: 1})
 
+	if bounds, ok := host.BoundsForKey("dialog-overlay"); !ok || bounds != (woxui.Rect{Width: 200, Height: 200}) {
+		t.Fatalf("overlay bounds = %+v, want full window", bounds)
+	}
+	if bounds, ok := host.BoundsForKey("dialog"); !ok || bounds != (woxui.Rect{X: 50, Y: 50, Width: 100, Height: 100}) {
+		t.Fatalf("dialog bounds = %+v, want centered panel", bounds)
+	}
 	clickHostAt(host, woxui.Point{X: 60, Y: 60})
 	clickHostAt(host, woxui.Point{X: 10, Y: 10})
 	if cancelled != 0 {
 		t.Fatal("clicking the dialog surface dismissed through the backdrop")
+	}
+	for _, modifiers := range []woxui.KeyModifiers{woxui.KeyModifierControl, woxui.KeyModifierMeta} {
+		if host.Key(woxui.KeyEvent{Key: woxui.KeyEscape, Down: true, Modifiers: modifiers}) || cancelled != 0 {
+			t.Fatalf("Escape with modifiers %v dismissed dialog: cancelled = %d", modifiers, cancelled)
+		}
 	}
 	if !host.Key(woxui.KeyEvent{Key: woxui.KeyEscape, Down: true}) || cancelled != 1 {
 		t.Fatalf("Escape cancelled = %d, want 1", cancelled)
@@ -41,11 +52,11 @@ func TestWoxDialogEscapeOnlyClosesActiveModal(t *testing.T) {
 				ID: "inner", Width: 80, Height: 80, OverlayWidth: 200, OverlayHeight: 200, OnEscape: func() {
 					innerOpen = false
 					innerCancelled++
-				}, Theme: Theme{}, Child: woxwidget.Container{Width: 80, Height: 80},
+				}, Theme: ControlTheme{}, Child: woxwidget.Container{Width: 80, Height: 80},
 			})})
 		}
 		return WoxDialog(DialogProps{
-			ID: "outer", Width: 140, Height: 140, OverlayWidth: 200, OverlayHeight: 200, OnEscape: func() { outerCancelled++ }, Theme: Theme{},
+			ID: "outer", Width: 140, Height: 140, OverlayWidth: 200, OverlayHeight: 200, OnEscape: func() { outerCancelled++ }, Theme: ControlTheme{},
 			Child: woxwidget.Stack{Width: 140, Height: 140, Children: children},
 		})
 	})

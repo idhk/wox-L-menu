@@ -6,58 +6,30 @@ assignees:
   - qianlifeng
 
 body:
-  - type: dropdown
+  - type: input
     id: platform
     attributes:
       label: Platform
-      description: Select your operating system
-      options:
-        - macOS
-        - Windows
-        - Linux
+      description: Enter your operating system.
+      placeholder: macOS, Windows, or Linux
     validations:
       required: true
 
-  - type: markdown
+  - type: input
+    id: linux_environment
     attributes:
-      value: |
-        ### Linux Environment
-        The following two fields are only required for Linux users.
-        If you are on macOS or Windows, select "N/A".
-
-  - type: dropdown
-    id: desktop_environment
-    attributes:
-      label: Desktop Environment
-      description: Linux only. Select "N/A" if you are not a Linux user.
-      options:
-        - N/A (not a Linux user)
-        - GNOME
-        - KDE Plasma
-        - XFCE
-        - Other (specify in Description)
+      label: Linux Environment
+      description: Optional. Linux users can enter their desktop environment and display server; otherwise leave blank.
+      placeholder: GNOME / Wayland, KDE Plasma / X11 (Xorg), etc.
     validations:
-      required: true
-
-  - type: dropdown
-    id: display_server
-    attributes:
-      label: Display Server
-      description: Linux only. Select "N/A" if you are not a Linux user.
-      options:
-        - N/A (not a Linux user)
-        - Wayland
-        - X11 (Xorg)
-        - Not sure
-    validations:
-      required: true
+      required: false
 
   - type: input
     id: wox_version
     attributes:
       label: Wox Version
-      description: You can find it in Wox Settings -> About
-      placeholder: v2.0.0
+      description: In Wox, type `copy version` to copy the current version. You can also find it in Settings -> About.
+      placeholder: 2.4.4
     validations:
       required: true
 
@@ -73,11 +45,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### Logs
-        Please upload the Wox log to help identify your bug.
-        Attach the log file in the **Description** editor area where GitHub shows:
-        `Paste, drop, or click to add files`
+        > **Security vulnerabilities:** Do not report security issues here. Use [GitHub Private Vulnerability Reporting](https://github.com/Wox-launcher/Wox/security/advisories/new) as described in [SECURITY.md](https://github.com/Wox-launcher/Wox/blob/master/SECURITY.md).
 
-        Log path:
-        - `~/.wox/log/wox.log` if you use macOS or Linux
-        - `C:\Users\<yourname>\.wox\log\wox.log` if you use Windows
+        ### Optional diagnostic summary
+        GitHub issues and attachments are public. Include the steps to reproduce the problem.
+        To add a summary, run `feedback` in Wox (or `feedback crash` for a specific crash) and choose the GitHub issue action.
+        Review the generated `wox-feedback-*.zip` and [DATA_AND_PRIVACY.md](https://github.com/Wox-launcher/Wox/blob/master/DATA_AND_PRIVACY.md) before attaching it. You can run `feedback` -> `Clear logs` to clear older local logs. Never attach raw logs or private `wox-crash-*.zip` packages (they can contain searches, file paths, plugin output, or process memory).

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"testing"
 
 	"wox/account"
 	"wox/cloudsync"
@@ -43,6 +44,12 @@ func parseQueryHotkeysSettingValue(value string) ([]setting.QueryHotkey, error) 
 		if rawHideToolbar, ok := rawQueryHotkey["HideToolbar"]; ok {
 			queryHotkey.HideToolbar = parseBool(rawHideToolbar)
 		}
+		if rawHideResults, ok := rawQueryHotkey["HideResults"]; ok {
+			queryHotkey.HideResults = parseBool(rawHideResults)
+		}
+		if rawHidePreviewTags, ok := rawQueryHotkey["HidePreviewTags"]; ok {
+			queryHotkey.HidePreviewTags = parseBool(rawHidePreviewTags)
+		}
 		if rawDisabled, ok := rawQueryHotkey["Disabled"]; ok {
 			queryHotkey.Disabled = parseBool(rawDisabled)
 		}
@@ -58,6 +65,36 @@ func parseQueryHotkeysSettingValue(value string) ([]setting.QueryHotkey, error) 
 		queryHotkeys = append(queryHotkeys, queryHotkey)
 	}
 	return queryHotkeys, nil
+}
+
+// resultBindingsFromWoxSetting copies stored bindings when the platform value exists.
+func resultBindingsFromWoxSetting(woxSetting *setting.WoxSetting) []setting.ResultBinding {
+	if woxSetting == nil || woxSetting.ResultBindings == nil {
+		return nil
+	}
+	return setting.CloneResultBindings(woxSetting.ResultBindings.Get())
+}
+
+// parseResultBindingsSettingValue decodes the settings-table JSON for result bindings.
+func parseResultBindingsSettingValue(value string) ([]setting.ResultBinding, error) {
+	var bindings []setting.ResultBinding
+	if err := json.Unmarshal([]byte(value), &bindings); err != nil {
+		return nil, err
+	}
+	normalized := make([]setting.ResultBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		binding.Hash = strings.TrimSpace(binding.Hash)
+		binding.PluginID = strings.TrimSpace(binding.PluginID)
+		binding.Title = strings.TrimSpace(binding.Title)
+		binding.SubTitle = strings.TrimSpace(binding.SubTitle)
+		binding.Hotkey = strings.TrimSpace(binding.Hotkey)
+		binding.Alias = strings.TrimSpace(binding.Alias)
+		if binding.Hash == "" && binding.PluginID == "" && binding.Hotkey == "" && binding.Alias == "" {
+			continue
+		}
+		normalized = append(normalized, binding)
+	}
+	return normalized, nil
 }
 
 // updateWoxSettingValue handles shared setting writes that require normalization.
@@ -88,7 +125,10 @@ func accountRequestLang(lang string) string {
 }
 
 func applyCloudSyncServerURL(ctx context.Context, url string) error {
-	baseURL := resolveCloudSyncServerURL(url)
+	baseURL, err := resolveCloudSyncServerURL(url)
+	if err != nil {
+		return err
+	}
 	changed := false
 	accountService := account.GetService()
 	if accountService != nil && accountService.BaseURL() != baseURL {
@@ -103,25 +143,35 @@ func applyCloudSyncServerURL(ctx context.Context, url string) error {
 
 	if cloudService := cloudsync.GetService(); cloudService != nil {
 		if err := cloudService.ResetLocalState(ctx); err != nil {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to reset cloud sync state after server change: %v", err))
-		}
-		if cloudService.Client != nil {
-			cloudService.Client.SetBaseURL(baseURL)
+			return err
 		}
 	}
-	if accountService == nil {
-		return nil
+	if accountService != nil {
+		if err := accountService.ResetLocalSession(ctx); err != nil {
+			return err
+		}
+		accountService.SetBaseURL(baseURL)
 	}
-	accountService.SetBaseURL(baseURL)
-	return accountService.ResetLocalSession(ctx)
+	if cloudService := cloudsync.GetService(); cloudService != nil && cloudService.Client != nil {
+		cloudService.Client.SetBaseURL(baseURL)
+	}
+	return nil
 }
 
-func resolveCloudSyncServerURL(url string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(url), "/")
+func resolveCloudSyncServerURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
-		return "https://sync.woxlauncher.com"
+		return "https://sync.woxlauncher.com", nil
 	}
-	return trimmed
+	allowLoopback := util.IsDev() || util.IsTestMode() || testing.Testing()
+	validated, err := cloudsync.ValidateBaseURL(trimmed, allowLoopback)
+	if err != nil {
+		return "", err
+	}
+	if !allowLoopback && validated != "https://sync.woxlauncher.com" {
+		return "", fmt.Errorf("custom cloud sync server URL is only allowed in development builds")
+	}
+	return validated, nil
 }
 
 func normalizeIgnoredHotkeyApps(apps []setting.IgnoredHotkeyApp) []setting.IgnoredHotkeyApp {

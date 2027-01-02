@@ -10,15 +10,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 	"time"
+	"wox/internal/localipc"
 
+	"wox/i18n"
+	"wox/setting"
+	"wox/ui/idle"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
+	"wox/util"
+	"wox/util/processmemory"
+	"wox/util/sqlitememory"
 )
 
 const (
@@ -63,11 +71,11 @@ func Start(ctx context.Context, controller Controller) (Info, error) {
 			return Info{}, err
 		}
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := localipc.ListenPrivate(util.GetLocation().GetWoxDataDirectory())
 	if err != nil {
 		return Info{}, fmt.Errorf("listen for automation: %w", err)
 	}
-	info := Info{Address: "http://" + listener.Addr().String(), Token: token}
+	info := Info{Address: listener.Addr().String(), Token: token}
 	if err := writeInfoFile(info); err != nil {
 		_ = listener.Close()
 		return Info{}, err
@@ -85,7 +93,7 @@ func Start(ctx context.Context, controller Controller) (Info, error) {
 	}()
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(os.Stderr, "Wox automation server stopped: %v\n", err)
+			util.GetLogger().Error(ctx, fmt.Sprintf("Wox automation server stopped: %v", err))
 		}
 	}()
 	return info, nil
@@ -112,6 +120,15 @@ func newHandler(controller Controller, token string) http.Handler {
 			writeRPCError(writer, call.ID, -32600, "invalid JSON-RPC request")
 			return
 		}
+		// UI dispatch can stay blocked after the client times out. Capture stacks
+		// from the request cancellation callback, which does not need the UI thread.
+		started := time.Now()
+		stopDiagnostics := context.AfterFunc(request.Context(), func() {
+			stacks := make([]byte, 2*1024*1024)
+			n := runtime.Stack(stacks, true)
+			util.GetLogger().Warn(context.Background(), fmt.Sprintf("automation request cancelled before completion: method=%s elapsed=%s stackBytes=%d capacity=%d\n%s", call.Method, time.Since(started), n, len(stacks), stacks[:n]))
+		})
+		defer stopDiagnostics()
 		result, rpcErr := dispatch(request.Context(), controller, call.Method, call.Params)
 		if rpcErr != nil {
 			writeRPCError(writer, call.ID, rpcErr.Code, rpcErr.Message)
@@ -121,8 +138,121 @@ func newHandler(controller Controller, token string) http.Handler {
 	})
 }
 
+// DispatchSurface runs a forwarded UI action without creating another automation listener.
+func DispatchSurface(ctx context.Context, controller Controller, method string, params json.RawMessage) (any, error) {
+	value, failure := dispatch(ctx, controller, method, params)
+	if failure != nil {
+		return nil, errors.New(failure.Message)
+	}
+	return value, nil
+}
+
 func dispatch(ctx context.Context, controller Controller, method string, rawParams json.RawMessage) (any, *rpcError) {
+	if strings.HasPrefix(method, "semantics.") || strings.HasPrefix(method, "input.") || strings.HasPrefix(method, "render.") || method == "window.hide" || method == "window.capture" || method == "window.bounds" || method == "window.set_bounds" || method == "perf.install_fixture" {
+		if forwarder, ok := controller.(interface {
+			ForwardAutomation(context.Context, string, json.RawMessage) (any, bool, error)
+		}); ok {
+			if result, handled, err := forwarder.ForwardAutomation(ctx, method, rawParams); handled {
+				return resultOrError(result, err)
+			}
+		}
+	}
 	switch method {
+	case "i18n.translate":
+		var params struct {
+			Key string `json:"key"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		return i18n.GetI18nManager().TranslateWox(ctx, params.Key), nil
+	case "perf.query_state":
+		reader, ok := controller.(interface{ AutomationQueryState() (QueryState, error) })
+		if !ok {
+			return resultOrError(nil, errors.New("query state is unavailable"))
+		}
+		return resultOrError(reader.AutomationQueryState())
+	case "perf.runtime_stats":
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		processBytes, err := processmemory.GetProcessMemoryBytes(os.Getpid())
+		if err != nil {
+			return resultOrError(nil, err)
+		}
+		return resultOrError(RuntimeStats{
+			PID: os.Getpid(), GOMAXPROCS: runtime.GOMAXPROCS(0), HeapAlloc: stats.HeapAlloc,
+			Retained: stats.Sys - stats.HeapReleased, StackInuse: stats.StackInuse, MemProfileRate: runtime.MemProfileRate,
+			ProcessMemoryBytes: processBytes,
+		}, nil)
+	case "perf.idle_monitor":
+		view, ok := controller.(interface {
+			MeasureIdle(context.Context) (idle.Report, error)
+		})
+		if !ok {
+			return resultOrError(nil, errors.New("idle monitor unavailable"))
+		}
+		return resultOrError(view.MeasureIdle(ctx))
+	case "perf.soak_stats":
+		return resultOrError(readSoakStats(controller))
+	case "perf.thread_snapshot":
+		var params struct {
+			Path string `json:"path"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		file, err := os.Create(params.Path)
+		if err != nil {
+			return resultOrError(nil, err)
+		}
+		defer file.Close()
+		// Goroutine stacks distinguish parked Go workers from native library threads.
+		if err := pprof.Lookup("goroutine").WriteTo(file, 2); err != nil {
+			return resultOrError(nil, err)
+		}
+		if err := pprof.Lookup("threadcreate").WriteTo(file, 1); err != nil {
+			return resultOrError(nil, err)
+		}
+		return resultOrError(map[string]any{"pid": os.Getpid(), "sqliteBytes": sqlitememory.UsedBytes(), "databases": sqlitememory.DatabaseStats()}, nil)
+	case "perf.sqlite_release":
+		before := sqlitememory.UsedBytes()
+		sqlitememory.ReleaseIdleMemory(ctx)
+		return resultOrError(map[string]any{"before": before, "after": sqlitememory.UsedBytes()}, nil)
+	case "perf.native_heap_optimize":
+		return resultOrError(nil, processmemory.ReleaseIdleNativeHeap())
+	case "perf.memory_snapshot":
+		var params struct {
+			ProfilePath string `json:"profilePath"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		// Capture the hidden process without showing a diagnostic query, which
+		// would recreate the renderer and obscure native resource retention.
+		if params.ProfilePath != "" && runtime.MemProfileRate == 0 {
+			return resultOrError(nil, errors.New("heap sampling is disabled; restart with GODEBUG=memprofilerate=524288"))
+		}
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		pages, err := processmemory.GetPrivateWorkingSetBreakdown(os.Getpid())
+		if err != nil {
+			return resultOrError(nil, err)
+		}
+		if params.ProfilePath != "" {
+			file, err := os.Create(params.ProfilePath)
+			if err != nil {
+				return resultOrError(nil, err)
+			}
+			err = pprof.WriteHeapProfile(file)
+			closeErr := file.Close()
+			if err != nil {
+				return resultOrError(nil, err)
+			}
+			if closeErr != nil {
+				return resultOrError(nil, closeErr)
+			}
+		}
+		return resultOrError(map[string]any{"pid": os.Getpid(), "go": stats, "pages": pages, "goroutines": runtime.NumGoroutine()}, nil)
 	case "render.metrics":
 		return resultOrError(controller.AutomationFrameMetrics())
 	case "render.metrics.reset":
@@ -137,6 +267,14 @@ func dispatch(ctx context.Context, controller Controller, method string, rawPara
 			return nil, invalidParams(err)
 		}
 		return resultOrError(true, controller.SetAutomationRepaintDebugMode(params.Mode))
+	case "render.caret_blink":
+		var params struct {
+			IntervalMs int `json:"intervalMs"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		return resultOrError(true, controller.SetAutomationCaretBlinkInterval(time.Duration(params.IntervalMs)*time.Millisecond))
 	case "render.simulate_device_removed":
 		simulator, ok := controller.(rendererDeviceRemovalSimulator)
 		if !ok {
@@ -250,14 +388,59 @@ func dispatch(ctx context.Context, controller Controller, method string, rawPara
 			return nil, invalidParams(errors.New("selection text is required"))
 		}
 		return resultOrError(true, controller.OpenAutomationSelectionQuery(params.Text))
-	case "window.open_explorer_query":
+	case "window.open_file_selection_query":
+		var params struct {
+			Paths []string `json:"paths"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		if len(params.Paths) == 0 {
+			return nil, invalidParams(errors.New("selection paths are required"))
+		}
+		provider, ok := controller.(interface{ OpenAutomationFileSelectionQuery([]string) error })
+		if !ok {
+			return resultOrError(false, errors.New("file selection query automation is unavailable"))
+		}
+		return resultOrError(true, provider.OpenAutomationFileSelectionQuery(params.Paths))
+	case "window.open_quickjump_query":
 		var params struct {
 			Query string `json:"query"`
 		}
 		if err := decodeParams(rawParams, &params); err != nil {
 			return nil, invalidParams(err)
 		}
-		return resultOrError(true, controller.OpenAutomationExplorerQuery(params.Query))
+		return resultOrError(true, controller.OpenAutomationQuickJumpQuery(params.Query))
+	case "window.upsert_query_hotkey":
+		var entry setting.QueryHotkey
+		if err := decodeParams(rawParams, &entry); err != nil {
+			return nil, invalidParams(err)
+		}
+		if strings.TrimSpace(entry.Hotkey) == "" {
+			return nil, invalidParams(errors.New("hotkey is required"))
+		}
+		provider, ok := controller.(interface {
+			UpsertAutomationQueryHotkey(setting.QueryHotkey) error
+		})
+		if !ok {
+			return resultOrError(false, errors.New("query hotkey upsert automation is unavailable"))
+		}
+		return resultOrError(true, provider.UpsertAutomationQueryHotkey(entry))
+	case "window.trigger_query_hotkey":
+		var params struct {
+			Hotkey string `json:"hotkey"`
+		}
+		if err := decodeParams(rawParams, &params); err != nil {
+			return nil, invalidParams(err)
+		}
+		if strings.TrimSpace(params.Hotkey) == "" {
+			return nil, invalidParams(errors.New("hotkey is required"))
+		}
+		provider, ok := controller.(interface{ TriggerAutomationQueryHotkey(string) error })
+		if !ok {
+			return resultOrError(false, errors.New("query hotkey trigger automation is unavailable"))
+		}
+		return resultOrError(true, provider.TriggerAutomationQueryHotkey(params.Hotkey))
 	case "window.focus_instance":
 		var params struct {
 			InstanceName string `json:"instanceName"`

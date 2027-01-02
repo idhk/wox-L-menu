@@ -58,13 +58,15 @@ Methods for interacting with Wox:
 - **Settings**: `get_setting()`, `set_setting()`, `on_setting_changed()`; legacy `save_setting()` is deprecated
 - **Logging**: `log()`
 - **i18n**: `get_translation()`
-- **Results**: `get_updatable_result()`, `update_result()`
+- **Results**: `get_updatable_result()`, `update_result()`, `remove_result()`
 - **AI**: `ai_chat_stream()`
 - **MRU**: `on_mru_restore()`
 - **Callbacks**: `on_unload()`, `on_deep_link()`
 - **Commands**: `register_query_commands()`
 - **Clipboard**: `copy()`
 - **Screenshot**: `screenshot()`
+- **Cache**: `get_cache_folder()`
+- **Theme**: `get_theme_colors()`
 
 ### Models
 
@@ -79,6 +81,8 @@ Methods for interacting with Wox:
 - `CopyParams`: Parameters for clipboard operations
 - `ScreenshotOption`: Options for the screenshot workflow
 - `ScreenshotResult`: Result returned by the screenshot workflow
+- `GetThemeColorsOption`: Options for reading the current launcher palette
+- `GetThemeColorsResult`: Opaque #RRGGBB launcher colors for HTML previews
 
 #### Result Models (`models/result.py`)
 - `Result`: Search result with title, icon, preview, actions
@@ -100,13 +104,14 @@ Methods for interacting with Wox:
 - `WoxPreviewTag`: Metadata tag shown below preview content
 - `WoxPreviewListData`: Structured data for list previews
 - `WoxPreviewListItem`: Row data for list previews
-- `WoxPreviewType`: MARKDOWN, TEXT, IMAGE, URL, FILE, LIST, REMOTE
+- `WoxPreviewType`: MARKDOWN, TEXT, IMAGE, URL, WEBVIEW, WOXVIEW, FILE, LIST, REMOTE
 - `WoxPreviewScrollPosition`: Control initial scroll position
 
 #### Setting Models (`models/setting.py`)
 - `PluginSettingDefinitionItem`: Setting definition
 - `PluginSettingDefinitionType`: HEAD, TEXTBOX, CHECKBOX, SELECT, LABEL, NEWLINE, TABLE, DYNAMIC
 - `PluginSettingValueStyle`: Visual styling options
+- `PluginSettingValueTable`, `PluginSettingValueTableColumn`, `PluginSettingValueTableGroup`: editable tables with optional collapsed row-editor groups
 - Helper functions: `create_textbox_setting()`, `create_checkbox_setting()`, `create_label_setting()`
 
 #### AI Models (`models/ai.py`)
@@ -219,20 +224,80 @@ settings = [
 
 from typing import List
 
-from .api import ChatStreamCallback, PublicAPI, ScreenshotOption, ScreenshotResult, SetSettingOption, SetSettingResult
+from .models.hotkey import HotkeyKind, HotkeyPhase, HotkeyEndReason, HotkeyEvent, OnHotkeyOption, OnHotkeyResult
+from .models.setting import PluginSettingValueHotkey
+from .models.search import MatchStringsOption, MatchStringsResult, StringMatch
+from .models.plugin_storage import (
+    ListSettingsOption,
+    ListSettingsResult,
+    SetSettingsOption,
+    SetSettingsResult,
+    GetDataFolderOption,
+    GetDataFolderResult,
+    DataFileSyncStatus,
+    ReadDataFileOption,
+    ReadDataFileResult,
+    WriteDataFileOption,
+    WriteDataFileResult,
+    DeleteDataFileOption,
+    DeleteDataFileResult,
+    DataFileEntry,
+    ListDataFilesOption,
+    ListDataFilesResult,
+    CopyFileToDataOption,
+    CopyFileToDataResult,
+    EnsureDataFileOption,
+    EnsureDataFileResult,
+    SyncDataFileOption,
+    SyncDataFileResult,
+    OpenDataFileOption,
+    OpenDataFileResult,
+    StoredPluginSetting,
+    PluginSettingEdit,
+)
+from .api import (
+    ChatStreamCallback,
+    PublicAPI,
+    RemoveResultOption,
+    RemoveResultResult,
+    UpdatePluginPreviewOption,
+    UpdatePluginPreviewResult,
+    UpdatePluginPreviewDataOption,
+    UpdatePluginPreviewDataResult,
+    WoxViewLineChartData,
+    WoxViewScatterChartData,
+    GetThemeColorsOption,
+    GetThemeColorsResult,
+    OSPermission,
+    OSPermissionStatus,
+    OSPermissionOption,
+    OSPermissionResult,
+    PasteOption,
+    PasteResult,
+    ScreenshotOption,
+    ScreenshotResult,
+    SetSettingOption,
+    SetSettingResult,
+)
 from .models.ai import (
     AIModel,
+    ChatLoopPolicy,
+    ChatOptions,
     ChatStreamData,
     ChatStreamDataType,
+    ChatThinkingMode,
     Conversation,
     ConversationRole,
     ToolCallInfo,
 )
-from .models.attention import AttentionAction, AttentionActionType, PushAttentionRequest
+from .models.attention import AttentionAction, AttentionActionType, MarkAttentionReadOption, MarkAttentionReadResult, PushAttentionRequest
 from .models.context import Context
+from .models.confirm import ConfirmOption, ConfirmResult
+from .models.toast_msg import ShowToastMsgOption, ShowToastMsgResult, ToastMsgAction, ToastMsgActionContext
 from .models.image import WoxImage, WoxImageType
 from .models.log import LogLevel
 from .models.mru import MRUData, MRURestoreCallback
+from .models.result import QueryResultRestore, RestoreQueryResultRequest
 from .models.preview import WoxPreview, WoxPreviewListData, WoxPreviewListItem, WoxPreviewScrollPosition, WoxPreviewTag, WoxPreviewType
 from .models.query import (
     ChangeQueryParam,
@@ -246,8 +311,60 @@ from .models.query import (
     Selection,
     SelectionType,
 )
+from .models.query_hint import QueryElement, QueryHighlight, QueryHint
+from .models.drag_out import (
+    DragOutEvent,
+    DragOutListenOption,
+    DragOutListenResult,
+)
+from .models.lifecycle import (
+    AcquireKeepAliveOption,
+    AcquireKeepAliveResult,
+    ReleaseKeepAliveOption,
+    ReleaseKeepAliveResult,
+)
+from .models.trigger_keyword import (
+    GetTriggerKeywordsOption,
+    GetTriggerKeywordsResult,
+    RegisterTriggerKeywordOption,
+    RegisterTriggerKeywordResult,
+    UnregisterTriggerKeywordOption,
+    UnregisterTriggerKeywordResult,
+)
+from .models.plugin_info import GetPluginInfoOption, GetPluginInfoResult
+from .models.result_action import (
+    QueryResultPayload,
+    ResultPayloadType,
+    ResultActionMatcher,
+    ResultActionDescriptor,
+    ResultActionSource,
+    ResultActionContext,
+    ResultFormActionContext,
+    RegisterResultActionOption,
+    RegisterResultActionResult,
+    UnregisterResultActionOption,
+    UnregisterResultActionResult,
+)
+from .models.plugin_tool import (
+    InvokePluginToolHandlerOption,
+    InvokePluginToolHandlerResult,
+    InvokePluginToolOption,
+    InvokePluginToolResult,
+    ListPluginToolsOption,
+    ListPluginToolsResult,
+    PluginToolAnnotations,
+    PluginToolDescriptor,
+    PluginToolError,
+    PluginToolHandler,
+    PluginToolListItem,
+    RegisterPluginToolOption,
+    RegisterPluginToolResult,
+    UnregisterPluginToolOption,
+    UnregisterPluginToolResult,
+)
 from .models.query_response import (
     QueryGridLayout,
+    QueryEmptyState,
     QueryLayout,
     QueryRefinement,
     QueryRefinementOption,
@@ -273,8 +390,13 @@ from .models.setting import (
     PluginSettingDefinitionType,
     PluginSettingDefinitionValue,
     PluginSettingValueCheckBox,
+    PluginSettingValueFilePath,
     PluginSettingValueLabel,
+    PluginSettingValueWoxView,
     PluginSettingValueStyle,
+    PluginSettingValueTable,
+    PluginSettingValueTableColumn,
+    PluginSettingValueTableGroup,
     PluginSettingValueTextBox,
     create_checkbox_setting,
     create_label_setting,
@@ -287,7 +409,120 @@ from .models.toolbar_msg import (
 )
 from .plugin import Plugin, PluginInitParams, QueryReturn
 
+from .models.woxview import WoxViewEventData, WoxViewHandler, WoxViewNode, WoxViewTree
+from .woxview import (
+    RegisterSettingPageOption,
+    RegisterSettingPageResult,
+    UnregisterSettingPageOption,
+    UnregisterSettingPageResult,
+    OpenSettingPageOption,
+    OpenSettingPageResult,
+    SettingPage,
+)
+from .woxview import Button, Column, Loading, Text, WoxView, WoxViewSession, create_wox_view, wox_view_node
+from .models.window import (
+    WindowContentType,
+    WindowPresentation,
+    WindowAnchor,
+    WindowEventType,
+    WindowContent,
+    WindowOptions,
+    WindowEvent,
+    WindowThemeChangedData,
+    WindowResult,
+    CreateWindowOption,
+    CreateWindowResult,
+    WindowShowOption,
+    WindowHideOption,
+    WindowCloseOption,
+    WindowBounds,
+    WindowGetBoundsOption,
+    WindowGetBoundsResult,
+    WindowSaveFileOption,
+    WindowSaveFileResult,
+    WindowSetOptionsOption,
+    WindowContentSetOption,
+    WindowContentUpdateOption,
+    WindowContentCommand,
+    WindowContentCommandOption,
+    WindowShowResult,
+    WindowHideResult,
+    WindowCloseResult,
+    WindowSetOptionsResult,
+    WindowContentSetResult,
+    WindowContentUpdateResult,
+    WindowContentCommandResult,
+    PluginWindowContent,
+    PluginWindow,
+)
+from .models.fs import ReadFileOption, ReadFileResult
+from .models.http import (
+    CancelHttpRequestOption,
+    CancelHttpRequestResult,
+    GetHttpRequestStatusOption,
+    GetHttpRequestStatusResult,
+    HttpRequestEvent,
+    HttpRequestEventCallback,
+    HttpRequestEventType,
+    HttpRequestState,
+    HttpRequestStatus,
+    StartHttpRequestOption,
+    StartHttpRequestResult,
+)
+from .models.clipboard import (
+    CopyIfUnchangedOption,
+    CopyIfUnchangedResult,
+    CopyIfUnchangedStatus,
+    GetClipboardRevisionOption,
+    GetClipboardRevisionResult,
+)
+from .models.speech import (
+    ListSpeechVoicesOption,
+    ListSpeechVoicesResult,
+    SpeakTextOption,
+    SpeakTextResult,
+    SpeechEvent,
+    SpeechEventCallback,
+    SpeechEventType,
+    SpeechVoice,
+    StopSpeechOption,
+    StopSpeechResult,
+)
+from .widget import (
+    GetWidgetSnapshotsOption,
+    GetWidgetSnapshotsResult,
+    RefreshOption,
+    RefreshProvider,
+    RefreshResult,
+    RefreshWidget,
+    WidgetReason,
+    RunWidgetActionOption,
+    RunWidgetActionResult,
+    WidgetAction,
+    WidgetChart,
+    WidgetChartPage,
+    WidgetClock,
+    WidgetEmptyState,
+    WidgetItem,
+    WidgetLineSeries,
+    WidgetMedia,
+    WidgetMetric,
+    WidgetRequest,
+    WidgetSnapshot,
+    WidgetStatus,
+    WidgetTextSpan,
+    WidgetTimedPoint,
+    WidgetTimer,
+)
+
 __all__: List[str] = [
+    "HotkeyKind",
+    "HotkeyPhase",
+    "HotkeyEndReason",
+    "HotkeyEvent",
+    "OnHotkeyOption",
+    "OnHotkeyResult",
+    "PluginSettingValueHotkey",
     # Plugin
     "Plugin",
     "PluginInitParams",
@@ -295,20 +530,112 @@ __all__: List[str] = [
     # API
     "PublicAPI",
     "ChatStreamCallback",
+    "PasteOption",
+    "PasteResult",
     "ScreenshotOption",
     "ScreenshotResult",
+    "RemoveResultOption",
+    "RemoveResultResult",
+    "UpdatePluginPreviewOption",
+    "UpdatePluginPreviewResult",
+    "UpdatePluginPreviewDataOption",
+    "UpdatePluginPreviewDataResult",
+    "WoxViewLineChartData",
+    "WoxViewScatterChartData",
+    "GetThemeColorsOption",
+    "GetThemeColorsResult",
+    "OSPermission",
+    "OSPermissionStatus",
+    "OSPermissionOption",
+    "OSPermissionResult",
+    "ListSettingsOption",
+    "ListSettingsResult",
+    "SetSettingsOption",
+    "SetSettingsResult",
+    "GetDataFolderOption",
+    "MatchStringsOption",
+    "MatchStringsResult",
+    "StringMatch",
+    "GetDataFolderResult",
+    "DataFileSyncStatus",
+    "ReadDataFileOption",
+    "ReadDataFileResult",
+    "WriteDataFileOption",
+    "WriteDataFileResult",
+    "DeleteDataFileOption",
+    "DeleteDataFileResult",
+    "DataFileEntry",
+    "ListDataFilesOption",
+    "ListDataFilesResult",
+    "CopyFileToDataOption",
+    "CopyFileToDataResult",
+    "EnsureDataFileOption",
+    "EnsureDataFileResult",
+    "SyncDataFileOption",
+    "SyncDataFileResult",
+    "OpenDataFileOption",
+    "OpenDataFileResult",
+    "StoredPluginSetting",
+    "PluginSettingEdit",
     "SetSettingOption",
     "SetSettingResult",
+    "MarkAttentionReadOption",
+    "MarkAttentionReadResult",
     "PushAttentionRequest",
     "AttentionAction",
     "AttentionActionType",
     # Models
     "Context",
     "Query",
+    "QueryElement",
+    "QueryHighlight",
+    "QueryHint",
+    "RegisterTriggerKeywordOption",
+    "GetTriggerKeywordsOption",
+    "GetTriggerKeywordsResult",
+    "GetPluginInfoOption",
+    "GetPluginInfoResult",
+    "AcquireKeepAliveOption",
+    "AcquireKeepAliveResult",
+    "ReleaseKeepAliveOption",
+    "ReleaseKeepAliveResult",
+    "RegisterTriggerKeywordResult",
+    "UnregisterTriggerKeywordOption",
+    "UnregisterTriggerKeywordResult",
+    "PluginToolAnnotations",
+    "PluginToolDescriptor",
+    "PluginToolError",
+    "PluginToolHandler",
+    "PluginToolListItem",
+    "QueryResultPayload",
+    "ResultPayloadType",
+    "ResultActionMatcher",
+    "ResultActionDescriptor",
+    "ResultActionSource",
+    "ResultActionContext",
+    "ResultFormActionContext",
+    "RegisterResultActionOption",
+    "RegisterResultActionResult",
+    "UnregisterResultActionOption",
+    "UnregisterResultActionResult",
+    "RegisterPluginToolOption",
+    "RegisterPluginToolResult",
+    "UnregisterPluginToolOption",
+    "UnregisterPluginToolResult",
+    "ListPluginToolsOption",
+    "ListPluginToolsResult",
+    "InvokePluginToolOption",
+    "InvokePluginToolResult",
+    "InvokePluginToolHandlerOption",
+    "InvokePluginToolHandlerResult",
+    "DragOutEvent",
+    "DragOutListenOption",
+    "DragOutListenResult",
     "QueryResponse",
     "QueryRefinement",
     "QueryRefinementOption",
     "QueryRefinementType",
+    "QueryEmptyState",
     "QueryLayout",
     "QueryGridLayout",
     "QueryEnv",
@@ -337,7 +664,10 @@ __all__: List[str] = [
     "PluginSettingValueStyle",
     # AI
     "AIModel",
+    "ChatLoopPolicy",
+    "ChatOptions",
     "ChatStreamData",
+    "ChatThinkingMode",
     "Conversation",
     "ConversationRole",
     "ChatStreamDataType",
@@ -346,6 +676,12 @@ __all__: List[str] = [
     "assistant_message",
     # Query
     "ChangeQueryParam",
+    "ConfirmOption",
+    "ConfirmResult",
+    "ShowToastMsgOption",
+    "ShowToastMsgResult",
+    "ToastMsgAction",
+    "ToastMsgActionContext",
     "RefreshQueryParam",
     "QueryType",
     "Selection",
@@ -370,6 +706,8 @@ __all__: List[str] = [
     # Result
     "ResultTailTextCategory",
     "ResultTailType",
+    "QueryResultRestore",
+    "RestoreQueryResultRequest",
     # MRU
     "MRUData",
     "MRURestoreCallback",
@@ -382,10 +720,124 @@ __all__: List[str] = [
     "PluginSettingValueStyle",
     "PluginSettingValueTextBox",
     "PluginSettingValueCheckBox",
+    "PluginSettingValueFilePath",
     "PluginSettingValueLabel",
+    "PluginSettingValueWoxView",
+    "PluginSettingValueTable",
+    "PluginSettingValueTableColumn",
+    "PluginSettingValueTableGroup",
     "create_textbox_setting",
     "create_checkbox_setting",
     "create_label_setting",
+    "WindowContentType",
+    "WindowPresentation",
+    "WindowAnchor",
+    "WindowEventType",
+    "WindowContent",
+    "WindowOptions",
+    "WindowEvent",
+    "WindowThemeChangedData",
+    "WindowResult",
+    "CreateWindowOption",
+    "CreateWindowResult",
+    "WindowShowOption",
+    "WindowHideOption",
+    "WindowCloseOption",
+    "WindowBounds",
+    "WindowGetBoundsOption",
+    "WindowGetBoundsResult",
+    "WindowSaveFileOption",
+    "WindowSaveFileResult",
+    "WindowSetOptionsOption",
+    "WindowContentSetOption",
+    "WindowContentUpdateOption",
+    "WindowContentCommand",
+    "WindowContentCommandOption",
+    "WindowShowResult",
+    "WindowHideResult",
+    "WindowCloseResult",
+    "WindowSetOptionsResult",
+    "WindowContentSetResult",
+    "WindowContentUpdateResult",
+    "WindowContentCommandResult",
+    "PluginWindowContent",
+    "PluginWindow",
+    "WoxViewHandler",
+    "WoxViewEventData",
+    "WoxViewNode",
+    "WoxViewTree",
+    "Button",
+    "Column",
+    "Loading",
+    "Text",
+    "WoxView",
+    "WoxViewSession",
+    "RegisterSettingPageOption",
+    "RegisterSettingPageResult",
+    "UnregisterSettingPageOption",
+    "UnregisterSettingPageResult",
+    "OpenSettingPageOption",
+    "OpenSettingPageResult",
+    "SettingPage",
+    "create_wox_view",
+    "wox_view_node",
+    # Widgets
+    "GetWidgetSnapshotsOption",
+    "GetWidgetSnapshotsResult",
+    "RefreshOption",
+    "RefreshProvider",
+    "RefreshResult",
+    "RefreshWidget",
+    "WidgetReason",
+    "RunWidgetActionOption",
+    "RunWidgetActionResult",
+    "WidgetAction",
+    "WidgetChart",
+    "WidgetChartPage",
+    "WidgetClock",
+    "WidgetEmptyState",
+    "WidgetItem",
+    "WidgetLineSeries",
+    "WidgetMedia",
+    "WidgetMetric",
+    "WidgetRequest",
+    "WidgetSnapshot",
+    "WidgetStatus",
+    "WidgetTextSpan",
+    "WidgetTimedPoint",
+    "WidgetTimer",
+    # Filesystem chunked read
+    "ReadFileOption",
+    "ReadFileResult",
+    # Async HTTP streaming
+    "HttpRequestState",
+    "HttpRequestEventType",
+    "HttpRequestStatus",
+    "HttpRequestEvent",
+    "HttpRequestEventCallback",
+    "StartHttpRequestOption",
+    "StartHttpRequestResult",
+    "CancelHttpRequestOption",
+    "CancelHttpRequestResult",
+    "GetHttpRequestStatusOption",
+    "GetHttpRequestStatusResult",
+    # Conditional clipboard write
+    "CopyIfUnchangedStatus",
+    "GetClipboardRevisionOption",
+    "GetClipboardRevisionResult",
+    "CopyIfUnchangedOption",
+    "CopyIfUnchangedResult",
+    # System TTS
+    "SpeechEventType",
+    "SpeechEvent",
+    "SpeechEventCallback",
+    "SpeechVoice",
+    "SpeakTextOption",
+    "SpeakTextResult",
+    "StopSpeechOption",
+    "StopSpeechResult",
+    "ListSpeechVoicesOption",
+    "ListSpeechVoicesResult",
 ]
 
 

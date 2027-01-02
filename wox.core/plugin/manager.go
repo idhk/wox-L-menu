@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"os"
-	"path"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,77 +20,37 @@ import (
 	"wox/ai"
 	"wox/analytics"
 	"wox/common"
+	"wox/common/icons"
+	"wox/database"
 	"wox/i18n"
 	"wox/setting"
-
+	"wox/setting/definition"
+	"wox/setting/validator"
 	"wox/util"
+	"wox/util/browser"
+	"wox/util/diagnostic"
+	"wox/util/fuzzymatch"
 	"wox/util/notifier"
 	"wox/util/selection"
 	"wox/util/timetracking"
 	"wox/util/window"
 
-	"github.com/Masterminds/semver/v3"
-	"github.com/fsnotify/fsnotify"
-	"github.com/google/uuid"
 	"github.com/samber/lo"
-	"github.com/wissance/stringFormatter"
 )
 
 var managerInstance *Manager
+var managerLoaded atomic.Pointer[Manager]
 var managerOnce sync.Once
 var logger *util.Log
 
 const (
-	// ContextData key/value for favorite tail
-	favoriteTailContextDataKey   = "system:favorite"
-	favoriteTailContextDataValue = "true"
-	scoreTailContextDataKey      = "system:score"
-	previewDataMaxSize           = 1024
-	maxCachedQueriesPerSession   = 32
-	globalQueryPluginScoreLimit  = 200
-	fileSearchPluginID           = "979d6363-025a-4f51-88d3-0b04e9dc56bf"
+	previewDataMaxSize          = 1024
+	remotePreviewTextMaxRunes   = 2000
+	GlobalQueryPluginScoreLimit = fuzzymatch.MaxScore
+	// rankAboveUsageScore sits above action history. Query pins are a separate display tier.
+	rankAboveUsageScore int64 = 50000
+	fileSearchPluginID        = common.FileSearchPluginID
 )
-
-type debounceTimer struct {
-	timer  *time.Timer
-	onStop func()
-}
-
-type lazyResultIconEntry struct {
-	SessionId       string
-	QueryId         string
-	ResultId        string
-	OriginalIcon    common.WoxImage
-	PluginDirectory string
-	TargetSize      int
-	CreatedAt       int64
-
-	mu       sync.Mutex
-	resolved bool
-	icon     common.WoxImage
-}
-
-// queryPluginJob is the scheduler's normalized decision for one plugin.
-// Keeping the debounce and fallback flags together makes the lifecycle rule
-// explicit: debounced jobs still affect done, but they do not block fallback.
-type queryPluginJob struct {
-	// pluginInstance is the runnable plugin selected by the scheduler.
-	pluginInstance *Instance
-	// blocksFallback decides whether this job must finish before fallback can be shown.
-	blocksFallback bool
-	// debounced means the job starts from a debounce timer instead of immediately.
-	debounced bool
-	// intervalMs is only used for debounced jobs and stores the timer delay.
-	intervalMs int
-}
-
-// QueryExecution exposes one planned query run to the UI pipeline without leaking scheduler internals.
-type QueryExecution struct {
-	Results              <-chan QueryResponseUI
-	ImmediateDone        <-chan bool
-	Done                 <-chan bool
-	FirstFlushDeadlineMs int64
-}
 
 // pluginQueryInput is the prepared input for one plugin query execution.
 // It keeps metadata-derived UI state, the filtered plugin query, and optional
@@ -108,149 +68,147 @@ type pluginQueryInput struct {
 	blockedResponse QueryResponse
 }
 
-// queryExecution owns the already-planned plugin jobs for one Manager.Query call.
-type queryExecution struct {
-	// ctx carries query trace/session metadata through scheduling and plugin goroutines.
-	ctx context.Context
-	// manager owns plugin instances, debounce timers, and query cache helpers.
-	manager *Manager
-	// query is the parsed backend query shared by all scheduled plugin jobs.
-	query Query
-	// resultsChan receives normalized plugin responses in the public Manager.Query contract.
-	resultsChan chan QueryResponseUI
-	// tracker emits fallback-ready and done lifecycle signals for this query.
-	tracker *queryTracker
-	// jobs are fully registered with tracker before any plugin can finish.
-	jobs []queryPluginJob
+type snapshotRefreshState struct {
+	lastRefreshedAt     time.Time
+	lastAttemptedAt     time.Time
+	inFlight            bool
+	consecutiveFailures int
+	lastError           string
 }
 
-// queryTracker splits query completion into two phases:
-// 1. fallbackReady: all fallback-blocking jobs have finished.
-// 2. done: all jobs have finished, including debounced jobs that may return later.
-//
-// Debounced plugins are counted only in remaining. This lets the UI show fallback
-// once the immediate plugins are done, while still keeping the query open for late
-// debounced results to arrive.
-type queryTracker struct {
-	remaining         *atomic.Int32
-	fallbackRemaining *atomic.Int32
-	fallbackReady     chan bool
-	done              chan bool
-}
-
-type QueryResultSet struct {
-	Query     Query
-	StartedAt int64
-	Results   *util.HashMap[string, *QueryResultCache]
-}
-
-func newQueryResultSet(query Query) *QueryResultSet {
-	set := &QueryResultSet{
-		Query:     query,
-		StartedAt: util.GetSystemTimestamp(),
-		Results:   util.NewHashMap[string, *QueryResultCache](),
-	}
-	return set
+type pendingSnapshotRefresh struct {
+	resultID       string
+	pluginInstance *Instance
+	item           setting.HomepageItem
+	query          Query
+	env            QueryEnv
 }
 
 type Manager struct {
-	instances          []*Instance
-	instancesMu        sync.RWMutex
-	systemPluginsReady chan struct{}
-	ui                 common.UI
+	lastInteractiveQuery       atomic.Int64
+	Widgets                    *Widgets
+	resultBindingRestores      sync.Map
+	applyResultBindings        ResultBindingApplier
+	lifecycle                  pluginLifecycle
+	presentation               pluginPresentation
+	ui                         common.UI
+	resultStore                *queryResultStore
+	pluginPreviews             *pluginPreviewRegistry
+	queryScheduler             *queryScheduler
+	autoQueryHistory           *autoQueryHistoryRecorder
+	snapshotRefreshStates      *util.HashMap[string, snapshotRefreshState]
+	snapshotRefreshWG          sync.WaitGroup
+	externalSnapshotRefreshSem chan struct{}
+	activeBrowserUrl           atomic.Value // Active browser URL before Wox is activated.
 
-	// Query pipelines are concurrent in core even though UI displays only
-	// one active query. Key by session and query id so a late pipeline cannot
-	// overwrite the result snapshot needed by another query's final response.
-	sessionQueryResultCache *util.HashMap[string, *util.HashMap[string, *QueryResultSet]]
+	doctorToolbarCheckMu       sync.Mutex
+	doctorToolbarCheckRevision atomic.Uint64
 
-	debounceQueryTimer *util.HashMap[string, *debounceTimer]
-	autoQueryHistory   *autoQueryHistoryRecorder
-	aiProviders        *util.HashMap[string, ai.Provider]
+	hiddenListenersMu sync.Mutex
+	hiddenListeners   []func(ctx context.Context)
 
-	activeBrowserUrl string //active browser url before wox is activated
+	featureTips         featureTipSession
+	featureTipsOverride []FeatureTip
 
-	// Script plugin monitoring
-	scriptPluginWatcher *fsnotify.Watcher
-	scriptReloadTimers  *util.HashMap[string, *time.Timer]
-
-	// Result delivery latency tracks result-producing jobs from start through channel delivery.
-	pluginResultDeliveryLatency *util.HashMap[string, *util.EWMA]
-
-	toolbarMsgActions   *util.HashMap[string, *toolbarMsgActionEntry]
-	pluginToolbarMsgIds *util.HashMap[string, string]
-	glanceActions       *util.HashMap[string, GlanceAction]
-
-	// sessionPluginQueries tracks which plugin query is currently active for each UI session (sessionId -> state)
-	sessionPluginQueries *util.HashMap[string, *sessionPluginQueryState]
-
-	// lazyResultIcons keeps core-owned tokens for result icons deferred because
-	// they require remote I/O or expensive raster work.
-	// Plugins still return ordinary WoxImage values; manager creates these tokens
-	// only after result IDs, query IDs, and surface sizes are known.
-	lazyResultIcons *util.HashMap[string, *lazyResultIconEntry]
-
-	// hostRestartMu serializes shared runtime host restarts (settings/uninstall
-	// and the host watchdog) so a dead host can never be restarted concurrently.
-	hostRestartMu sync.Mutex
-	// hostWatchdogStates tracks watchdog restart attempts per runtime, guarded by
-	// hostRestartMu, so a plugin that keeps crashing the shared host backs off.
-	hostWatchdogStates map[string]*hostWatchdogState
-	// hostWatchdogStop is closed to stop the health monitor during shutdown.
-	hostWatchdogStop chan struct{}
-	// hostWatchdogDone is closed after the monitor has fully exited.
-	hostWatchdogDone      chan struct{}
-	hostWatchdogLifecycle sync.Mutex
-	hostWatchdogStarted   bool
+	systemActionOnce           sync.Once
+	pinInQueryActionFn         func(context.Context, ActionContext)
+	unpinInQueryActionFn       func(context.Context, ActionContext)
+	resetRankingActionFn       func(context.Context, ActionContext)
+	addToHomepageActionFn      func(context.Context, ActionContext)
+	removeFromHomepageActionFn func(context.Context, ActionContext)
+	setResultHotkeySubmitFn    func(context.Context, FormActionContext)
+	setResultAliasSubmitFn     func(context.Context, FormActionContext)
 }
 
 const (
-	systemActionPinInQueryID        = "__system_pin_in_query__"
-	systemActionUnpinInQueryID      = "__system_unpin_in_query__"
-	systemActionOpenPluginSettingID = "__system_open_plugin_setting__"
+	systemActionPinInQueryID         = "__system_pin_in_query__"
+	systemActionUnpinInQueryID       = "__system_unpin_in_query__"
+	systemActionResetRankingID       = "__system_reset_ranking__"
+	systemActionAddQueryAliasID      = "__system_add_query_alias__"
+	systemActionOpenPluginSettingID  = "__system_open_plugin_setting__"
+	systemActionAddToHomepageID      = "__system_add_to_homepage__"
+	systemActionRemoveFromHomepageID = "__system_remove_from_homepage__"
+	systemActionSetResultHotkeyID    = "__system_set_result_hotkey__"
+	systemActionSetResultAliasID     = "__system_set_result_alias__"
+
+	queryAliasFormAliasKey = "alias"
+	queryAliasFormQueryKey = "query"
 )
 
 func GetPluginManager() *Manager {
 	managerOnce.Do(func() {
-		managerInstance = &Manager{
-			systemPluginsReady:      make(chan struct{}),
-			sessionQueryResultCache: util.NewHashMap[string, *util.HashMap[string, *QueryResultSet]](),
-			debounceQueryTimer:      util.NewHashMap[string, *debounceTimer](),
-			autoQueryHistory: newAutoQueryHistoryRecorder(autoRecordQueryHistoryDelay, func(ctx context.Context, query common.PlainQuery) {
-				setting.GetSettingManager().AddQueryHistory(ctx, query)
-			}),
-			aiProviders:                 util.NewHashMap[string, ai.Provider](),
-			scriptReloadTimers:          util.NewHashMap[string, *time.Timer](),
-			pluginResultDeliveryLatency: util.NewHashMap[string, *util.EWMA](),
-			toolbarMsgActions:           util.NewHashMap[string, *toolbarMsgActionEntry](),
-			pluginToolbarMsgIds:         util.NewHashMap[string, string](),
-			glanceActions:               util.NewHashMap[string, GlanceAction](),
-			sessionPluginQueries:        util.NewHashMap[string, *sessionPluginQueryState](),
-			lazyResultIcons:             util.NewHashMap[string, *lazyResultIconEntry](),
-			hostWatchdogStates:          map[string]*hostWatchdogState{},
-			hostWatchdogStop:            make(chan struct{}),
-			hostWatchdogDone:            make(chan struct{}),
-		}
+		managerInstance = newManager()
 		logger = util.GetLogger()
+		managerLoaded.Store(managerInstance)
 	})
 	return managerInstance
+}
+
+// getLoadedPluginManager returns the global manager only if already initialized,
+// avoiding lazy global initialization from asynchronous callbacks in isolated tests.
+func getLoadedPluginManager() *Manager {
+	return managerLoaded.Load()
+}
+
+// newManager wires independent owners without giving them access to query orchestration.
+func newManager() *Manager {
+	m := &Manager{
+		resultStore:                newQueryResultStore(),
+		pluginPreviews:             newPluginPreviewRegistry(),
+		queryScheduler:             newQueryScheduler(),
+		snapshotRefreshStates:      util.NewHashMap[string, snapshotRefreshState](),
+		externalSnapshotRefreshSem: make(chan struct{}, 2),
+		autoQueryHistory: newAutoQueryHistoryRecorder(autoRecordQueryHistoryDelay, func(ctx context.Context, query common.PlainQuery) {
+			setting.GetSettingManager().AddQueryHistory(ctx, query)
+		}),
+	}
+	m.lifecycle = newPluginLifecycle()
+	m.Widgets = &Widgets{
+		manager: m,
+		store: func() widgetLayoutStore {
+			return setting.GetSettingManager().GetWoxSetting(context.Background()).HomepageWidgetLayout
+		},
+		desktopStore: func() desktopWidgetLayoutStore {
+			return setting.GetSettingManager().GetWoxSetting(context.Background()).DesktopWidgetLayout
+		},
+		attempts:       util.NewHashMap[string, widgetAttempt](),
+		desktopActions: util.NewHashMap[string, desktopActionState](),
+	}
+	m.presentation = newPluginPresentation(m.lifecycle.GetPluginInstanceById, func() common.UI { return m.ui })
+	m.presentation.wake = m.lifecycle.useProcess
+	m.presentation.wakeGlance = m.lifecycle.useSelectedSurfaceProcess
+	m.lifecycle.anySessionVisible = func() bool { ui := m.GetUI(); return ui != nil && ui.HasAnyVisibleSession() }
+	m.lifecycle.pinnedOwners = func(ctx context.Context) map[string]bool {
+		if m.GetUI() == nil {
+			return nil
+		}
+		return m.pinnedProcessOwners(ctx, setting.GetSettingManager().GetWoxSetting(ctx).LaunchMode.Get())
+	}
+	m.lifecycle.releasePresentation = m.presentation.releasePlugin
+	return m
 }
 
 func (m *Manager) Start(ctx context.Context, ui common.UI) error {
 	m.ui = ui
 
-	loadErr := m.loadPlugins(ctx)
+	if !util.IsThirdPartyPluginsDisabled() {
+		m.lifecycle.alarms.Start(ctx, database.GetDB(), &m.lifecycle)
+	}
+	loadErr := m.lifecycle.loadPlugins(ctx)
 	if loadErr != nil {
+		m.lifecycle.alarms.Stop()
 		return fmt.Errorf("failed to load plugins: %w", loadErr)
 	}
+	if util.IsThirdPartyPluginsDisabled() {
+		return nil
+	}
 
-	// Start script plugin monitoring
-	util.Go(ctx, "start script plugin monitoring", func() {
-		m.startScriptPluginMonitoring(util.NewTraceContext())
-	})
+	m.lifecycle.startScriptPluginMonitoring(util.NewTraceContext())
+	m.lifecycle.startSingleFilePluginMonitoring(util.NewTraceContext())
 
 	// Start shared runtime host health monitoring
-	m.startHostWatchdog(ctx)
+	m.lifecycle.startHostWatchdog(ctx)
+	m.startPeriodicScheduler()
 
 	util.Go(ctx, "start store manager", func() {
 		GetStoreManager().Start(util.NewTraceContext())
@@ -259,922 +217,27 @@ func (m *Manager) Start(ctx context.Context, ui common.UI) error {
 	return nil
 }
 
-func (m *Manager) Stop(ctx context.Context) {
-	// Stop host health monitoring before tearing down hosts so the watchdog
-	// cannot mistake an intentional shutdown for a dead host.
-	m.stopHostWatchdog()
-
-	// Stop script plugin monitoring
-	if m.scriptPluginWatcher != nil {
-		m.scriptPluginWatcher.Close()
-	}
-
-	for _, host := range AllHosts {
-		host.Stop(ctx)
-	}
-}
-
-// pluginInstancesSnapshot returns a stable slice for concurrent readers.
-func (m *Manager) pluginInstancesSnapshot() []*Instance {
-	m.instancesMu.RLock()
-	defer m.instancesMu.RUnlock()
-	return append([]*Instance(nil), m.instances...)
-}
-
-func (m *Manager) appendPluginInstance(instance *Instance) {
-	m.instancesMu.Lock()
-	defer m.instancesMu.Unlock()
-	m.instances = append(m.instances, instance)
-}
-
-// removePluginInstances updates the shared instance list without racing readers.
-func (m *Manager) removePluginInstances(shouldRemove func(*Instance) bool) {
-	m.instancesMu.Lock()
-	defer m.instancesMu.Unlock()
-
-	remaining := m.instances[:0]
-	for _, instance := range m.instances {
-		if !shouldRemove(instance) {
-			remaining = append(remaining, instance)
-		}
-	}
-	m.instances = remaining
-}
-
 func (m *Manager) SetActiveBrowserUrl(url string) {
-	m.activeBrowserUrl = url
+	m.activeBrowserUrl.Store(url)
 }
 
-func (m *Manager) loadPlugins(ctx context.Context) error {
-	logger.Info(ctx, "start loading plugins")
-
-	// load system plugin first
-	m.loadSystemPlugins(ctx)
-
-	logger.Debug(ctx, "start loading user plugin metadata")
-	basePluginDirectory := util.GetLocation().GetPluginDirectory()
-	pluginDirectories, readErr := os.ReadDir(basePluginDirectory)
-	if readErr != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to read plugin directory (%s), continue without user plugins: %s", basePluginDirectory, readErr.Error()))
-		pluginDirectories = []os.DirEntry{}
-	}
-
-	var metaDataList []Metadata
-	for _, entry := range pluginDirectories {
-		if entry.Name() == ".DS_Store" {
-			continue
-		}
-		if !entry.IsDir() {
-			continue
-		}
-
-		pluginDirectory := path.Join(basePluginDirectory, entry.Name())
-		metadata, metadataErr := m.ParseMetadata(ctx, pluginDirectory)
-		if metadataErr != nil {
-			logger.Error(ctx, metadataErr.Error())
-			continue
-		}
-
-		//check if metadata already exist, only add newer version
-		existMetadata, exist := lo.Find(metaDataList, func(item Metadata) bool {
-			return item.Id == metadata.Id
-		})
-		if exist {
-			existVersion, existVersionErr := semver.NewVersion(existMetadata.Version)
-			currentVersion, currentVersionErr := semver.NewVersion(metadata.Version)
-			if existVersionErr == nil && currentVersionErr == nil {
-				if existVersion.GreaterThan(currentVersion) || existVersion.Equal(currentVersion) {
-					logger.Info(ctx, fmt.Sprintf("skip parse %s(%s) metadata, because it's already parsed(%s)", metadata.GetName(ctx), metadata.Version, existMetadata.Version))
-					continue
-				} else {
-					// remove older version
-					logger.Info(ctx, fmt.Sprintf("remove older metadata version %s(%s)", existMetadata.GetName(ctx), existMetadata.Version))
-					var newMetaDataList []Metadata
-					for _, item := range metaDataList {
-						if item.Id != existMetadata.Id {
-							newMetaDataList = append(newMetaDataList, item)
-						}
-					}
-					metaDataList = newMetaDataList
-				}
-			}
-		}
-		metaDataList = append(metaDataList, metadata)
-	}
-
-	// Load script plugins
-	scriptMetaDataList, err := m.loadScriptPlugins(ctx)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to load script plugins: %s", err.Error()))
-	} else {
-		metaDataList = append(metaDataList, scriptMetaDataList...)
-	}
-
-	logger.Info(ctx, fmt.Sprintf("start loading user plugins, found %d user plugins", len(metaDataList)))
-
-	for _, host := range AllHosts {
-		util.Go(ctx, fmt.Sprintf("[%s] start host", host.GetRuntime(ctx)), func() {
-			newCtx := util.NewTraceContext()
-			hostErr := host.Start(newCtx)
-			if hostErr != nil {
-				logger.Error(newCtx, fmt.Errorf("[%s HOST] %w", host.GetRuntime(newCtx), hostErr).Error())
-				return
-			}
-
-			for _, metadata := range metaDataList {
-				if !strings.EqualFold(metadata.Runtime, string(host.GetRuntime(newCtx))) {
-					continue
-				}
-
-				loadErr := m.loadHostPlugin(newCtx, host, metadata)
-				if loadErr != nil {
-					logger.Error(newCtx, fmt.Errorf("[%s HOST] %w", host.GetRuntime(newCtx), loadErr).Error())
-					continue
-				}
-			}
-		})
-	}
-
-	return nil
+func (m *Manager) lastBrowserURL() string {
+	url, _ := m.activeBrowserUrl.Load().(string)
+	return url
 }
 
-// loadScriptPlugins loads script plugins from the user script plugins directory
-func (m *Manager) loadScriptPlugins(ctx context.Context) ([]Metadata, error) {
-	logger.Debug(ctx, "start loading script plugin metadata")
-
-	userScriptPluginDirectory := util.GetLocation().GetUserScriptPluginsDirectory()
-	scriptFiles, readErr := os.ReadDir(userScriptPluginDirectory)
-	if readErr != nil {
-		return nil, fmt.Errorf("failed to read user script plugin directory: %w", readErr)
-	}
-
-	var metaDataList []Metadata
-	for _, entry := range scriptFiles {
-		if entry.Name() == ".DS_Store" || entry.Name() == "README.md" {
-			continue
-		}
-		if entry.IsDir() {
-			continue
-		}
-
-		scriptPath := path.Join(userScriptPluginDirectory, entry.Name())
-		metadata, metadataErr := m.ParseScriptMetadata(ctx, scriptPath)
-		if metadataErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to parse script plugin metadata for %s: %s", entry.Name(), metadataErr.Error()))
-			continue
-		}
-
-		metaDataList = append(metaDataList, metadata)
-	}
-
-	logger.Debug(ctx, fmt.Sprintf("found %d script plugins", len(metaDataList)))
-	return metaDataList, nil
-}
-
-func (m *Manager) ReloadPlugin(ctx context.Context, metadata Metadata) error {
-	logger.Info(ctx, fmt.Sprintf("start reloading dev plugin: %s", metadata.GetName(ctx)))
-
-	pluginHost, exist := lo.Find(AllHosts, func(item Host) bool {
-		return strings.EqualFold(string(item.GetRuntime(ctx)), metadata.Runtime)
-	})
-	if !exist {
-		return fmt.Errorf("unsupported runtime: %s", metadata.Runtime)
-	}
-
-	pluginInstance, pluginInstanceExist := lo.Find(m.pluginInstancesSnapshot(), func(item *Instance) bool {
-		return item.Metadata.Id == metadata.Id
-	})
-	if pluginInstanceExist {
-		logger.Info(ctx, fmt.Sprintf("plugin(%s) is loaded, unload first", metadata.GetName(ctx)))
-		m.UnloadPlugin(ctx, pluginInstance)
-	} else {
-		logger.Info(ctx, fmt.Sprintf("plugin(%s) is not loaded, skip unload", metadata.GetName(ctx)))
-	}
-
-	loadErr := m.loadHostPlugin(ctx, pluginHost, metadata)
-	if loadErr != nil {
-		return loadErr
-	}
-
-	return nil
-}
-
-func (m *Manager) loadHostPlugin(ctx context.Context, host Host, metadata Metadata) error {
-	// Plugin loading is the final shared gate for startup, local installs, and dev
-	// reloads. Install-time checks can be bypassed by existing files on disk, so
-	// keep this guard here to prevent incompatible plugins from entering runtime hosts.
-	if err := ensureWoxVersionSupported(metadata.GetName(ctx), metadata.MinWoxVersion); err != nil {
-		return err
-	}
-
-	loadStartTimestamp := util.GetSystemTimestamp()
-	plugin, loadErr := host.LoadPlugin(ctx, metadata, metadata.Directory)
-	if loadErr != nil {
-		logger.Error(ctx, fmt.Errorf("[%s HOST] failed to load plugin: %w", host.GetRuntime(ctx), loadErr).Error())
-		return loadErr
-	}
-	loadFinishTimestamp := util.GetSystemTimestamp()
-
-	instance := &Instance{
-		Metadata:              metadata,
-		PluginDirectory:       metadata.Directory,
-		Plugin:                plugin,
-		Host:                  host,
-		RuntimeLoaded:         true,
-		LoadStartTimestamp:    loadStartTimestamp,
-		LoadFinishedTimestamp: loadFinishTimestamp,
-		IsDevPlugin:           metadata.IsDev,
-		DevPluginDirectory:    metadata.DevPluginDirectory,
-	}
-	instance.API = NewAPI(instance)
-	pluginSetting, settingErr := setting.GetSettingManager().LoadPluginSetting(ctx, metadata.Id, metadata.SettingDefinitions.ToMap())
-	if settingErr != nil {
-		instance.API.Log(ctx, LogLevelError, fmt.Errorf("[SYS] failed to load plugin[%s] setting: %w", metadata.GetName(ctx), settingErr).Error())
-		return settingErr
-	}
-	instance.Setting = pluginSetting
-
-	m.appendPluginInstance(instance)
-
-	if pluginSetting.Disabled.Get() {
-		logger.Info(ctx, fmt.Errorf("[%s HOST] plugin is disabled by user, skip init: %s", host.GetRuntime(ctx), metadata.GetName(ctx)).Error())
-		instance.API.Log(ctx, LogLevelWarning, fmt.Sprintf("[SYS] plugin is disabled by user, skip init: %s", metadata.GetName(ctx)))
-		return nil
-	}
-
-	util.Go(ctx, fmt.Sprintf("[%s] init plugin", metadata.GetName(ctx)), func() {
-		m.initPlugin(ctx, instance)
-	})
-
-	return nil
-}
-
-func (m *Manager) LoadPlugin(ctx context.Context, pluginDirectory string) error {
-	metadata, parseErr := m.ParseMetadata(ctx, pluginDirectory)
-	if parseErr != nil {
-		return parseErr
-	}
-
-	pluginHost, exist := lo.Find(AllHosts, func(item Host) bool {
-		return strings.EqualFold(string(item.GetRuntime(ctx)), metadata.Runtime)
-	})
-	if !exist {
-		return fmt.Errorf("unsupported runtime: %s", metadata.Runtime)
-	}
-
-	// Ensure host is started before loading the plugin
-	if !pluginHost.IsStarted(ctx) {
-		if err := pluginHost.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start host for runtime %s: %w", metadata.Runtime, err)
-		}
-	}
-
-	loadErr := m.loadHostPlugin(ctx, pluginHost, metadata)
-	if loadErr != nil {
-		return loadErr
-	}
-
-	return nil
-}
-
-func (m *Manager) UnloadPlugin(ctx context.Context, pluginInstance *Instance) {
-	m.deactivatePlugin(ctx, pluginInstance)
-
-	m.removePluginInstances(func(instance *Instance) bool {
-		return instance.Metadata.Id == pluginInstance.Metadata.Id
-	})
-}
-
-// DisablePlugin marks a plugin disabled and releases its runtime resources
-// while keeping the instance visible to settings and store views.
-func (m *Manager) DisablePlugin(ctx context.Context, pluginId string) error {
-	pluginInstance := m.GetPluginInstanceById(pluginId)
-	if pluginInstance == nil {
-		return fmt.Errorf("can't find plugin")
-	}
-	if err := pluginInstance.Setting.Disabled.Set(true); err != nil {
-		return err
-	}
-	m.deactivatePlugin(ctx, pluginInstance)
-	return nil
-}
-
-// EnablePlugin marks a plugin enabled and initializes its runtime if it was
-// previously deactivated by DisablePlugin.
-func (m *Manager) EnablePlugin(ctx context.Context, pluginId string) error {
-	pluginInstance := m.GetPluginInstanceById(pluginId)
-	if pluginInstance == nil {
-		return fmt.Errorf("can't find plugin")
-	}
-	if err := pluginInstance.Setting.Disabled.Set(false); err != nil {
-		return err
-	}
-	if err := m.activatePlugin(ctx, pluginInstance); err != nil {
-		_ = pluginInstance.Setting.Disabled.Set(true)
-		return err
-	}
-	return nil
-}
-
-// deactivatePlugin runs plugin unload callbacks and releases host runtime state
-// without removing the instance from the installed plugin list.
-func (m *Manager) deactivatePlugin(ctx context.Context, pluginInstance *Instance) {
-	if pluginInstance == nil {
-		return
-	}
-	if pluginInstance.Initialized {
-		for _, callback := range pluginInstance.UnloadCallbacks {
-			callback(ctx)
-		}
-	}
-	m.clearRuntimeCallbacks(pluginInstance)
-	pluginInstance.Initialized = false
-
-	if pluginInstance.Host != nil && pluginInstance.RuntimeLoaded {
-		pluginInstance.Host.UnloadPlugin(ctx, pluginInstance.Metadata)
-		pluginInstance.RuntimeLoaded = false
-		pluginInstance.Plugin = nil
-	}
-}
-
-// activatePlugin loads host runtime state if needed and runs Init once for the
-// current enabled lifecycle.
-func (m *Manager) activatePlugin(ctx context.Context, pluginInstance *Instance) error {
-	if pluginInstance == nil {
-		return fmt.Errorf("can't find plugin")
-	}
-	if pluginInstance.Initialized {
-		return nil
-	}
-	if pluginInstance.Host != nil && !pluginInstance.RuntimeLoaded {
-		if !pluginInstance.Host.IsStarted(ctx) {
-			if err := pluginInstance.Host.Start(ctx); err != nil {
-				return fmt.Errorf("failed to start host for runtime %s: %w", pluginInstance.Metadata.Runtime, err)
-			}
-		}
-		loadedPlugin, err := pluginInstance.Host.LoadPlugin(ctx, pluginInstance.Metadata, pluginInstance.PluginDirectory)
-		if err != nil {
-			return err
-		}
-		pluginInstance.Plugin = loadedPlugin
-		pluginInstance.RuntimeLoaded = true
-	}
-	if pluginInstance.Plugin == nil {
-		return fmt.Errorf("plugin runtime is not loaded: %s", pluginInstance.Metadata.GetName(ctx))
-	}
-	m.initPlugin(ctx, pluginInstance)
-	return nil
-}
-
-// clearRuntimeCallbacks drops callbacks registered during Init so a later
-// enable starts from a clean plugin lifecycle.
-func (m *Manager) clearRuntimeCallbacks(pluginInstance *Instance) {
-	pluginInstance.DynamicSettingCallbacks = nil
-	pluginInstance.SettingChangeCallbacks = nil
-	pluginInstance.DeepLinkCallbacks = nil
-	pluginInstance.UnloadCallbacks = nil
-	pluginInstance.MRURestoreCallbacks = nil
-	pluginInstance.PluginCommandHandlers = nil
-	pluginInstance.EnterPluginQueryCallbacks = nil
-	pluginInstance.LeavePluginQueryCallbacks = nil
-	pluginInstance.RuntimeQueryCommands = nil
-}
-
-func (m *Manager) RestartHostForRuntime(ctx context.Context, runtime Runtime, skipPluginIDs []string, progressCallback UninstallProgressCallback) error {
-	// Serialize with the host watchdog so a dead host is never restarted twice
-	// concurrently (watchdog + settings/uninstall).
-	m.hostRestartMu.Lock()
-	defer m.hostRestartMu.Unlock()
-
-	pluginHost, exist := lo.Find(AllHosts, func(item Host) bool {
-		return strings.EqualFold(string(item.GetRuntime(ctx)), string(runtime))
-	})
-	if !exist {
-		return fmt.Errorf("unsupported runtime: %s", runtime)
-	}
-
-	return m.restartHostInternal(ctx, pluginHost, skipPluginIDs, progressCallback)
-}
-
-// restartHostInternal stops and restarts a shared runtime host process, then
-// reloads every plugin of that runtime so the shared process returns to a
-// consistent state. It is shared by user-triggered restarts (settings/uninstall)
-// and the host watchdog, so it must be called with m.hostRestartMu held.
-func (m *Manager) restartHostInternal(ctx context.Context, pluginHost Host, skipPluginIDs []string, progressCallback UninstallProgressCallback) error {
-	runtime := pluginHost.GetRuntime(ctx)
-
-	skipPluginIDSet := make(map[string]struct{}, len(skipPluginIDs))
-	for _, pluginID := range skipPluginIDs {
-		skipPluginIDSet[pluginID] = struct{}{}
-	}
-
-	var reloadMetadataList []Metadata
-	for _, instance := range m.pluginInstancesSnapshot() {
-		if !strings.EqualFold(instance.Metadata.Runtime, string(runtime)) {
-			continue
-		}
-		if _, shouldSkip := skipPluginIDSet[instance.Metadata.Id]; shouldSkip {
-			continue
-		}
-		reloadMetadataList = append(reloadMetadataList, instance.Metadata)
-	}
-
-	// Bug fix: a shared runtime host can keep process-wide native modules loaded even after one
-	// plugin unregisters. Restart the host so uninstall can retry with fresh process state.
-	pluginHost.Stop(ctx)
-
-	if progressCallback != nil {
-		progressCallback(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_uninstall_progress_starting_host"))
-	}
-	if err := pluginHost.Start(ctx); err != nil {
-		return fmt.Errorf("failed to restart %s host: %w", runtime, err)
-	}
-
-	// Replace stale runtime instances only after the new host is available, then rebuild the
-	// remaining plugins from metadata so the shared runtime returns to a consistent state.
-	m.removePluginInstances(func(instance *Instance) bool {
-		return strings.EqualFold(instance.Metadata.Runtime, string(runtime))
-	})
-
-	if len(reloadMetadataList) == 0 {
-		return nil
-	}
-
-	var reloadErrors []string
-	for _, metadata := range reloadMetadataList {
-		if progressCallback != nil {
-			progressCallback(fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "i18n:plugin_uninstall_progress_restoring_runtime_plugin"), metadata.GetName(ctx)))
-		}
-		if err := m.loadHostPlugin(ctx, pluginHost, metadata); err != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to reload %s plugin %s(%s) after host restart: %s", runtime, metadata.GetName(ctx), metadata.Version, err.Error()))
-			reloadErrors = append(reloadErrors, fmt.Sprintf("%s(%s)", metadata.GetName(ctx), metadata.Version))
-		}
-	}
-
-	if len(reloadErrors) > 0 {
-		return fmt.Errorf("failed to reload %s host plugins after restart: %s", runtime, strings.Join(reloadErrors, ", "))
-	}
-
-	return nil
-}
-
-func (m *Manager) loadSystemPlugins(ctx context.Context) {
-	start := util.GetSystemTimestamp()
-	logger.Info(ctx, fmt.Sprintf("start loading system plugins, found %d system plugins", len(AllSystemPlugin)))
-
-	// Native startup invokes plugin loading on the UI thread before the platform
-	// event loop begins. Keep system plugin initialization on that thread because
-	// plugins may synchronously call mainthread; waiting here for parallel plugin
-	// goroutines would deadlock with their dispatch to the blocked UI thread.
-	for _, plugin := range AllSystemPlugin {
-		metadata := plugin.GetMetadata()
-		// System plugins use Wox's central i18n keys directly. The old path
-		// flattened every central language file into every system plugin metadata,
-		// which duplicated the same translation maps across all system plugins.
-		// Metadata.translate already falls back to TranslateWox, so keeping the
-		// central translations owned by the i18n manager preserves behavior while
-		// avoiding the per-plugin live heap copy.
-		instance := &Instance{
-			Metadata:              metadata,
-			Plugin:                plugin,
-			Host:                  nil,
-			IsSystemPlugin:        true,
-			RuntimeLoaded:         true,
-			PluginDirectory:       metadata.Directory,
-			LoadStartTimestamp:    util.GetSystemTimestamp(),
-			LoadFinishedTimestamp: util.GetSystemTimestamp(),
-		}
-		instance.API = NewAPI(instance)
-
-		startTimestamp := util.GetSystemTimestamp()
-		pluginSetting, settingErr := setting.GetSettingManager().LoadPluginSetting(ctx, metadata.Id, metadata.SettingDefinitions.ToMap())
-		if settingErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to load system plugin[%s] setting, use default plugin setting. err: %s", metadata.GetName(ctx), settingErr.Error()))
-			continue
-		}
-
-		instance.Setting = pluginSetting
-		if util.GetSystemTimestamp()-startTimestamp > 100 {
-			logger.Warn(ctx, fmt.Sprintf("load system plugin[%s] setting too slow, cost %d ms", metadata.GetName(ctx), util.GetSystemTimestamp()-startTimestamp))
-		}
-		if pluginSetting.Disabled.Get() {
-			logger.Info(ctx, fmt.Sprintf("system plugin is disabled by user, skip init: %s", metadata.GetName(ctx)))
-			// Keep the instance discoverable so EnablePlugin can initialize it later.
-			m.appendPluginInstance(instance)
-			continue
-		}
-
-		// Init plugin BEFORE adding to instances list
-		// This ensures the plugin is fully initialized before it can be queried
-		m.initPlugin(util.NewTraceContext(), instance)
-		m.appendPluginInstance(instance)
-	}
-	close(m.systemPluginsReady)
-
-	logger.Debug(ctx, fmt.Sprintf("finish loading system plugins, cost %d ms", util.GetSystemTimestamp()-start))
-}
-
-func (m *Manager) initPlugin(ctx context.Context, instance *Instance) {
-	logger.Info(ctx, fmt.Sprintf("start init plugin: %s", instance.Metadata.GetName(ctx)))
-	instance.InitStartTimestamp = util.GetSystemTimestamp()
-	instance.Plugin.Init(ctx, InitParams{
-		API:             instance.API,
-		PluginDirectory: instance.PluginDirectory,
-	})
-	instance.Initialized = true
-	instance.InitFinishedTimestamp = util.GetSystemTimestamp()
-	logger.Info(ctx, fmt.Sprintf("init plugin %s finished, cost %d ms", instance.Metadata.GetName(ctx), instance.InitFinishedTimestamp-instance.InitStartTimestamp))
-}
-
-func (m *Manager) ParseMetadata(ctx context.Context, pluginDirectory string) (Metadata, error) {
-	configPath := path.Join(pluginDirectory, "plugin.json")
-	if _, statErr := os.Stat(configPath); statErr != nil {
-		return Metadata{}, fmt.Errorf("missing plugin.json file in %s", configPath)
-	}
-
-	metadataJson, err := os.ReadFile(configPath)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("failed to read plugin.json file: %w", err)
-	}
-
-	var metadata Metadata
-	unmarshalErr := json.Unmarshal(metadataJson, &metadata)
-	if unmarshalErr != nil {
-		return Metadata{}, fmt.Errorf("failed to unmarshal plugin.json file (%s): %w", pluginDirectory, unmarshalErr)
-	}
-
-	if len(metadata.TriggerKeywords) == 0 {
-		return Metadata{}, fmt.Errorf("missing trigger keywords in plugin.json file (%s)", pluginDirectory)
-	}
-	if !IsSupportedRuntime(metadata.Runtime) {
-		return Metadata{}, fmt.Errorf("unsupported runtime in plugin.json file (%s), runtime=%s", pluginDirectory, metadata.Runtime)
-	}
-	if !IsAllSupportedOS(metadata.SupportedOS) {
-		return Metadata{}, fmt.Errorf("unsupported os in plugin.json file (%s), os=%s", pluginDirectory, metadata.SupportedOS)
-	}
-	if err := metadata.ValidateGlances(); err != nil {
-		// Global Glance selections are persisted as PluginId + GlanceId, so the
-		// backend must reject ambiguous plugin-local ids before settings can point
-		// at a candidate that cannot be resolved deterministically.
-		return Metadata{}, fmt.Errorf("invalid glances in plugin.json file (%s): %w", pluginDirectory, err)
-	}
-
-	metadata.Directory = pluginDirectory
-	metadata.LoadPluginI18nFromDirectory(ctx)
-
-	return metadata, nil
-}
-
-// ParseScriptMetadata parses metadata from script plugin file comments
-// Supports formats:
-// 1. JSON block format (preferred): # { ... } with complete plugin.json structure
-func (m *Manager) ParseScriptMetadata(ctx context.Context, scriptPath string) (Metadata, error) {
-	content, err := os.ReadFile(scriptPath)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("failed to read script file: %w", err)
-	}
-
-	lines := strings.Split(string(content), "\n")
-
-	// Parse JSON block format
-	var jsonBuilder strings.Builder
-	inJsonBlock := false
-	jsonStartLine := -1
-	braceDepth := 0
-
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		// Stop parsing when we reach non-comment lines (except shebang)
-		if !strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "#!/") {
-			if trimmed != "" {
-				break
-			}
-			continue
-		}
-
-		// Remove comment markers
-		cleaned := strings.TrimPrefix(trimmed, "#")
-		cleaned = strings.TrimPrefix(cleaned, "//")
-		cleaned = strings.TrimSpace(cleaned)
-
-		// Check for JSON block start
-		if !inJsonBlock && cleaned == "{" {
-			inJsonBlock = true
-			jsonStartLine = i
-			braceDepth = 1
-			jsonBuilder.WriteString(cleaned)
-			continue
-		}
-
-		// Collect JSON content
-		if inJsonBlock {
-			jsonBuilder.WriteString("\n")
-			jsonBuilder.WriteString(cleaned)
-
-			// Track brace depth
-			for _, ch := range cleaned {
-				if ch == '{' {
-					braceDepth++
-				} else if ch == '}' {
-					braceDepth--
-				}
-			}
-
-			// Check for JSON block end (when braces are balanced)
-			if braceDepth == 0 {
-				// Try to parse the collected JSON
-				jsonStr := jsonBuilder.String()
-				var metadata Metadata
-				unmarshalErr := json.Unmarshal([]byte(jsonStr), &metadata)
-				if unmarshalErr != nil {
-					return Metadata{}, fmt.Errorf("failed to parse JSON metadata block (starting at line %d): %w", jsonStartLine+1, unmarshalErr)
-				}
-
-				// Set script-specific fields
-				metadata.Runtime = string(PLUGIN_RUNTIME_SCRIPT)
-				metadata.Entry = filepath.Base(scriptPath)
-				metadata.Directory = filepath.Dir(scriptPath)
-				metadata.LoadPluginI18nFromDirectory(ctx)
-
-				// Validate and set defaults
-				return m.validateAndSetScriptMetadataDefaults(metadata)
-			}
-		}
-	}
-
-	// No JSON block found
-	return Metadata{}, fmt.Errorf("no JSON metadata block found in script file. Script plugins must define metadata as a JSON object in comments")
-}
-
-// validateAndSetScriptMetadataDefaults validates required fields and sets default values
-func (m *Manager) validateAndSetScriptMetadataDefaults(metadata Metadata) (Metadata, error) {
-	// Validate required fields
-	if metadata.Id == "" {
-		return Metadata{}, fmt.Errorf("missing required field: Id")
-	}
-	if metadata.GetName(context.Background()) == "" {
-		return Metadata{}, fmt.Errorf("missing required field: Name")
-	}
-	if len(metadata.TriggerKeywords) == 0 {
-		return Metadata{}, fmt.Errorf("missing required field: TriggerKeywords")
-	}
-
-	// Set default values
-	if metadata.Author == "" {
-		metadata.Author = "Unknown"
-	}
-	if metadata.GetDescription(context.Background()) == "" {
-		metadata.Description = "A script plugin"
-	}
-	if metadata.Icon == "" {
-		metadata.Icon = "emoji:📝"
-	}
-	if metadata.MinWoxVersion == "" {
-		// Script plugins can omit MinWoxVersion in their inline metadata. Use the
-		// same default as packaged plugins so the later compatibility check has a
-		// concrete semantic floor instead of treating the field as absent.
-		metadata.MinWoxVersion = defaultMinWoxVersion
-	}
-	if metadata.Version == "" {
-		metadata.Version = "1.0.0"
-	}
-
-	// Set supported OS to all platforms by default
-	if len(metadata.SupportedOS) == 0 {
-		metadata.SupportedOS = []string{"Windows", "Linux", "Macos"}
-	}
-
-	return metadata, nil
-}
-
-// startScriptPluginMonitoring starts monitoring the user script plugins directory for changes
-func (m *Manager) startScriptPluginMonitoring(ctx context.Context) {
-	userScriptPluginDirectory := util.GetLocation().GetUserScriptPluginsDirectory()
-
-	// Create file system watcher
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("Failed to create script plugin watcher: %s", err.Error()))
-		return
-	}
-
-	m.scriptPluginWatcher = watcher
-
-	// Add the script plugins directory to the watcher
-	err = watcher.Add(userScriptPluginDirectory)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("Failed to watch script plugin directory: %s", err.Error()))
-		watcher.Close()
-		return
-	}
-
-	logger.Info(ctx, fmt.Sprintf("Started monitoring script plugins directory: %s", userScriptPluginDirectory))
-
-	// Start watching for events
-	for {
-		select {
-		case event, ok := <-watcher.Events:
-			if !ok {
-				logger.Info(ctx, "Script plugin watcher closed")
-				return
-			}
-			m.handleScriptPluginEvent(ctx, event)
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				logger.Info(ctx, "Script plugin watcher error channel closed")
-				return
-			}
-			logger.Error(ctx, fmt.Sprintf("Script plugin watcher error: %s", err.Error()))
-		case <-ctx.Done():
-			logger.Info(ctx, "Script plugin monitoring stopped due to context cancellation")
-			watcher.Close()
-			return
-		}
-	}
-}
-
-// handleScriptPluginEvent handles file system events for script plugins
-func (m *Manager) handleScriptPluginEvent(ctx context.Context, event fsnotify.Event) {
-	// Skip non-script files and temporary files
-	fileName := filepath.Base(event.Name)
-	if strings.HasPrefix(fileName, ".") || strings.HasSuffix(fileName, "~") || strings.HasSuffix(fileName, ".tmp") {
-		return
-	}
-
-	// Skip directories
-	if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
-		return
-	}
-
-	logger.Info(ctx, fmt.Sprintf("Script plugin file event: %s (%s)", event.Name, event.Op))
-
-	switch event.Op {
-	case fsnotify.Create, fsnotify.Write:
-		// File created or modified - reload the plugin
-		m.debounceScriptPluginReload(ctx, event.Name, "file changed")
-	case fsnotify.Remove, fsnotify.Rename:
-		// File deleted or renamed - unload the plugin
-		m.unloadScriptPluginByPath(ctx, event.Name)
-	case fsnotify.Chmod:
-		// File permissions changed - ignore for now
-		logger.Debug(ctx, fmt.Sprintf("Script plugin file permissions changed: %s", event.Name))
-	}
-}
-
-// debounceScriptPluginReload debounces script plugin reload to avoid multiple reloads in a short time
-func (m *Manager) debounceScriptPluginReload(ctx context.Context, scriptPath, reason string) {
-	fileName := filepath.Base(scriptPath)
-
-	// Cancel existing timer if any
-	if timer, exists := m.scriptReloadTimers.Load(fileName); exists {
-		timer.Stop()
-	}
-
-	// Create new timer
-	timer := time.AfterFunc(2*time.Second, func() {
-		m.reloadScriptPlugin(util.NewTraceContext(), scriptPath, reason)
-		m.scriptReloadTimers.Delete(fileName)
-	})
-
-	m.scriptReloadTimers.Store(fileName, timer)
-}
-
-// reloadScriptPlugin reloads a script plugin
-func (m *Manager) reloadScriptPlugin(ctx context.Context, scriptPath, reason string) {
-	logger.Info(ctx, fmt.Sprintf("Reloading script plugin: %s, reason: %s", scriptPath, reason))
-
-	// Check if file still exists
-	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
-		logger.Warn(ctx, fmt.Sprintf("Script plugin file no longer exists: %s", scriptPath))
-		return
-	}
-
-	// Parse metadata from the script file
-	metadata, err := m.ParseScriptMetadata(ctx, scriptPath)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("Failed to parse script plugin metadata: %s", err.Error()))
-		return
-	}
-
-	// Find and unload existing plugin instance if any
-	existingInstance, exists := lo.Find(m.pluginInstancesSnapshot(), func(instance *Instance) bool {
-		return instance.Metadata.Id == metadata.Id
-	})
-	if exists {
-		logger.Info(ctx, fmt.Sprintf("Unloading existing script plugin instance: %s", metadata.GetName(ctx)))
-		m.UnloadPlugin(ctx, existingInstance)
-	}
-
-	// Find script plugin host
-	scriptHost, hostExists := lo.Find(AllHosts, func(host Host) bool {
-		return host.GetRuntime(ctx) == PLUGIN_RUNTIME_SCRIPT
-	})
-	if !hostExists {
-		logger.Error(ctx, "Script plugin host not found")
-		return
-	}
-
-	// Load the plugin
-	err = m.loadHostPlugin(ctx, scriptHost, metadata)
-	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("Failed to reload script plugin: %s", err.Error()))
-		return
-	}
-
-	logger.Info(ctx, fmt.Sprintf("Successfully reloaded script plugin: %s", metadata.GetName(ctx)))
-}
-
-// unloadScriptPluginByPath unloads a script plugin by its file path
-func (m *Manager) unloadScriptPluginByPath(ctx context.Context, scriptPath string) {
-	fileName := filepath.Base(scriptPath)
-	logger.Info(ctx, fmt.Sprintf("Unloading script plugin: %s", fileName))
-
-	// Find plugin instance by script file name
-	var pluginToUnload *Instance
-	for _, instance := range m.pluginInstancesSnapshot() {
-		if instance.Metadata.Runtime == string(PLUGIN_RUNTIME_SCRIPT) && instance.Metadata.Entry == fileName {
-			pluginToUnload = instance
-			break
-		}
-	}
-
-	if pluginToUnload != nil {
-		logger.Info(ctx, fmt.Sprintf("Found script plugin to unload: %s", pluginToUnload.Metadata.GetName(ctx)))
-		m.UnloadPlugin(ctx, pluginToUnload)
-	} else {
-		logger.Debug(ctx, fmt.Sprintf("No script plugin found for file: %s", fileName))
-	}
-}
-
-// WaitForSystemPlugins blocks until all system plugins have finished loading and initializing.
-// This is useful for tests or callers that need to ensure all plugins are ready before querying.
-func (m *Manager) WaitForSystemPlugins() {
-	<-m.systemPluginsReady
-}
-
-func (m *Manager) GetPluginInstances() []*Instance {
-	return m.pluginInstancesSnapshot()
-}
-
-func (m *Manager) GetPluginInstanceById(pluginId string) *Instance {
-	for _, instance := range m.pluginInstancesSnapshot() {
-		if instance.Metadata.Id == pluginId {
-			return instance
-		}
-	}
-	return nil
-}
-
-// GetSystemPlugin returns the SystemPlugin implementation for the given plugin ID,
-// or nil if the plugin is not found or not a system plugin.
-func (m *Manager) GetSystemPlugin(pluginId string) SystemPlugin {
-	instance := m.GetPluginInstanceById(pluginId)
-	if instance == nil || !instance.IsSystemPlugin {
-		return nil
-	}
-	return instance.Plugin.(SystemPlugin)
-}
-
-// InvokePluginCommand routes a plugin-to-plugin command to the target plugin.
-func (m *Manager) InvokePluginCommand(ctx context.Context, caller *Instance, request PluginCommandRequest) (PluginCommandResult, error) {
-	if strings.TrimSpace(request.PluginId) == "" {
-		return PluginCommandResult{}, fmt.Errorf("plugin command target is empty")
-	}
-	if strings.TrimSpace(request.Command) == "" {
-		return PluginCommandResult{}, fmt.Errorf("plugin command is empty")
-	}
-
-	target := m.GetPluginInstanceById(request.PluginId)
-	if target == nil {
-		return PluginCommandResult{}, fmt.Errorf("plugin command target not found: %s", request.PluginId)
-	}
-	if len(target.PluginCommandHandlers) == 0 {
-		return PluginCommandResult{}, fmt.Errorf("plugin command target has no handler: %s", target.Metadata.GetName(ctx))
-	}
-
-	if request.Data == nil {
-		request.Data = common.ContextData{}
-	}
-
-	callerName := ""
-	if caller != nil {
-		callerName = caller.Metadata.GetName(ctx)
-	}
-	logger.Info(ctx, fmt.Sprintf("invoke plugin command: caller=%s target=%s command=%s", callerName, target.Metadata.GetName(ctx), request.Command))
-
-	for _, handler := range target.PluginCommandHandlers {
-		result := handler(ctx, request)
-		if result.Handled {
-			return result, nil
-		}
-	}
-
-	return PluginCommandResult{Handled: false, Message: "plugin command not handled"}, nil
+func pluginInstanceDisabled(instance *Instance) bool {
+	if instance == nil || instance.Setting == nil || instance.Setting.Disabled == nil {
+		return false
+	}
+	return instance.Setting.Disabled.Get()
 }
 
 func (m *Manager) canOperateQuery(ctx context.Context, pluginInstance *Instance, query Query) bool {
-	if pluginInstance.Setting.Disabled.Get() {
+	if pluginInstance.IsOfflineSuspended() {
+		return false
+	}
+	if pluginInstanceDisabled(pluginInstance) {
 		return false
 	}
 
@@ -1189,14 +252,12 @@ func (m *Manager) canOperateQuery(ctx context.Context, pluginInstance *Instance,
 	}
 
 	if query.Type == QueryTypeSelection {
-		// If the selection query carries a trigger keyword (parsed from QueryText),
-		// only route it to the plugin that owns that keyword, so users can configure
-		// a hotkey like "select " to target one specific plugin instead of all.
-		if query.TriggerKeyword != "" {
-			return lo.Contains(pluginInstance.GetTriggerKeywords(), query.TriggerKeyword)
+		// Keyword-targeted and global selection both require the querySelection
+		// feature. Matching a trigger keyword alone must not deliver a file
+		// selection to a plugin that never declared that capability.
+		if query.TriggerKeyword != "" && !lo.Contains(pluginInstance.GetTriggerKeywords(), query.TriggerKeyword) {
+			return false
 		}
-		// No trigger keyword: fall back to old behavior - deliver to all plugins
-		// that have declared the querySelection feature.
 		return pluginInstance.Metadata.IsSupportFeature(MetadataFeatureQuerySelection)
 	}
 
@@ -1235,10 +296,10 @@ func (m *Manager) buildMetadataBackedQueryLayout(ctx context.Context, pluginInst
 
 	iconImg, parseErr := common.ParseWoxImage(pluginInstance.Metadata.Icon)
 	if parseErr == nil {
-		convertedIcon := common.ConvertIcon(ctx, iconImg, pluginInstance.PluginDirectory)
+		convertedIcon := pluginInstance.ConvertIcon(ctx, iconImg)
 		layout.Icon = &convertedIcon
 	} else {
-		logger.Error(ctx, fmt.Sprintf("failed to parse icon: %s", parseErr.Error()))
+		logger.Error(ctx, fmt.Sprintf("failed to parse icon: %s", diagnostic.ErrorKind(parseErr)))
 	}
 
 	defaultWidthRatio := 0.4
@@ -1267,6 +328,7 @@ func (m *Manager) buildMetadataBackedQueryLayout(ctx context.Context, pluginInst
 
 func (m *Manager) mergeQueryLayouts(metadataLayout QueryLayout, responseLayout QueryLayout) QueryLayout {
 	merged := metadataLayout
+	merged.Interactions = responseLayout.Interactions
 
 	if responseLayout.Icon != nil && !responseLayout.Icon.IsEmpty() {
 		merged.Icon = responseLayout.Icon
@@ -1282,25 +344,37 @@ func (m *Manager) mergeQueryLayouts(metadataLayout QueryLayout, responseLayout Q
 	if responseLayout.ChatMode {
 		merged.ChatMode = true
 	}
+	if responseLayout.WindowWidth > 0 {
+		merged.WindowWidth = responseLayout.WindowWidth
+	}
+	if responseLayout.WindowHeight > 0 {
+		merged.WindowHeight = responseLayout.WindowHeight
+	}
 
 	return merged
 }
 
-func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, query Query) (response QueryResponse) {
+func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, query Query, homepage *queryHomepageSnapshot) (response QueryResponse, recovered bool) {
 	query = m.applyScopeForPlugin(query, pluginInstance)
+	query.ContextData = query.contextDataForPlugin(pluginInstance.Metadata.Id)
 	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
 	queryForPluginStart := util.GetSystemTimestamp()
 	queryForPluginTimingStart := time.Now()
+	var startLogUs int64
 	if tracker := timetracking.New("query_for_plugin_start"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetRawString("plugin", pluginLabel)
+		startLogStart := time.Now()
 		tracker.Log(ctx)
+		startLogUs = time.Since(startLogStart).Microseconds()
 	}
+	afterStartLog := time.Now()
 	input := pluginQueryInput{
 		query:        query,
 		queryContext: BuildQueryContext(query, pluginInstance),
 	}
-	defer util.GoRecover(ctx, fmt.Sprintf("<%s> query panic", pluginInstance.GetName(ctx)), func(err error) {
+	defer util.GoRecover(ctx, fmt.Sprintf("<%s> query panic", queryDiagnosticPluginLabel(pluginInstance)), func(err error) {
+		recovered = true
 		if tracker := timetracking.New("query_for_plugin_recovered"); tracker.Enabled() {
 			tracker.SetRawString("queryId", query.Id)
 			tracker.SetRawString("plugin", pluginLabel)
@@ -1311,11 +385,25 @@ func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, 
 	})
 
 	inputStart := util.GetSystemTimestamp()
+	inputTimingStart := time.Now()
+	preInputUs := inputTimingStart.Sub(afterStartLog).Microseconds()
+	explicit := query.Type != QueryTypeInput || query.TriggerKeyword != "" || len(query.Scope.Plugins) > 0
+	done, err := m.lifecycle.admitProcess(ctx, pluginInstance, explicit)
+	if (err != nil && !explicit) || errors.Is(err, context.Canceled) {
+		return QueryResponse{}, false
+	}
+	if err != nil {
+		return m.buildFailedPluginQueryResponse(ctx, pluginInstance, query, m.buildMetadataBackedQueryLayout(ctx, pluginInstance, query), BuildQueryContext(query, pluginInstance), err), false
+	}
+	defer done()
 	input = m.buildPluginQueryInput(ctx, pluginInstance, query)
 	if tracker := timetracking.New("build_plugin_query_input"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetRawString("plugin", pluginLabel)
 		tracker.SetBool("blocked", input.blocked)
+		tracker.SetInt64("startLogUs", startLogUs)
+		tracker.SetInt64("preInputUs", preInputUs)
+		tracker.SetInt64("buildUs", time.Since(inputTimingStart).Microseconds())
 		tracker.SetInt64("costMs", util.GetSystemTimestamp()-inputStart)
 		tracker.Log(ctx)
 	}
@@ -1327,10 +415,13 @@ func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, 
 			tracker.SetInt64("elapsedMs", util.GetSystemTimestamp()-queryForPluginStart)
 			tracker.Log(ctx)
 		}
-		return input.blockedResponse
+		return input.blockedResponse, false
 	}
 
 	response, pluginQueryCost, recovered := m.executePluginQuery(ctx, pluginInstance, input.query, input.metadataLayout, input.queryContext)
+	if ctx.Err() != nil {
+		return QueryResponse{}, recovered
+	}
 	if recovered {
 		if tracker := timetracking.New("query_for_plugin_plugin_recovered"); tracker.Enabled() {
 			tracker.SetRawString("queryId", query.Id)
@@ -1338,12 +429,15 @@ func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, 
 			tracker.SetInt64("elapsedMs", util.GetSystemTimestamp()-queryForPluginStart)
 			tracker.Log(ctx)
 		}
-		return response
+		return response, true
+	}
+	if response.QueryBackpressured {
+		return response, false
 	}
 
 	finalizeStart := util.GetSystemTimestamp()
 	finalizeTimingStart := time.Now()
-	response = m.finalizePluginQueryResponse(ctx, pluginInstance, input.query, response, input.metadataLayout, input.queryContext, pluginQueryCost)
+	response = m.finalizePluginQueryResponse(ctx, pluginInstance, input.query, response, input.metadataLayout, input.queryContext, pluginQueryCost, homepage)
 	if tracker := timetracking.New("query_for_plugin_finish"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetRawString("plugin", pluginLabel)
@@ -1354,14 +448,17 @@ func (m *Manager) queryForPlugin(ctx context.Context, pluginInstance *Instance, 
 		tracker.SetInt64("totalUs", time.Since(queryForPluginTimingStart).Microseconds())
 		tracker.Log(ctx)
 	}
-	return response
+	return response, false
 }
 
 func (m *Manager) buildPluginQueryInput(ctx context.Context, pluginInstance *Instance, query Query) pluginQueryInput {
 	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
+	tracker := timetracking.New("build_plugin_query_input_base")
 	layoutStart := util.GetSystemTimestamp()
+	layoutTimingStart := time.Now()
 	metadataLayout := m.buildMetadataBackedQueryLayout(ctx, pluginInstance, query)
 	layoutCost := util.GetSystemTimestamp() - layoutStart
+	layoutCostUs := time.Since(layoutTimingStart).Microseconds()
 	contextStart := util.GetSystemTimestamp()
 	queryContext := BuildQueryContext(query, pluginInstance)
 	contextCost := util.GetSystemTimestamp() - contextStart
@@ -1370,12 +467,14 @@ func (m *Manager) buildPluginQueryInput(ctx context.Context, pluginInstance *Ins
 		metadataLayout: metadataLayout,
 		queryContext:   queryContext,
 	}
-	if tracker := timetracking.New("build_plugin_query_input_base"); tracker.Enabled() {
+	if tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetRawString("plugin", pluginLabel)
 		tracker.SetInt64("layoutMs", layoutCost)
+		tracker.SetInt64("layoutUs", layoutCostUs)
 		tracker.SetInt64("contextMs", contextCost)
-		tracker.Log(ctx)
+		// One write avoids serializing every concurrent plugin three times before Query.
+		defer tracker.Log(ctx)
 	}
 
 	// Query requirements are checked before calling Plugin.Query so plugins do not
@@ -1383,35 +482,27 @@ func (m *Manager) buildPluginQueryInput(ctx context.Context, pluginInstance *Ins
 	requirementStart := util.GetSystemTimestamp()
 	if requirementResult, blocked := m.buildQueryRequirementSettingsResult(ctx, pluginInstance, query); blocked {
 		input.blocked = true
+		layout := previewOnlyQueryLayout(input.metadataLayout.Icon)
 		input.blockedResponse = QueryResponse{
-			Results: []QueryResult{m.PolishResult(ctx, pluginInstance, query, input.metadataLayout, requirementResult)},
-			Layout:  input.metadataLayout,
+			Results: []QueryResult{m.PolishResult(ctx, pluginInstance, query, layout, requirementResult)},
+			Layout:  layout,
 			Context: input.queryContext,
 		}
-		if tracker := timetracking.New("build_plugin_query_input_requirement"); tracker.Enabled() {
-			tracker.SetRawString("queryId", query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
+		if tracker.Enabled() {
 			tracker.SetBool("blocked", true)
-			tracker.SetInt64("costMs", util.GetSystemTimestamp()-requirementStart)
-			tracker.Log(ctx)
+			tracker.SetInt64("requirementMs", util.GetSystemTimestamp()-requirementStart)
 		}
 		return input
 	}
-	if tracker := timetracking.New("build_plugin_query_input_requirement"); tracker.Enabled() {
-		tracker.SetRawString("queryId", query.Id)
-		tracker.SetRawString("plugin", pluginLabel)
+	if tracker.Enabled() {
 		tracker.SetBool("blocked", false)
-		tracker.SetInt64("costMs", util.GetSystemTimestamp()-requirementStart)
-		tracker.Log(ctx)
+		tracker.SetInt64("requirementMs", util.GetSystemTimestamp()-requirementStart)
 	}
 
 	envStart := util.GetSystemTimestamp()
 	input.query = m.buildPluginQueryEnv(ctx, pluginInstance, query)
-	if tracker := timetracking.New("build_plugin_query_env"); tracker.Enabled() {
-		tracker.SetRawString("queryId", query.Id)
-		tracker.SetRawString("plugin", pluginLabel)
-		tracker.SetInt64("costMs", util.GetSystemTimestamp()-envStart)
-		tracker.Log(ctx)
+	if tracker.Enabled() {
+		tracker.SetInt64("envMs", util.GetSystemTimestamp()-envStart)
 	}
 	return input
 }
@@ -1428,7 +519,7 @@ func (m *Manager) buildPluginQueryEnv(ctx context.Context, pluginInstance *Insta
 
 	queryEnvParams, err := pluginInstance.Metadata.GetFeatureParamsForQueryEnv()
 	if err != nil {
-		logger.Error(ctx, fmt.Sprintf("<%s> invalid query env config: %s", pluginInstance.GetName(ctx), err))
+		logger.Error(ctx, fmt.Sprintf("<%s> invalid query env config: %s", queryDiagnosticPluginLabel(pluginInstance), err))
 		return query
 	}
 
@@ -1461,16 +552,15 @@ func (m *Manager) buildPluginQueryEnv(ctx context.Context, pluginInstance *Insta
 }
 
 func (m *Manager) executePluginQuery(ctx context.Context, pluginInstance *Instance, query Query, metadataLayout QueryLayout, queryContext QueryContext) (response QueryResponse, pluginQueryCost int64, recovered bool) {
-	logger.Info(ctx, fmt.Sprintf("<%s> start query: %s", pluginInstance.GetName(ctx), query.RawQuery))
+	logger.Info(ctx, fmt.Sprintf("<%s> start query: id=%s", queryDiagnosticPluginLabel(pluginInstance), query.Id))
 	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
 	start := util.GetSystemTimestamp()
 	if tracker := timetracking.New("plugin_query_start"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetRawString("plugin", pluginLabel)
-		tracker.SetRawString("rawQuery", query.RawQuery)
 		tracker.Log(ctx)
 	}
-	defer util.GoRecover(ctx, fmt.Sprintf("<%s> query panic", pluginInstance.GetName(ctx)), func(err error) {
+	defer util.GoRecover(ctx, fmt.Sprintf("<%s> query panic", queryDiagnosticPluginLabel(pluginInstance)), func(err error) {
 		recovered = true
 		if tracker := timetracking.New("plugin_query_recovered"); tracker.Enabled() {
 			tracker.SetRawString("queryId", query.Id)
@@ -1480,7 +570,16 @@ func (m *Manager) executePluginQuery(ctx context.Context, pluginInstance *Instan
 		}
 		response = m.buildFailedPluginQueryResponse(ctx, pluginInstance, query, metadataLayout, queryContext, err)
 	})
-	response = pluginInstance.Plugin.Query(ctx, query)
+	producer := pluginInstance.implementationSlot()
+	if producer == nil || *producer == nil {
+		return QueryResponse{}, 0, false
+	}
+	response = (*producer).Query(ctx, query)
+	if pluginInstance.process != nil {
+		for n := range response.Results {
+			response.Results[n].producer = producer
+		}
+	}
 	pluginQueryCost = util.GetSystemTimestamp() - start
 	if tracker := timetracking.New("plugin_query_end"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
@@ -1492,13 +591,16 @@ func (m *Manager) executePluginQuery(ctx context.Context, pluginInstance *Instan
 	return response, pluginQueryCost, false
 }
 
-func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstance *Instance, query Query, response QueryResponse, metadataLayout QueryLayout, queryContext QueryContext, pluginQueryCost int64) QueryResponse {
+func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstance *Instance, query Query, response QueryResponse, metadataLayout QueryLayout, queryContext QueryContext, pluginQueryCost int64, homepage *queryHomepageSnapshot) QueryResponse {
 	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
 	finalizeStart := util.GetSystemTimestamp()
 	finalizeTimingStart := time.Now()
 	layoutStart := util.GetSystemTimestamp()
 	layoutTimingStart := time.Now()
 	response.Layout = m.mergeQueryLayouts(metadataLayout, response.Layout)
+	if response.EmptyState != nil {
+		response.EmptyState = m.resolveQueryEmptyState(ctx, pluginInstance, response)
+	}
 	layoutCost := util.GetSystemTimestamp() - layoutStart
 	layoutCostUs := time.Since(layoutTimingStart).Microseconds()
 	response.Context = queryContext
@@ -1514,20 +616,25 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 	var maxResultCostUs int64
 	var maxResultIndex int
 	var maxResultId string
-	var maxResultTitle string
 	var resultsAggregate timetracking.ResultsPolishAggregate
 	collectResultTiming := util.IsDev()
-	openPluginSettingActionStart := time.Now()
-	openPluginSettingAction := m.newOpenPluginSettingAction(ctx, pluginInstance)
-	openPluginSettingActionUs := time.Since(openPluginSettingActionStart).Microseconds()
+	// Empty replies still carry layout, context and empty-state metadata.
+	var defaultActionBatch defaultActionBatchContext
+	var openPluginSettingActionUs int64
+	if len(response.Results) > 0 {
+		openPluginSettingActionStart := time.Now()
+		defaultActionBatch = m.newDefaultActionBatchContext(ctx, pluginInstance, query, homepage)
+		openPluginSettingActionUs = time.Since(openPluginSettingActionStart).Microseconds()
+	}
 	// Default and plugin actions often repeat the same icons across every result.
 	actionIconCache := make(map[common.WoxImage]common.WoxImage)
+	resultIconCache := make(map[common.WoxImage]common.WoxImage)
 	for i := range response.Results {
 		resultStart := util.GetSystemTimestamp()
 		resultTimingStart := time.Now()
 		defaultActionsStart := util.GetSystemTimestamp()
 		defaultActionsTimingStart := time.Now()
-		defaultActions := m.getDefaultActionsWithOpenPluginSettingAction(ctx, pluginInstance, query, response.Results[i].Title, response.Results[i].SubTitle, openPluginSettingAction)
+		defaultActions := m.getDefaultActionsWithBatchContext(ctx, pluginInstance, query, response.Results[i], "", defaultActionBatch)
 		defaultActionsCost := util.GetSystemTimestamp() - defaultActionsStart
 		defaultActionsCostUs := time.Since(defaultActionsTimingStart).Microseconds()
 		totalDefaultActionsCost += defaultActionsCost
@@ -1536,7 +643,7 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 		polishStart := util.GetSystemTimestamp()
 		polishTimingStart := time.Now()
 		var polishTiming timetracking.ResultPolishTiming
-		response.Results[i], polishTiming = m.polishResult(ctx, pluginInstance, query, response.Layout, response.Results[i], collectResultTiming, actionIconCache)
+		response.Results[i], polishTiming = m.polishResult(ctx, pluginInstance, query, response.Layout, response.Results[i], collectResultTiming, actionIconCache, resultIconCache, "", aliasMatchNone)
 		polishCost := util.GetSystemTimestamp() - polishStart
 		polishCostUs := time.Since(polishTimingStart).Microseconds()
 		totalPolishCost += polishCost
@@ -1555,13 +662,11 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 			maxResultCostUs = resultCostUs
 			maxResultIndex = i
 			maxResultId = response.Results[i].Id
-			maxResultTitle = response.Results[i].Title
 		}
 		if collectResultTiming {
 			resultsAggregate.Add(timetracking.ResultIdentity{
 				Index: i,
 				Id:    response.Results[i].Id,
-				Title: response.Results[i].Title,
 			}, defaultActionsCostUs, recordPluginElapsedCostUs, resultCostUs, polishTiming)
 		}
 	}
@@ -1581,9 +686,9 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 	finalizeCostUs := time.Since(finalizeTimingStart).Microseconds()
 
 	if pluginQueryCost >= 10 {
-		logger.Debug(ctx, fmt.Sprintf("<%s> finish query, result count: %d, cost: %dms, query is slow", pluginInstance.GetName(ctx), len(response.Results), pluginQueryCost))
+		logger.Debug(ctx, fmt.Sprintf("<%s> finish query, result count: %d, cost: %dms, query is slow", queryDiagnosticPluginLabel(pluginInstance), len(response.Results), pluginQueryCost))
 	} else {
-		logger.Debug(ctx, fmt.Sprintf("<%s> finish query, result count: %d, cost: %dms", pluginInstance.GetName(ctx), len(response.Results), pluginQueryCost))
+		logger.Debug(ctx, fmt.Sprintf("<%s> finish query, result count: %d, cost: %dms", queryDiagnosticPluginLabel(pluginInstance), len(response.Results), pluginQueryCost))
 	}
 	if collectResultTiming {
 		resultsAggregate.Log(ctx, query.Id, pluginLabel)
@@ -1610,7 +715,6 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 		tracker.SetInt64("maxResultUs", maxResultCostUs)
 		tracker.SetInt("maxResultIndex", maxResultIndex)
 		tracker.SetRawString("maxResultId", maxResultId)
-		tracker.SetString("maxResultTitle", maxResultTitle)
 		tracker.SetInt64("totalMs", finalizeCost)
 		tracker.SetInt64("totalUs", finalizeCostUs)
 		tracker.Log(ctx)
@@ -1619,12 +723,33 @@ func (m *Manager) finalizePluginQueryResponse(ctx context.Context, pluginInstanc
 	return response
 }
 
+// Resolve translations while the plugin catalog is available. Never mutate a
+// response object that the plugin may reuse across queries or languages.
+func (m *Manager) resolveQueryEmptyState(ctx context.Context, instance *Instance, response QueryResponse) *QueryEmptyState {
+	if len(response.Results) != 0 || response.PluginPreview != nil || response.EmptyState == nil {
+		return nil
+	}
+	resolve := func(value string) string {
+		text := strings.TrimSpace(m.translatePlugin(ctx, instance, strings.TrimSpace(value)))
+		if strings.HasPrefix(text, "i18n:") {
+			return ""
+		}
+		return text
+	}
+	title := resolve(response.EmptyState.Title)
+	if title == "" {
+		return nil
+	}
+	return &QueryEmptyState{Title: title, SubTitle: resolve(response.EmptyState.SubTitle)}
+}
+
 func (m *Manager) buildFailedPluginQueryResponse(ctx context.Context, pluginInstance *Instance, query Query, metadataLayout QueryLayout, queryContext QueryContext, err error) QueryResponse {
 	// Panic fallback keeps one failed plugin from breaking the whole query run.
 	// The failed row is polished like normal results so actions, icons, and cache
 	// behavior stay compatible with the existing result pipeline.
 	failedResult := m.GetResultForFailedQuery(ctx, pluginInstance.Metadata, query, err)
 	return QueryResponse{
+		QueryFailed: true,
 		Results: []QueryResult{
 			m.PolishResult(ctx, pluginInstance, query, metadataLayout, failedResult),
 		},
@@ -1650,82 +775,435 @@ func (m *Manager) GetResultForFailedQuery(ctx context.Context, pluginMetadata Me
 	}
 }
 
-func (m *Manager) getDefaultActions(ctx context.Context, pluginInstance *Instance, query Query, title, subTitle string) (defaultActions []QueryResultAction) {
-	return m.getDefaultActionsWithOpenPluginSettingAction(ctx, pluginInstance, query, title, subTitle, m.newOpenPluginSettingAction(ctx, pluginInstance))
+// queryHomepageSnapshot belongs to one execution. Only a result eligible for
+// homepage actions needs the snapshot, and all initial batches share that read.
+type queryHomepageSnapshot struct {
+	once   sync.Once
+	hashes *util.HashMap[string, struct{}]
 }
 
-func (m *Manager) getDefaultActionsWithOpenPluginSettingAction(ctx context.Context, pluginInstance *Instance, query Query, title, subTitle string, openPluginSettingAction QueryResultAction) (defaultActions []QueryResultAction) {
-	// Declare both actions first
-	var addToFavoriteAction func(context.Context, ActionContext)
-	var removeFromFavoriteAction func(context.Context, ActionContext)
-
-	// Define add to favorite action
-	addToFavoriteAction = func(ctx context.Context, actionContext ActionContext) {
-		setting.GetSettingManager().PinResult(ctx, pluginInstance.Metadata.Id, title, subTitle)
-
-		// Get API instance
-		api := NewAPI(pluginInstance)
-		api.Notify(ctx, "i18n:plugin_manager_pin_in_query_success")
-
-		// Get current result state
-		updatableResult := api.GetUpdatableResult(ctx, actionContext.ResultId)
-		if updatableResult == nil {
-			return // Result no longer visible
+// Use the search lifetime so one plugin's timeout cannot cancel the shared read.
+func (s *queryHomepageSnapshot) contains(ctx context.Context, hash string) bool {
+	s.once.Do(func() {
+		if database.GetDB() != nil {
+			s.hashes, _ = setting.GetSettingManager().GetHomepageVisibleHashes(QuerySessionContext(ctx))
 		}
+	})
+	return s.hashes != nil && s.hashes.Exist(hash)
+}
 
-		// Update the result to refresh UI
-		// Note: We don't need to manually add favorite tail here because:
-		// 1. GetUpdatableResult filters out system tails (including favorite icon)
-		// 2. PolishUpdatableResult will automatically add favorite tail back if this is a favorite result
-		// 3. This ensures the favorite tail is always managed by the system
-		api.UpdateResult(ctx, *updatableResult)
-	}
+type defaultActionBatchContext struct {
+	openPluginSettingAction  QueryResultAction
+	pinAction                QueryResultAction
+	unpinAction              QueryResultAction
+	resetRankingAction       QueryResultAction
+	addToHomepageAction      QueryResultAction
+	removeFromHomepageAction QueryResultAction
+	hasAddQueryAlias         bool
+	addQueryAliasAction      QueryResultAction
+	supportsBindings         bool
+	bindings                 []setting.ResultBinding
+	homepage                 *queryHomepageSnapshot
+	setHotkeyAction          QueryResultAction
+	setAliasAction           QueryResultAction
+	emptyHotkeyForm          definition.PluginSettingDefinitions
+	emptyAliasForm           definition.PluginSettingDefinitions
+}
 
-	// Define remove from favorite action
-	removeFromFavoriteAction = func(ctx context.Context, actionContext ActionContext) {
-		setting.GetSettingManager().UnpinResult(ctx, pluginInstance.Metadata.Id, title, subTitle)
-
-		// Get API instance
-		api := NewAPI(pluginInstance)
-		api.Notify(ctx, "i18n:plugin_manager_unpin_in_query")
-
-		// Get current result state
-		updatableResult := api.GetUpdatableResult(ctx, actionContext.ResultId)
-		if updatableResult == nil {
-			return // Result no longer visible
+// ensureSystemActionHandlers initializes shared closures once so per-result actions
+// do not allocate new closures or capture full QueryResult copies.
+func (m *Manager) ensureSystemActionHandlers() {
+	m.systemActionOnce.Do(func() {
+		settingManager := setting.GetSettingManager()
+		m.pinInQueryActionFn = func(ctx context.Context, actionContext ActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			resultHash := resultIdentityHash(resultCache.PluginInstance.Metadata.Id, resultCache.Result)
+			settingManager.PinResult(ctx, resultHash, resultCache.Query.RawQuery)
+			api := NewAPI(resultCache.PluginInstance)
+			api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_pin_in_query_success"})
+			api.RefreshQuery(ctx, RefreshQueryParam{SelectedResultId: actionContext.ResultId})
 		}
+		m.unpinInQueryActionFn = func(ctx context.Context, actionContext ActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			resultHash := resultIdentityHash(resultCache.PluginInstance.Metadata.Id, resultCache.Result)
+			settingManager.UnpinResult(ctx, resultHash, resultCache.Query.RawQuery)
+			api := NewAPI(resultCache.PluginInstance)
+			api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_unpin_in_query_success"})
+			api.RefreshQuery(ctx, RefreshQueryParam{SelectedResultId: actionContext.ResultId})
+		}
+		m.resetRankingActionFn = func(ctx context.Context, actionContext ActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			resultHash := resultIdentityHash(resultCache.PluginInstance.Metadata.Id, resultCache.Result)
+			settingManager.ClearActionedResults(ctx, resultHash)
+			api := NewAPI(resultCache.PluginInstance)
+			api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_reset_ranking_success"})
+			api.RefreshQuery(ctx, RefreshQueryParam{PreserveSelectedIndex: true})
+		}
+		m.addToHomepageActionFn = func(ctx context.Context, actionContext ActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			item, ok := buildHomepageItem(ctx, resultCache, nil)
+			if !ok {
+				return
+			}
+			if err := settingManager.AddHomepageItem(ctx, item); err != nil {
+				util.GetLogger().Error(ctx, fmt.Sprintf("failed to add homepage item: %s", diagnostic.ErrorKind(err)))
+				return
+			}
+			NewAPI(resultCache.PluginInstance).ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:homepage_add_success"})
+			m.refreshResultActionsInPlace(ctx, resultCache)
+		}
+		m.removeFromHomepageActionFn = func(ctx context.Context, actionContext ActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			hash := m.resultBindingHash(ctx, resultCache.PluginInstance, resultCache.Query, resultCache.Result, resultCache.SourceResultHash)
+			if hash == "" {
+				return
+			}
+			if err := settingManager.RemoveHomepageItem(ctx, hash); err != nil {
+				util.GetLogger().Error(ctx, fmt.Sprintf("failed to remove homepage item: %s", diagnostic.ErrorKind(err)))
+				return
+			}
+			util.GetLogger().Info(ctx, "removed homepage item")
+			if resultCache.Query.Env.IsHomepage {
+				if ui := m.GetUI(); ui != nil {
+					ui.RefreshQuery(ctx, common.RefreshQueryOptions{PreserveSelectedIndex: true})
+				}
+				return
+			}
+			NewAPI(resultCache.PluginInstance).ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:homepage_remove_success"})
+			m.refreshResultActionsInPlace(ctx, resultCache)
+		}
+		m.setResultHotkeySubmitFn = func(ctx context.Context, actionContext FormActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			hash := m.resultBindingHash(ctx, resultCache.PluginInstance, resultCache.Query, resultCache.Result, resultCache.SourceResultHash)
+			m.submitResultBindingField(ctx, resultCache.PluginInstance, resultCache.Result, hash, resultBindingFormHotkeyKey, actionContext.Values[resultBindingFormHotkeyKey], actionContext.ResultId)
+		}
+		m.setResultAliasSubmitFn = func(ctx context.Context, actionContext FormActionContext) {
+			if m == nil || m.resultStore == nil {
+				return
+			}
+			resultCache, found := m.resultStore.findWithContext(ctx, actionContext.ResultId)
+			if !found || resultCache.PluginInstance == nil {
+				return
+			}
+			hash := m.resultBindingHash(ctx, resultCache.PluginInstance, resultCache.Query, resultCache.Result, resultCache.SourceResultHash)
+			m.submitResultBindingField(ctx, resultCache.PluginInstance, resultCache.Result, hash, resultBindingFormAliasKey, actionContext.Values[resultBindingFormAliasKey], actionContext.ResultId)
+		}
+	})
+}
 
-		// Update the result to refresh UI
-		// Note: We don't need to manually remove favorite tail here because:
-		// 1. GetUpdatableResult filters out system tails (including favorite icon)
-		// 2. PolishUpdatableResult will NOT add favorite tail back if this is not a favorite result
-		// 3. This ensures the favorite tail is always managed by the system
-		api.UpdateResult(ctx, *updatableResult)
+func (m *Manager) refreshResultActionsInPlace(ctx context.Context, resultCache *QueryResultCache) {
+	if resultCache == nil {
+		return
 	}
+	updatable := updatableResultFromCache(resultCache)
+	if updatable == nil {
+		return
+	}
+	polished := m.polishCachedResultUpdate(ctx, resultCache, *updatable)
+	if ui := m.GetUI(); ui != nil {
+		ui.UpdateResult(ctx, polished)
+	}
+}
 
-	if setting.GetSettingManager().IsPinedResult(ctx, pluginInstance.Metadata.Id, title, subTitle) {
-		defaultActions = append(defaultActions, QueryResultAction{
-			Id:                     systemActionUnpinInQueryID,
-			Name:                   "i18n:plugin_manager_unpin_in_query",
-			Icon:                   common.UnpinIcon,
-			IsSystemAction:         true,
-			PreventHideAfterAction: true,
-			Action:                 removeFromFavoriteAction,
-		})
-	} else {
-		defaultActions = append(defaultActions, QueryResultAction{
+func (m *Manager) translateSingleResultAction(ctx context.Context, pluginInstance *Instance, action *QueryResultAction) {
+	if pluginInstance == nil || action == nil {
+		return
+	}
+	action.SearchAliases = appendActionEnglishAlias(ctx, pluginInstance, action.Name, action.SearchAliases)
+	action.Name = m.translatePlugin(ctx, pluginInstance, action.Name)
+	if action.Type == QueryResultActionTypeForm {
+		translator := func(c context.Context, key string) string {
+			return m.translatePlugin(c, pluginInstance, key)
+		}
+		if pluginInstance.API != nil {
+			translator = pluginInstance.API.GetTranslation
+		}
+		for definitionIndex := range action.Form {
+			orig := action.Form[definitionIndex].Value
+			if orig != nil {
+				if translated := orig.Translate(translator); translated != orig {
+					action.Form[definitionIndex].Value = translated
+				}
+			}
+		}
+	}
+}
+
+func (m *Manager) newDefaultActionBatchContext(ctx context.Context, pluginInstance *Instance, query Query, homepage *queryHomepageSnapshot) defaultActionBatchContext {
+	m.ensureSystemActionHandlers()
+	batch := defaultActionBatchContext{
+		homepage:                homepage,
+		openPluginSettingAction: m.newOpenPluginSettingAction(ctx, pluginInstance),
+		pinAction: QueryResultAction{
 			Id:                     systemActionPinInQueryID,
 			Name:                   "i18n:plugin_manager_pin_in_query",
-			Icon:                   common.PinIcon,
+			Icon:                   icons.Get(icons.ActionPin),
 			IsSystemAction:         true,
 			PreventHideAfterAction: true,
-			Action:                 addToFavoriteAction,
-		})
+			Action:                 m.pinInQueryActionFn,
+		},
+		unpinAction: QueryResultAction{
+			Id:                     systemActionUnpinInQueryID,
+			Name:                   "i18n:plugin_manager_unpin_in_query",
+			Icon:                   icons.Get(icons.ActionUnpin),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Action:                 m.unpinInQueryActionFn,
+		},
+		resetRankingAction: QueryResultAction{
+			Id:                     systemActionResetRankingID,
+			Name:                   "i18n:plugin_manager_reset_ranking",
+			Icon:                   icons.Get(icons.ActionRevertRanking),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Action:                 m.resetRankingActionFn,
+		},
+	}
+	m.translateSingleResultAction(ctx, pluginInstance, &batch.pinAction)
+	m.translateSingleResultAction(ctx, pluginInstance, &batch.unpinAction)
+	m.translateSingleResultAction(ctx, pluginInstance, &batch.resetRankingAction)
+
+	if pluginInstance.canRestoreQueryResult() {
+		batch.supportsBindings = true
+		batch.bindings = currentResultBindings()
+		batch.emptyHotkeyForm = newResultHotkeyForm("")
+		batch.emptyAliasForm = newResultAliasForm("")
+		batch.addToHomepageAction = QueryResultAction{
+			Id:                     systemActionAddToHomepageID,
+			Name:                   "i18n:homepage_add_action",
+			Icon:                   icons.Get(icons.ActionAddToHomepage),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Action:                 m.addToHomepageActionFn,
+		}
+		batch.removeFromHomepageAction = QueryResultAction{
+			Id:                     systemActionRemoveFromHomepageID,
+			Name:                   "i18n:homepage_remove_action",
+			Icon:                   icons.Get(icons.ActionRemoveFromHomepage),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Action:                 m.removeFromHomepageActionFn,
+		}
+		batch.setHotkeyAction = QueryResultAction{
+			Id:                     systemActionSetResultHotkeyID,
+			Name:                   "i18n:plugin_manager_set_result_hotkey",
+			Type:                   QueryResultActionTypeForm,
+			Icon:                   icons.Get(icons.ActionHotkey),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Form:                   batch.emptyHotkeyForm,
+			OnSubmit:               m.setResultHotkeySubmitFn,
+		}
+		batch.setAliasAction = QueryResultAction{
+			Id:                     systemActionSetResultAliasID,
+			Name:                   "i18n:plugin_manager_set_result_alias",
+			Type:                   QueryResultActionTypeForm,
+			Icon:                   icons.Get(icons.ActionResultAlias),
+			IsSystemAction:         true,
+			PreventHideAfterAction: true,
+			Form:                   batch.emptyAliasForm,
+			OnSubmit:               m.setResultAliasSubmitFn,
+		}
+		m.translateSingleResultAction(ctx, pluginInstance, &batch.addToHomepageAction)
+		m.translateSingleResultAction(ctx, pluginInstance, &batch.removeFromHomepageAction)
+		m.translateSingleResultAction(ctx, pluginInstance, &batch.setHotkeyAction)
+		m.translateSingleResultAction(ctx, pluginInstance, &batch.setAliasAction)
 	}
 
-	defaultActions = append(defaultActions, openPluginSettingAction)
+	if queryText, ok := newQueryAliasText(query, setting.GetSettingManager().GetWoxSetting(ctx).QueryAliases.Get()); ok {
+		batch.hasAddQueryAlias = true
+		batch.addQueryAliasAction = m.newAddQueryAliasAction(pluginInstance, queryText)
+		m.translateSingleResultAction(ctx, pluginInstance, &batch.addQueryAliasAction)
+	}
+	return batch
+}
 
-	return defaultActions
+func (m *Manager) getDefaultActions(ctx context.Context, pluginInstance *Instance, query Query, result QueryResult, sourceHash string) (defaultActions []QueryResultAction) {
+	return m.getDefaultActionsWithOpenPluginSettingAction(ctx, pluginInstance, query, result, sourceHash, m.newOpenPluginSettingAction(ctx, pluginInstance))
+}
+
+func (m *Manager) getDefaultActionsWithOpenPluginSettingAction(ctx context.Context, pluginInstance *Instance, query Query, result QueryResult, sourceHash string, openPluginSettingAction QueryResultAction) (defaultActions []QueryResultAction) {
+	// An incremental update can follow a homepage edit after the original search.
+	batch := m.newDefaultActionBatchContext(ctx, pluginInstance, query, &queryHomepageSnapshot{})
+	batch.openPluginSettingAction = openPluginSettingAction
+	return m.getDefaultActionsWithBatchContext(ctx, pluginInstance, query, result, sourceHash, batch)
+}
+
+func (m *Manager) getDefaultActionsWithBatchContext(ctx context.Context, pluginInstance *Instance, query Query, result QueryResult, sourceHash string, batch defaultActionBatchContext) (defaultActions []QueryResultAction) {
+	// Pins and usage history share one identity. Translate first so an i18n title
+	// hashes the same way calculateResultScore does after polish.
+	scoreResult := result
+	scoreResult.Title = m.translatePlugin(ctx, pluginInstance, result.Title)
+	scoreResult.SubTitle = m.translatePlugin(ctx, pluginInstance, result.SubTitle)
+	resultHash := resultIdentityHash(pluginInstance.Metadata.Id, scoreResult)
+	settingManager := setting.GetSettingManager()
+
+	actionCap := 3
+	if batch.hasAddQueryAlias {
+		actionCap++
+	}
+	if batch.supportsBindings {
+		actionCap += 3
+	}
+	defaultActions = make([]QueryResultAction, 0, actionCap)
+
+	if settingManager.IsPinedResult(ctx, resultHash, query.RawQuery) {
+		defaultActions = append(defaultActions, batch.unpinAction)
+	} else {
+		defaultActions = append(defaultActions, batch.pinAction)
+	}
+
+	actionedScore := m.calculateResultScore(ctx, pluginInstance.Metadata.Id, scoreResult, query)
+	resetRankingAction := batch.resetRankingAction
+	resetRankingAction.Tail = actionedRankingScoreTail(actionedScore)
+	defaultActions = append(defaultActions, resetRankingAction)
+
+	if batch.hasAddQueryAlias {
+		defaultActions = append(defaultActions, batch.addQueryAliasAction)
+	}
+
+	if canShowOnHomepage(pluginInstance, result) {
+		bindingHash := m.resultBindingHash(ctx, pluginInstance, query, result, sourceHash)
+		if bindingHash != "" {
+			if batch.homepage.contains(ctx, bindingHash) {
+				defaultActions = append(defaultActions, batch.removeFromHomepageAction)
+			} else {
+				defaultActions = append(defaultActions, batch.addToHomepageAction)
+			}
+		}
+	}
+
+	defaultActions = append(defaultActions, batch.openPluginSettingAction)
+	return m.appendResultBindingActionsWithBatch(defaultActions, ctx, pluginInstance, query, result, sourceHash, batch)
+}
+
+// newQueryAliasText returns the query text that can become a new query alias.
+// Only typed queries qualify, and a query that already is an alias target is
+// skipped because aliasing it again would just duplicate the existing entry.
+func newQueryAliasText(query Query, existingAliases []setting.QueryAlias) (string, bool) {
+	if query.Type != QueryTypeInput {
+		return "", false
+	}
+	queryText := strings.TrimSpace(query.RawQuery)
+	if queryText == "" {
+		return "", false
+	}
+	for _, alias := range existingAliases {
+		if alias.Query == queryText {
+			return "", false
+		}
+	}
+	return queryText, true
+}
+
+// newAddQueryAliasAction saves the current query as a query alias from an inline
+// action form. Naming an alias is a single-field edit, so it stays in the launcher
+// instead of sending the user to the settings window.
+func (m *Manager) newAddQueryAliasAction(pluginInstance *Instance, queryText string) QueryResultAction {
+	return QueryResultAction{
+		Id:                     systemActionAddQueryAliasID,
+		Name:                   "i18n:plugin_manager_add_query_shortcut",
+		Icon:                   icons.Get(icons.ActionQueryAlias),
+		Type:                   QueryResultActionTypeForm,
+		IsSystemAction:         true,
+		PreventHideAfterAction: true,
+		Form: definition.PluginSettingDefinitions{
+			{
+				Type: definition.PluginSettingDefinitionTypeTextBox,
+				Value: &definition.PluginSettingValueTextBox{
+					Key:        queryAliasFormAliasKey,
+					Label:      "i18n:plugin_manager_add_query_shortcut_shortcut",
+					Tooltip:    "i18n:plugin_manager_add_query_shortcut_shortcut_tooltip",
+					Validators: []validator.PluginSettingValidator{{Type: validator.PluginSettingValidatorTypeNotEmpty, Value: &validator.PluginSettingValidatorNotEmpty{}}},
+				},
+			},
+			{
+				Type: definition.PluginSettingDefinitionTypeTextBox,
+				Value: &definition.PluginSettingValueTextBox{
+					Key:          queryAliasFormQueryKey,
+					Label:        "i18n:plugin_manager_add_query_shortcut_query",
+					DefaultValue: queryText,
+					Validators:   []validator.PluginSettingValidator{{Type: validator.PluginSettingValidatorTypeNotEmpty, Value: &validator.PluginSettingValidatorNotEmpty{}}},
+				},
+			},
+		},
+		OnSubmit: func(ctx context.Context, actionContext FormActionContext) {
+			api := NewAPI(pluginInstance)
+			alias := setting.QueryAlias{
+				Alias: strings.TrimSpace(actionContext.Values[queryAliasFormAliasKey]),
+				Query: strings.TrimSpace(actionContext.Values[queryAliasFormQueryKey]),
+			}
+			if alias.Alias == "" || alias.Query == "" {
+				return
+			}
+
+			aliasSetting := setting.GetSettingManager().GetWoxSetting(ctx).QueryAliases
+			existing := aliasSetting.Get()
+			for _, saved := range existing {
+				if strings.EqualFold(saved.Alias, alias.Alias) {
+					api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_add_query_shortcut_duplicated"})
+					return
+				}
+			}
+
+			if err := ValidateQueryAliasAgainstResultAliases(alias, currentResultBindings()); err != nil {
+				api.ShowToastMsg(ctx, ShowToastMsgOption{Message: err.Error()})
+				return
+			}
+			if err := aliasSetting.Set(append(append([]setting.QueryAlias(nil), existing...), alias)); err != nil {
+				util.GetLogger().Error(ctx, fmt.Sprintf("save query alias: %s", diagnostic.ErrorKind(err)))
+				api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_result_binding_save_failed"})
+				return
+			}
+			// The settings window reads Wox settings once when it opens, so it must be
+			// told about an alias added from the launcher.
+			m.ui.ReloadSetting(ctx)
+			api.ShowToastMsg(ctx, ShowToastMsgOption{Message: "i18n:plugin_manager_add_query_shortcut_success"})
+		},
+	}
+}
+
+func pluginIdentityIcon(pluginInstance *Instance) common.WoxImage {
+	if pluginInstance == nil {
+		return common.WoxImage{}
+	}
+	return pluginInstance.Metadata.GetIconOrDefault(pluginInstance.PluginDirectory, common.WoxImage{})
 }
 
 func (m *Manager) newOpenPluginSettingAction(ctx context.Context, pluginInstance *Instance) QueryResultAction {
@@ -1733,7 +1211,8 @@ func (m *Manager) newOpenPluginSettingAction(ctx context.Context, pluginInstance
 		Id:                     systemActionOpenPluginSettingID,
 		Name:                   fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_sys_open_plugin_settings"), pluginInstance.GetName(ctx)),
 		SearchAliases:          []string{fmt.Sprintf(i18n.GetI18nManager().TranslateWoxEnUs(ctx, "plugin_sys_open_plugin_settings"), pluginInstance.Metadata.GetNameEn(ctx))},
-		Icon:                   pluginInstance.Metadata.GetIconOrDefault(pluginInstance.PluginDirectory, common.SettingIcon),
+		Icon:                   icons.Get(icons.ActionSettings),
+		TailIcon:               pluginIdentityIcon(pluginInstance),
 		IsSystemAction:         true,
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext ActionContext) {
@@ -1804,6 +1283,41 @@ func (m *Manager) buildSelectionFileListPreviewData(ctx context.Context, filePat
 	return string(previewData)
 }
 
+// applyDefaultSelectionPreview keeps the selection preview pane open when a
+// plugin returns no preview content. Host SDKs often emit PreviewType=text with
+// empty PreviewData, so a type-only check would still collapse the pane.
+func (m *Manager) applyDefaultSelectionPreview(ctx context.Context, query Query, preview WoxPreview) WoxPreview {
+	if query.Type != QueryTypeSelection || strings.TrimSpace(preview.PreviewData) != "" {
+		return preview
+	}
+
+	switch query.Selection.Type {
+	case selection.SelectionTypeText:
+		if strings.TrimSpace(query.Selection.Text) == "" {
+			return preview
+		}
+		return WoxPreview{
+			PreviewType: WoxPreviewTypeText,
+			PreviewData: query.Selection.Text,
+		}
+	case selection.SelectionTypeFile:
+		if len(query.Selection.FilePaths) == 0 {
+			return preview
+		}
+		return WoxPreview{
+			// Selection-file preview is now expressed as generic list rows so
+			// the same preview type can serve progress/status workflows too.
+			PreviewType: WoxPreviewTypeList,
+			PreviewData: m.buildSelectionFileListPreviewData(ctx, query.Selection.FilePaths),
+			PreviewTags: []WoxPreviewTag{
+				{Label: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "selection_files_count_value"), len(query.Selection.FilePaths)), Tooltip: "i18n:selection_files_count"},
+			},
+		}
+	default:
+		return preview
+	}
+}
+
 func (m *Manager) normalizeListPreviewData(ctx context.Context, pluginInstance *Instance, preview WoxPreview) WoxPreview {
 	if preview.PreviewType != WoxPreviewTypeList || preview.PreviewData == "" {
 		return preview
@@ -1821,8 +1335,10 @@ func (m *Manager) normalizeListPreviewData(ctx context.Context, pluginInstance *
 		item.Title = m.translatePlugin(ctx, pluginInstance, item.Title)
 		item.Subtitle = m.translatePlugin(ctx, pluginInstance, item.Subtitle)
 
-		if item.Icon != nil && !item.Icon.IsEmpty() {
-			convertedIcon := common.ConvertIcon(ctx, *item.Icon, pluginInstance.PluginDirectory)
+		// The launcher resolves native file icons asynchronously for visible rows.
+		// Converting them here would probe cloud paths for every unselected result.
+		if item.Icon != nil && !item.Icon.IsEmpty() && item.Icon.ImageType != common.WoxImageTypeFileIcon {
+			convertedIcon := pluginInstance.ConvertIcon(ctx, *item.Icon)
 			item.Icon = &convertedIcon
 		}
 
@@ -1832,7 +1348,7 @@ func (m *Manager) normalizeListPreviewData(ctx context.Context, pluginInstance *
 				tail.Text = m.translatePlugin(ctx, pluginInstance, tail.Text)
 			}
 			if tail.Type == QueryResultTailTypeImage {
-				tail.Image = common.ConvertIcon(ctx, tail.Image, pluginInstance.PluginDirectory)
+				tail.Image = pluginInstance.ConvertIcon(ctx, tail.Image)
 			}
 		}
 	}
@@ -1910,31 +1426,34 @@ func shouldClearGroupForGlobalQuery(query Query, pluginInstance *Instance) bool 
 
 // limitGlobalQueryPluginScore keeps plugin-provided global scores within Wox's shared ranking scale.
 func limitGlobalQueryPluginScore(query Query, score int64) int64 {
-	if !query.IsGlobalQuery() || score <= globalQueryPluginScoreLimit {
+	if !query.IsGlobalQuery() || score <= GlobalQueryPluginScoreLimit {
 		return score
 	}
 
-	return globalQueryPluginScoreLimit
+	return GlobalQueryPluginScoreLimit
 }
 
-func resultScoreHash(pluginId string, result QueryResult) setting.ResultHash {
-	scoreKey := strings.TrimSpace(result.ScoreKey)
-	if scoreKey != "" {
-		return setting.NewResultHash(pluginId, scoreKey, "")
-	}
-	return setting.NewResultHash(pluginId, result.Title, result.SubTitle)
+func resultIdentityHash(pluginId string, result QueryResult) setting.ResultHash {
+	return setting.NewResultHashFromParts(pluginId, result.Title, result.SubTitle, result.IdentityKey)
 }
 
-func (m *Manager) calculateResultScore(ctx context.Context, pluginId string, result QueryResult, currentQuery string) int64 {
+func (m *Manager) calculateResultScore(ctx context.Context, pluginId string, result QueryResult, query Query) int64 {
 	var score int64 = 0
 
-	resultHash := resultScoreHash(pluginId, result)
+	resultHash := resultIdentityHash(pluginId, result)
 	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
 	actionResults, ok := woxSetting.ActionedResults.Get().Load(resultHash)
 	if !ok {
 		return score
 	}
 
+	return calculateActionedResultScore(actionResults, query.RawQuery, query.IsGlobalQuery())
+}
+
+// calculateActionedResultScore limits global usage boosts to related searches.
+func calculateActionedResultScore(actionResults []setting.ActionedResult, currentQuery string, global bool) int64 {
+	var score int64
+	currentQuery = strings.ToLower(strings.TrimSpace(currentQuery))
 	// actioned score are based on actioned counts, the more actioned, the more score
 	// also, action timestamp will be considered, the more recent actioned, the more score weight. If action is in recent 7 days, it will be considered as recent actioned and add score weight
 	// we will use fibonacci sequence to calculate score, the more recent actioned, the more score: 5, 8, 13, 21, 34, 55, 89
@@ -1942,6 +1461,10 @@ func (m *Manager) calculateResultScore(ctx context.Context, pluginId string, res
 	// E.g. if actioned 3 times in day one, 2 times in day two, 1 time in day three, the score will be: 89*3 + 55*2 + 34*1 = 450
 
 	for _, actionResult := range actionResults {
+		historicalQuery := strings.ToLower(strings.TrimSpace(actionResult.Query))
+		if global && currentQuery != "" && (historicalQuery == "" || !strings.Contains(historicalQuery, currentQuery) && !strings.Contains(currentQuery, historicalQuery)) {
+			continue
+		}
 		var weight int64 = 2
 
 		hours := (util.GetSystemTimestamp() - actionResult.Timestamp) / 1000 / 60 / 60
@@ -1958,7 +1481,7 @@ func (m *Manager) calculateResultScore(ctx context.Context, pluginId string, res
 		}
 
 		// If the current query is within the historical selected actions, it indicates a stronger connection and increases the score.
-		if currentQuery != "" && actionResult.Query == currentQuery {
+		if currentQuery != "" && historicalQuery == currentQuery {
 			score += 20
 		}
 
@@ -1968,265 +1491,27 @@ func (m *Manager) calculateResultScore(ctx context.Context, pluginId string, res
 	return score
 }
 
-func (m *Manager) startSessionQueryCache(query Query) {
-	if query.Id == "" {
-		return
+// actionedRankingScoreTail formats the usage-history boost that Reset ranking clears.
+func actionedRankingScoreTail(score int64) string {
+	if score <= 0 {
+		return ""
 	}
-
-	sessionQueries, _ := m.sessionQueryResultCache.LoadOrStore(query.SessionId, util.NewHashMap[string, *QueryResultSet]())
-
-	// A UI session can have multiple backend query pipelines in flight because UI
-	// requests and plugin responses are handled concurrently.
-	// Store every query under its own query id so a late old query cannot erase
-	// the result cache required to send the newer query's final response.
-	sessionQueries.Store(query.Id, newQueryResultSet(query))
-	m.clearLazyResultIconsForSessionExcept(query.SessionId, query.Id)
-	m.pruneSessionQueryCache(sessionQueries, query.Id)
+	return fmt.Sprintf("+%d", score)
 }
 
-// pruneSessionQueryCache ensures the number of cached queries for a session does not exceed the defined maximum.·
-func (m *Manager) pruneSessionQueryCache(sessionQueries *util.HashMap[string, *QueryResultSet], keepQueryId string) {
-	if sessionQueries.Len() <= maxCachedQueriesPerSession {
-		return
-	}
-
-	type cachedQueryEntry struct {
-		queryId   string
-		startedAt int64
-	}
-	var entries []cachedQueryEntry
-	sessionQueries.Range(func(queryId string, set *QueryResultSet) bool {
-		if queryId != keepQueryId {
-			entries = append(entries, cachedQueryEntry{queryId: queryId, startedAt: set.StartedAt})
-		}
-		return true
-	})
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].startedAt < entries[j].startedAt
-	})
-
-	// Query caches are now keyed by query id, so without a small cap every typed
-	// character would leave a completed result set behind. Keep the newest sets
-	// plus the query that was just started; old non-current responses are still
-	// safe to drop because UI ignores them by query id.
-	for sessionQueries.Len() > maxCachedQueriesPerSession && len(entries) > 0 {
-		if entries[0].queryId == keepQueryId {
-			entries = entries[1:]
+// ReleasePreparedSearchText drops precomputed app, command, and plugin-name match text.
+// Plugins rebuild it on the next query.
+func (m *Manager) ReleasePreparedSearchText() {
+	for _, instance := range m.GetPluginInstances() {
+		if instance == nil || instance.Implementation() == nil {
 			continue
 		}
-		sessionQueries.Delete(entries[0].queryId)
-		entries = entries[1:]
-	}
-}
-
-func (m *Manager) getQueryResultSet(sessionId string, queryId string) (*QueryResultSet, bool) {
-	if queryId == "" {
-		return nil, false
-	}
-	sessionQueries, ok := m.sessionQueryResultCache.Load(sessionId)
-	if !ok {
-		return nil, false
-	}
-	return sessionQueries.Load(queryId)
-}
-
-func (m *Manager) getQueryResultSetForQuery(query Query) (*QueryResultSet, bool) {
-	return m.getQueryResultSet(query.SessionId, query.Id)
-}
-
-func (m *Manager) storeQueryResult(ctx context.Context, pluginInstance *Instance, query Query, layout QueryLayout, resultOriginal QueryResult) {
-	if query.Id == "" {
-		logger.Warn(ctx, "query id is empty, skip result cache")
-		return
-	}
-	if query.SessionId == "" {
-		logger.Warn(ctx, "query session id is empty, skip result cache")
-		return
-	}
-
-	set, ok := m.getQueryResultSetForQuery(query)
-	if !ok {
-		return
-	}
-
-	set.Results.Store(resultOriginal.Id, &QueryResultCache{
-		Result:         resultOriginal,
-		PluginInstance: pluginInstance,
-		Query:          query,
-		Layout:         layout,
-	})
-
-}
-
-func (m *Manager) clearLazyResultIconsForSessionExcept(sessionId string, keepQueryId string) {
-	if sessionId == "" {
-		return
-	}
-
-	// Lazy image tokens are scoped to the polished query result that created them.
-	// When the same launcher session starts a newer query, old tokens should stop
-	// resolving so a late UI image request cannot hydrate an icon for stale UI.
-	var tokensToDelete []string
-	m.lazyResultIcons.Range(func(token string, entry *lazyResultIconEntry) bool {
-		if entry != nil && entry.SessionId == sessionId && entry.QueryId != keepQueryId {
-			tokensToDelete = append(tokensToDelete, token)
+		releaser, ok := instance.Implementation().(PreparedSearchReleaser)
+		if !ok {
+			continue
 		}
-		return true
-	})
-	for _, token := range tokensToDelete {
-		m.lazyResultIcons.Delete(token)
+		releaser.ReleasePreparedSearchText()
 	}
-}
-
-// ClearSessionState drops query-owned caches after an independent UI session is destroyed.
-func (m *Manager) ClearSessionState(ctx context.Context, sessionId string) {
-	if sessionId == "" {
-		return
-	}
-	m.sessionQueryResultCache.Delete(sessionId)
-	m.sessionPluginQueries.Delete(sessionId)
-	m.clearLazyResultIconsForSessionExcept(sessionId, "")
-	logger.Info(ctx, fmt.Sprintf("cleared plugin session state: %s", sessionId))
-}
-
-func (m *Manager) convertResultIcon(ctx context.Context, pluginInstance *Instance, query Query, layout QueryLayout, resultId string, resultTitle string, icon common.WoxImage) common.WoxImage {
-	return m.convertResultIconWithRecorder(ctx, pluginInstance, query, layout, resultId, resultTitle, icon, nil)
-}
-
-// convertResultIconWithRecorder lets the finalize hot path aggregate icon conversion diagnostics instead of logging inside each conversion.
-func (m *Manager) convertResultIconWithRecorder(ctx context.Context, pluginInstance *Instance, query Query, layout QueryLayout, resultId string, resultTitle string, icon common.WoxImage, recorder func(timetracking.IconConversionDiagnostics, timetracking.IconConversionTimingSummary)) common.WoxImage {
-	resultIconSize := m.getResultIconSizeForQuery(pluginInstance, query, layout)
-	pluginDirectory := ""
-	if pluginInstance != nil {
-		pluginDirectory = pluginInstance.PluginDirectory
-	}
-
-	diagnostics := timetracking.IconConversionDiagnostics{}
-	if recorder != nil {
-		diagnostics = timetracking.IconConversionDiagnostics{
-			Purpose:     "result_icon",
-			QueryId:     query.Id,
-			Plugin:      queryDiagnosticPluginLabel(pluginInstance),
-			ResultId:    resultId,
-			ResultTitle: resultTitle,
-			Recorder:    recorder,
-		}
-	}
-	convertedIcon := common.ConvertIconWithSizeMaybeLazyWithDiagnostics(ctx, icon, pluginDirectory, resultIconSize, diagnostics)
-	if convertedIcon.ImageType != common.WoxImageTypeLazyLoad {
-		return convertedIcon
-	}
-
-	// Lazy load markers keep large plugin icons out of every result payload. They
-	// contain the original source plus a token used to retrieve the converted
-	// thumbnail later. If parsing fails, return the marker so UI still receives an icon.
-	payload, payloadErr := common.ParseWoxLazyLoadImagePayload(convertedIcon)
-	if payloadErr != nil || payload.Source == nil || payload.Source.IsEmpty() {
-		return convertedIcon
-	}
-
-	targetSize := payload.TargetSize
-	if targetSize <= 0 {
-		targetSize = resultIconSize
-	}
-	// Result icon conversion is the only place that has both plugin path context
-	// and stable result/query IDs. Common returns only a source-bearing lazy marker;
-	// manager owns token registration because it also owns the result cache.
-	registeredIcon := m.registerLazyResultIcon(ctx, pluginInstance, query, resultId, *payload.Source, pluginDirectory, targetSize)
-	if !registeredIcon.IsEmpty() {
-		return registeredIcon
-	}
-
-	// If a result cannot be tokenized, keep old behavior instead of leaking an
-	// unregistered lazy marker to UI.
-	if recorder != nil {
-		diagnostics.Purpose = "result_icon_lazy_fallback"
-		return common.ConvertIconWithSizeWithDiagnostics(ctx, *payload.Source, pluginDirectory, targetSize, diagnostics)
-	}
-	return common.ConvertIconWithSize(ctx, *payload.Source, pluginDirectory, targetSize)
-}
-
-func (m *Manager) registerLazyResultIcon(ctx context.Context, pluginInstance *Instance, query Query, resultId string, normalized common.WoxImage, pluginDirectory string, size int) common.WoxImage {
-	if query.SessionId == "" || query.Id == "" || resultId == "" {
-		return common.WoxImage{}
-	}
-
-	// Store the original normalized image, not a pre-decoded bitmap. The expensive
-	// decode/crop/resize work is intentionally deferred until UI asks for this
-	// token from a visible result image widget.
-	token := uuid.NewString()
-	m.lazyResultIcons.Store(token, &lazyResultIconEntry{
-		SessionId:       query.SessionId,
-		QueryId:         query.Id,
-		ResultId:        resultId,
-		OriginalIcon:    normalized,
-		PluginDirectory: pluginDirectory,
-		TargetSize:      size,
-		CreatedAt:       util.GetSystemTimestamp(),
-	})
-
-	pluginName := "<unknown>"
-	if pluginInstance != nil {
-		pluginName = pluginInstance.GetName(ctx)
-	}
-	logger.Debug(ctx, fmt.Sprintf("<%s> result(%s) icon deferred as lazyloadimage, size: %d", pluginName, resultId, size))
-	// The authorization token is query-scoped, while the source hash is stable
-	// across queries so UI can reuse an already decoded icon.
-	cacheKey := fmt.Sprintf("%s-%d", normalized.Hash(), size)
-	return common.NewWoxImageLazyLoad(token, cacheKey, common.ImageThumbnailPlaceholderIcon, size)
-}
-
-func (m *Manager) LoadLazyResultIcon(ctx context.Context, token string) (common.WoxImage, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return common.ImageThumbnailPlaceholderIcon, fmt.Errorf("lazy image token is empty")
-	}
-
-	entry, found := m.lazyResultIcons.Load(token)
-	if !found || entry == nil {
-		return common.ImageThumbnailPlaceholderIcon, fmt.Errorf("lazy image token not found")
-	}
-
-	resultCache, cacheFound := m.findResultCacheInSession(entry.SessionId, entry.QueryId, entry.ResultId)
-	if !cacheFound {
-		m.lazyResultIcons.Delete(token)
-		return common.ImageThumbnailPlaceholderIcon, fmt.Errorf("lazy image result is no longer cached")
-	}
-
-	if resultCache.Result.Icon.ImageType != common.WoxImageTypeLazyLoad {
-		m.lazyResultIcons.Delete(token)
-		if !resultCache.Result.Icon.IsEmpty() {
-			return resultCache.Result.Icon, nil
-		}
-		return common.ImageThumbnailPlaceholderIcon, nil
-	}
-	payload, payloadErr := common.ParseWoxLazyLoadImagePayload(resultCache.Result.Icon)
-	if payloadErr != nil || payload.Token != token {
-		m.lazyResultIcons.Delete(token)
-		return common.ImageThumbnailPlaceholderIcon, fmt.Errorf("lazy image token is stale")
-	}
-
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if entry.resolved {
-		return entry.icon, nil
-	}
-
-	startedAt := util.GetSystemTimestamp()
-	// Lazy load requests intentionally use the original synchronous converter
-	// because this path runs after UI has built an image widget for the
-	// result. That keeps the query response fast while still reusing the existing
-	// crop/resize/cache behavior for the actual thumbnail artifact.
-	converted := common.ConvertIconWithSize(ctx, entry.OriginalIcon, entry.PluginDirectory, entry.TargetSize)
-	if converted.IsEmpty() || converted.ImageType == common.WoxImageTypeLazyLoad || converted.ImageType == common.WoxImageTypeUrl {
-		converted = common.ImageThumbnailPlaceholderIcon
-	}
-
-	entry.icon = converted
-	entry.resolved = true
-	resultCache.Result.Icon = converted
-	logger.Debug(ctx, fmt.Sprintf("lazy result icon hydrated, result: %s, elapsed: %dms", entry.ResultId, util.GetSystemTimestamp()-startedAt))
-	return converted, nil
 }
 
 func (m *Manager) getCachedLayoutForPluginQuery(ctx context.Context, pluginInstance *Instance, query Query) QueryLayout {
@@ -2234,7 +1519,7 @@ func (m *Manager) getCachedLayoutForPluginQuery(ctx context.Context, pluginInsta
 		return QueryLayout{}
 	}
 
-	set, ok := m.getQueryResultSetForQuery(query)
+	set, ok := m.resultStore.getQuery(query.SessionId, query.Id)
 	if !ok {
 		return m.buildMetadataBackedQueryLayout(ctx, pluginInstance, query)
 	}
@@ -2261,257 +1546,89 @@ func (m *Manager) getCachedLayoutForPluginQuery(ctx context.Context, pluginInsta
 	return m.buildMetadataBackedQueryLayout(ctx, pluginInstance, query)
 }
 
-// RecordQueryResultQueryElapsed stores backend receive and batch queue timings for debug tails.
-func (m *Manager) RecordQueryResultQueryElapsed(sessionId string, queryId string, results []QueryResultUI, elapsedMs int64, batchQueueElapsedMs float64) {
-	if sessionId == "" || queryId == "" || len(results) == 0 {
+// NotifyDragOut delivers a terminal result-file-drag status to the owning plugin.
+// The drag itself already finished; callbacks cannot block or cancel it.
+func (m *Manager) NotifyDragOut(ctx context.Context, pluginId string, event DragOutEvent) {
+	if m == nil || pluginId == "" {
 		return
 	}
-
-	set, found := m.getQueryResultSet(sessionId, queryId)
-	if !found {
+	instance := m.getPluginInstance(pluginId)
+	if instance == nil {
 		return
 	}
-
-	for _, result := range results {
-		if result.Id == "" {
-			continue
-		}
-
-		resultCache, ok := set.Results.Load(result.Id)
-		if !ok {
-			continue
-		}
-		if !resultCache.QueryElapsedSet {
-			resultCache.QueryElapsed = elapsedMs
-			resultCache.QueryElapsedSet = true
-		}
-
-		if !resultCache.BatchQueueElapsedSet {
-			resultCache.BatchQueueElapsed = batchQueueElapsedMs
-			resultCache.BatchQueueElapsedSet = true
-		}
-	}
-}
-
-// RecordQueryResultPluginQueryElapsed stores the raw Plugin.Query duration for debug tails.
-func (m *Manager) RecordQueryResultPluginQueryElapsed(sessionId string, queryId string, resultId string, elapsedMs int64) {
-	if sessionId == "" || queryId == "" || resultId == "" {
+	callbacks := slices.Clone(instance.Callbacks().DragOutCallbacks)
+	if len(callbacks) == 0 {
 		return
 	}
-
-	resultCache, found := m.findResultCacheInSession(sessionId, queryId, resultId)
-	if !found {
-		return
-	}
-	if resultCache.PluginQueryElapsedSet {
-		return
-	}
-
-	resultCache.PluginQueryElapsed = elapsedMs
-	resultCache.PluginQueryElapsedSet = true
-}
-
-func (m *Manager) RecordQueryResultFlushBatch(sessionId string, queryId string, results []QueryResultUI, batch int) {
-	if sessionId == "" || queryId == "" || len(results) == 0 || batch <= 0 {
-		return
-	}
-
-	set, found := m.getQueryResultSet(sessionId, queryId)
-	if !found {
-		return
-	}
-
-	for _, result := range results {
-		if result.Id == "" {
-			continue
-		}
-
-		resultCache, ok := set.Results.Load(result.Id)
-		if !ok {
-			continue
-		}
-		if resultCache.FlushBatch > 0 {
-			continue
-		}
-
-		resultCache.FlushBatch = batch
-	}
-}
-
-func (m *Manager) GetQueryResultDebugInfo(sessionId string, queryId string, resultId string) (batch int, queryElapsed int64, batchQueueElapsed float64, batchQueueElapsedSet bool, pluginQueryElapsed int64, pluginQueryElapsedSet bool, ok bool) {
-	resultCache, found := m.findResultCacheInSession(sessionId, queryId, resultId)
-	if !found {
-		return 0, 0, 0, false, 0, false, false
-	}
-	if resultCache.FlushBatch <= 0 || !resultCache.QueryElapsedSet {
-		return 0, 0, 0, false, 0, false, false
-	}
-
-	return resultCache.FlushBatch, resultCache.QueryElapsed, resultCache.BatchQueueElapsed, resultCache.BatchQueueElapsedSet, resultCache.PluginQueryElapsed, resultCache.PluginQueryElapsedSet, true
-}
-
-func (m *Manager) findResultCacheInSession(sessionId string, queryId string, resultId string) (*QueryResultCache, bool) {
-	if resultId == "" {
-		return nil, false
-	}
-	if queryId != "" {
-		set, found := m.getQueryResultSet(sessionId, queryId)
-		if !found {
-			return nil, false
-		}
-		resultCache, found := set.Results.Load(resultId)
-		if !found {
-			return nil, false
-		}
-		return resultCache, true
-	}
-
-	sessionQueries, found := m.sessionQueryResultCache.Load(sessionId)
-	if !found {
-		return nil, false
-	}
-	var foundCache *QueryResultCache
-	sessionQueries.Range(func(_ string, set *QueryResultSet) bool {
-		resultCache, found := set.Results.Load(resultId)
-		if !found {
-			return true
-		}
-		foundCache = resultCache
-		return false
-	})
-	if foundCache == nil {
-		return nil, false
-	}
-	return foundCache, true
-}
-
-func (m *Manager) findResultCacheById(resultId string) (*QueryResultCache, bool) {
-	if resultId == "" {
-		return nil, false
-	}
-
-	var foundCache *QueryResultCache
-	m.sessionQueryResultCache.Range(func(_ string, sessionQueries *util.HashMap[string, *QueryResultSet]) bool {
-		sessionQueries.Range(func(_ string, set *QueryResultSet) bool {
-			resultCache, found := set.Results.Load(resultId)
-			if !found {
-				return true
-			}
-			foundCache = resultCache
-			return false
+	event.Files = append([]string(nil), event.Files...)
+	for _, callback := range callbacks {
+		callback := callback
+		util.Go(ctx, fmt.Sprintf("[%s] drag out callback", instance.GetName(ctx)), func() {
+			callback(ctx, event)
 		})
-		if foundCache == nil {
-			return true
-		}
-		return false
-	})
-
-	if foundCache == nil {
-		return nil, false
 	}
-
-	return foundCache, true
-}
-
-func (m *Manager) findResultCacheByIdWithContext(ctx context.Context, resultId string) (*QueryResultCache, bool) {
-	sessionId := util.GetContextSessionId(ctx)
-	queryId := util.GetContextQueryId(ctx)
-	if sessionId != "" {
-		if resultCache, ok := m.findResultCacheInSession(sessionId, queryId, resultId); ok {
-			return resultCache, true
-		}
-	}
-	return m.findResultCacheById(resultId)
-}
-
-func (m *Manager) GetSessionIdByQueryId(queryId string) string {
-	if queryId == "" {
-		return ""
-	}
-	var sessionId string
-	m.sessionQueryResultCache.Range(func(candidateSessionId string, sessionQueries *util.HashMap[string, *QueryResultSet]) bool {
-		if _, ok := sessionQueries.Load(queryId); ok {
-			sessionId = candidateSessionId
-			return false
-		}
-		return true
-	})
-	return sessionId
-}
-
-func (m *Manager) GetResultSessionId(resultId string) string {
-	resultCache, found := m.findResultCacheById(resultId)
-	if !found {
-		return ""
-	}
-	return resultCache.Query.SessionId
-}
-
-func (m *Manager) GetQueryInfoByResultId(resultId string) (string, string) {
-	resultCache, found := m.findResultCacheById(resultId)
-	if !found {
-		return "", ""
-	}
-	return resultCache.Query.SessionId, resultCache.Query.Id
 }
 
 // shouldWrapRemotePreview keeps previews that need their concrete type on the initial UI response inline.
 func shouldWrapRemotePreview(preview WoxPreview) bool {
+	if preview.Load != nil {
+		return true
+	}
 	if preview.IsEmpty() || len(preview.PreviewData) <= previewDataMaxSize {
 		return false
 	}
 	switch preview.PreviewType {
-	case WoxPreviewTypeRemote, WoxPreviewTypeQueryRequirementSettings, WoxPreviewTypeTriggerKeywordConflict, WoxPreviewTypeMedia:
+	case WoxPreviewTypeRemote, WoxPreviewTypeQueryRequirementSettings, WoxPreviewTypeTriggerKeywordConflict, WoxPreviewTypeMedia, WoxPreviewTypeChat, WoxPreviewTypeShell:
 		return false
 	default:
 		return true
 	}
 }
 
-func (m *Manager) buildResultUI(resultCache *QueryResultCache, queryId string) QueryResultUI {
-	uiResult := resultCache.Result
-	// Core-owned interactive previews must keep their concrete preview type in the
-	// result payload. If they were wrapped as remote previews, UI could not
-	// choose the dedicated fullscreen/editing surface before loading the preview.
-	if shouldWrapRemotePreview(uiResult.Preview) {
-		uiResult.Preview = WoxPreview{
-			PreviewType: WoxPreviewTypeRemote,
-			PreviewData: fmt.Sprintf("/preview?sessionId=%s&queryId=%s&id=%s", resultCache.Query.SessionId, queryId, uiResult.Id),
-		}
+// previewForUI keeps the callback in Core and gives the launcher a scoped lookup path.
+func previewForUI(preview WoxPreview, sessionID, queryID, resultID string) WoxPreview {
+	if !shouldWrapRemotePreview(preview) {
+		return preview
 	}
-	resultUI := uiResult.ToUI()
-	resultUI.QueryId = queryId
-	return resultUI
+	remote := WoxPreview{
+		PreviewType:   WoxPreviewTypeRemote,
+		PreviewData:   fmt.Sprintf("/preview?sessionId=%s&queryId=%s&id=%s", url.QueryEscape(sessionID), url.QueryEscape(queryID), url.QueryEscape(resultID)),
+		DefaultHidden: preview.DefaultHidden,
+	}
+	if preview.Load != nil && preview.PreviewType == WoxPreviewTypeText {
+		remote.FallbackText = util.EllipsisMiddle(preview.PreviewData, remotePreviewTextMaxRunes)
+		remote.PreviewTags = preview.PreviewTags
+	}
+	return remote
 }
 
-func normalizeQueryResultDragData(dragData *QueryResultDragData) *QueryResultDragData {
-	if dragData == nil || dragData.Type != QueryResultDragDataTypeFiles {
-		return nil
+func (m *Manager) buildResultUI(resultCache *QueryResultCache, queryId string) QueryResultUI {
+	uiResult := resultCache.Result
+	uiResult.Preview = previewForUI(uiResult.Preview, resultCache.Query.SessionId, queryId, uiResult.Id)
+	resultUI := uiResult.ToUI()
+	resultUI.QueryId = queryId
+	if resultCache.PluginInstance != nil {
+		resultUI.SourcePluginID = resultCache.PluginInstance.Metadata.Id
 	}
-
-	files := make([]string, 0, len(dragData.Files))
-	for _, rawPath := range dragData.Files {
-		cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
-		if cleanPath == "." || !filepath.IsAbs(cleanPath) {
-			continue
-		}
-		if _, err := os.Stat(cleanPath); err != nil {
-			continue
-		}
-		files = append(files, cleanPath)
-	}
-	if len(files) == 0 {
-		return nil
-	}
-
-	return &QueryResultDragData{
-		Type:  QueryResultDragDataTypeFiles,
-		Files: files,
-	}
+	return resultUI
 }
 
 // Equal scores must still produce a deterministic order because the result cache is backed by a map.
 func compareQueryResultCachesForDisplay(a *QueryResultCache, b *QueryResultCache) int {
+	if a.AliasMatchKind != b.AliasMatchKind {
+		if a.AliasMatchKind > b.AliasMatchKind {
+			return -1
+		}
+		return 1
+	}
+	// Pin is its own tier. Plugin scores, such as clipboard copy times, stay inside
+	// that tier and only order pins against other pins.
+	if aPinned, bPinned := queryResultPinned(a.Result), queryResultPinned(b.Result); aPinned != bPinned {
+		if aPinned {
+			return -1
+		}
+		return 1
+	}
 	switch {
 	case a.Result.Score > b.Result.Score:
 		return -1
@@ -2519,8 +1636,20 @@ func compareQueryResultCachesForDisplay(a *QueryResultCache, b *QueryResultCache
 		return 1
 	}
 
+	if len(a.Result.Title) != len(b.Result.Title) {
+		if len(a.Result.Title) < len(b.Result.Title) {
+			return -1
+		}
+		return 1
+	}
 	if diff := strings.Compare(a.Result.Title, b.Result.Title); diff != 0 {
 		return diff
+	}
+	if len(a.Result.SubTitle) != len(b.Result.SubTitle) {
+		if len(a.Result.SubTitle) < len(b.Result.SubTitle) {
+			return -1
+		}
+		return 1
 	}
 	if diff := strings.Compare(a.Result.SubTitle, b.Result.SubTitle); diff != 0 {
 		return diff
@@ -2542,7 +1671,7 @@ func compareQueryResultCachesForDisplay(a *QueryResultCache, b *QueryResultCache
 }
 
 // BuildQueryResultsSnapshot builds a snapshot of all cached query results for the given session and query id.
-// Results are grouped by their group name, and both groups and results within groups are sorted by score.
+// Query pins come first. Remaining results are grouped by name, and both groups and results within groups are sorted by score.
 func (m *Manager) BuildQueryResultsSnapshot(sessionId string, queryId string) []QueryResultUI {
 	return m.buildQueryResultsSnapshot(sessionId, queryId, nil)
 }
@@ -2577,7 +1706,7 @@ func (m *Manager) buildQueryResultsSnapshot(sessionId string, queryId string, sh
 	// Bug fix: snapshot lookup must use the query id, not the session's latest
 	// query. Multiple backend query pipelines can finish out of order, while
 	// UI filters visibility by QueryId after the response is delivered.
-	set, found := m.getQueryResultSet(sessionId, queryId)
+	set, found := m.resultStore.getQuery(sessionId, queryId)
 	if !found {
 		return []QueryResultUI{}
 	}
@@ -2595,13 +1724,51 @@ func (m *Manager) buildQueryResultsSnapshot(sessionId string, queryId string, sh
 		return []QueryResultUI{}
 	}
 
-	groupScores := map[string]int64{}
+	var aliasResults []*QueryResultCache
+	var ordinaryResults []*QueryResultCache
 	for _, resultCache := range resultCaches {
+		if resultCache.AliasMatchKind != aliasMatchNone {
+			aliasResults = append(aliasResults, resultCache)
+			continue
+		}
+		ordinaryResults = append(ordinaryResults, resultCache)
+	}
+	sort.SliceStable(aliasResults, func(i, j int) bool {
+		return compareQueryResultCachesForDisplay(aliasResults[i], aliasResults[j]) < 0
+	})
+	aliasResults = dedupeResultBindingCaches(aliasResults)
+	ordinaryResults = dropResultCachesDuplicateOfAlias(aliasResults, ordinaryResults)
+
+	resultCaches = ordinaryResults
+	if len(resultCaches) == 0 && len(aliasResults) > 0 {
+		finalResults := make([]QueryResultUI, 0, len(aliasResults))
+		for _, resultCache := range aliasResults {
+			finalResults = append(finalResults, m.buildResultUI(resultCache, queryId))
+		}
+		return finalResults
+	}
+
+	// Pins leave their group and stay above every group header. Otherwise a pinned
+	// clipboard row remains inside Today, where a later copy's timestamp still
+	// sorts first, and an older day group would keep the pin below Today.
+	groupScores := map[string]int64{}
+	var pinnedResults []*QueryResultCache
+	groupedResults := make(map[string][]*QueryResultCache)
+	for _, resultCache := range resultCaches {
+		if queryResultPinned(resultCache.Result) {
+			pinnedResults = append(pinnedResults, resultCache)
+			continue
+		}
 		result := resultCache.Result
 		if score, ok := groupScores[result.Group]; !ok || result.GroupScore > score {
 			groupScores[result.Group] = result.GroupScore
 		}
+		groupedResults[result.Group] = append(groupedResults[result.Group], resultCache)
 	}
+	// Every pin is already in the same tier, so this keeps their original score order.
+	sort.SliceStable(pinnedResults, func(i, j int) bool {
+		return compareQueryResultCachesForDisplay(pinnedResults[i], pinnedResults[j]) < 0
+	})
 
 	var groups []string
 	for group := range groupScores {
@@ -2616,12 +1783,6 @@ func (m *Manager) buildQueryResultsSnapshot(sessionId string, queryId string, sh
 		return scoreA > scoreB
 	})
 
-	groupedResults := make(map[string][]*QueryResultCache)
-	for _, result := range resultCaches {
-		group := result.Result.Group
-		groupedResults[group] = append(groupedResults[group], result)
-	}
-
 	for group := range groupedResults {
 		groupResults := groupedResults[group]
 		sort.Slice(groupResults, func(i, j int) bool {
@@ -2630,7 +1791,13 @@ func (m *Manager) buildQueryResultsSnapshot(sessionId string, queryId string, sh
 		groupedResults[group] = groupResults
 	}
 
-	finalResults := make([]QueryResultUI, 0, len(resultCaches)+len(groups))
+	finalResults := make([]QueryResultUI, 0, len(aliasResults)+len(resultCaches)+len(groups))
+	for _, resultCache := range aliasResults {
+		finalResults = append(finalResults, m.buildResultUI(resultCache, queryId))
+	}
+	for _, resultCache := range pinnedResults {
+		finalResults = append(finalResults, m.buildResultUI(resultCache, queryId))
+	}
 	for _, group := range groups {
 		groupResults := groupedResults[group]
 		if len(groupResults) == 0 {
@@ -2660,762 +1827,6 @@ func (m *Manager) buildQueryResultsSnapshot(sessionId string, queryId string, sh
 	return finalResults
 }
 
-func (m *Manager) PolishResult(ctx context.Context, pluginInstance *Instance, query Query, layout QueryLayout, result QueryResult) QueryResult {
-	result, timing := m.polishResult(ctx, pluginInstance, query, layout, result, false, nil)
-	m.logPolishResultTiming(ctx, query, queryDiagnosticPluginLabel(pluginInstance), result, timing)
-	return result
-}
-
-func (m *Manager) polishResult(ctx context.Context, pluginInstance *Instance, query Query, layout QueryLayout, result QueryResult, collectIconTiming bool, actionIconCache map[common.WoxImage]common.WoxImage) (QueryResult, timetracking.ResultPolishTiming) {
-	polishStart := util.GetSystemTimestamp()
-	polishTimingStart := time.Now()
-	var IconConversion timetracking.IconConversionTimingSummary
-	var IconConversionSet bool
-	var iconRecorder func(timetracking.IconConversionDiagnostics, timetracking.IconConversionTimingSummary)
-	if collectIconTiming {
-		iconRecorder = func(_ timetracking.IconConversionDiagnostics, timing timetracking.IconConversionTimingSummary) {
-			IconConversion = timing
-			IconConversionSet = true
-		}
-	}
-	actionSetupStart := util.GetSystemTimestamp()
-	actionSetupTimingStart := time.Now()
-	actionDefaultsStart := util.GetSystemTimestamp()
-	actionDefaultsTimingStart := time.Now()
-	// set default id
-	if result.Id == "" {
-		result.Id = uuid.NewString()
-	}
-	for actionIndex := range result.Actions {
-		if result.Actions[actionIndex].Id == "" {
-			result.Actions[actionIndex].Id = uuid.NewString()
-		}
-		if result.Actions[actionIndex].Icon.IsEmpty() {
-			// set default action icon if not present
-			result.Actions[actionIndex].Icon = common.ExecuteActionIcon
-		}
-		if result.Actions[actionIndex].Type == "" {
-			if len(result.Actions[actionIndex].Form) > 0 || result.Actions[actionIndex].OnSubmit != nil {
-				result.Actions[actionIndex].Type = QueryResultActionTypeForm
-			} else {
-				result.Actions[actionIndex].Type = QueryResultActionTypeExecute
-			}
-		}
-	}
-	ActionDefaultsCost := util.GetSystemTimestamp() - actionDefaultsStart
-	ActionDefaultsCostUs := time.Since(actionDefaultsTimingStart).Microseconds()
-	actionIconStart := util.GetSystemTimestamp()
-	actionIconTimingStart := time.Now()
-	ActionIconCount := convertActionIcons(ctx, result.Actions, pluginInstance.PluginDirectory, actionIconCache)
-	ActionIconCost := util.GetSystemTimestamp() - actionIconStart
-	ActionIconCostUs := time.Since(actionIconTimingStart).Microseconds()
-	actionCallbackStart := util.GetSystemTimestamp()
-	actionCallbackTimingStart := time.Now()
-	m.attachExternalActionCallbacks(pluginInstance, result.Actions)
-	ActionCallbackCost := util.GetSystemTimestamp() - actionCallbackStart
-	ActionCallbackCostUs := time.Since(actionCallbackTimingStart).Microseconds()
-	ActionSetupCost := util.GetSystemTimestamp() - actionSetupStart
-	ActionSetupCostUs := time.Since(actionSetupTimingStart).Microseconds()
-
-	visualStart := util.GetSystemTimestamp()
-	visualTimingStart := time.Now()
-	// Result icons are converted for the visual surface selected by metadata. The old
-	// hard-coded list size made grid icons blurry because the UI had to scale 40px
-	// raster caches into much larger cells.
-	ResultIconType := result.Icon.ImageType
-	resultIconStart := util.GetSystemTimestamp()
-	resultIconTimingStart := time.Now()
-	result.Icon = m.convertResultIconWithRecorder(ctx, pluginInstance, query, layout, result.Id, result.Title, result.Icon, iconRecorder)
-	ResultIconCost := util.GetSystemTimestamp() - resultIconStart
-	ResultIconCostUs := time.Since(resultIconTimingStart).Microseconds()
-	ConvertedResultIconType := result.Icon.ImageType
-	dragStart := util.GetSystemTimestamp()
-	dragTimingStart := time.Now()
-	result.DragData = normalizeQueryResultDragData(result.DragData)
-	DragCost := util.GetSystemTimestamp() - dragStart
-	DragCostUs := time.Since(dragTimingStart).Microseconds()
-	tailIconStart := util.GetSystemTimestamp()
-	tailIconTimingStart := time.Now()
-	TailImageCount := 0
-	for i := range result.Tails {
-		if result.Tails[i].Type == QueryResultTailTypeImage {
-			TailImageCount++
-			result.Tails[i].Image = common.ConvertIcon(ctx, result.Tails[i].Image, pluginInstance.PluginDirectory)
-		}
-	}
-	TailIconCost := util.GetSystemTimestamp() - tailIconStart
-	TailIconCostUs := time.Since(tailIconTimingStart).Microseconds()
-	VisualCost := util.GetSystemTimestamp() - visualStart
-	VisualCostUs := time.Since(visualTimingStart).Microseconds()
-
-	previewStart := util.GetSystemTimestamp()
-	previewTimingStart := time.Now()
-	previewDefaultStart := util.GetSystemTimestamp()
-	previewDefaultTimingStart := time.Now()
-	// add default preview for selection query if no preview is set
-	if query.Type == QueryTypeSelection && result.Preview.PreviewType == "" {
-		if query.Selection.Type == selection.SelectionTypeText {
-			result.Preview = WoxPreview{
-				PreviewType: WoxPreviewTypeText,
-				PreviewData: query.Selection.Text,
-			}
-		}
-		if query.Selection.Type == selection.SelectionTypeFile {
-			result.Preview = WoxPreview{
-				// Selection-file preview is now expressed as generic list rows so
-				// the same preview type can serve progress/status workflows too.
-				PreviewType: WoxPreviewTypeList,
-				PreviewData: m.buildSelectionFileListPreviewData(ctx, query.Selection.FilePaths),
-				PreviewTags: []WoxPreviewTag{
-					{Label: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "selection_files_count_value"), len(query.Selection.FilePaths)), Tooltip: "i18n:selection_files_count"},
-				},
-			}
-		}
-	}
-	PreviewDefaultCost := util.GetSystemTimestamp() - previewDefaultStart
-	PreviewDefaultCostUs := time.Since(previewDefaultTimingStart).Microseconds()
-	previewNormalizeStart := util.GetSystemTimestamp()
-	previewNormalizeTimingStart := time.Now()
-	result.Preview = m.normalizeListPreviewData(ctx, pluginInstance, result.Preview)
-	PreviewNormalizeCost := util.GetSystemTimestamp() - previewNormalizeStart
-	PreviewNormalizeCostUs := time.Since(previewNormalizeTimingStart).Microseconds()
-	PreviewCost := util.GetSystemTimestamp() - previewStart
-	PreviewCostUs := time.Since(previewTimingStart).Microseconds()
-
-	translationStart := util.GetSystemTimestamp()
-	translationTimingStart := time.Now()
-	translationTextStart := util.GetSystemTimestamp()
-	translationTextTimingStart := time.Now()
-	// translate title
-	result.Title = m.translatePlugin(ctx, pluginInstance, result.Title)
-	// translate subtitle
-	result.SubTitle = m.translatePlugin(ctx, pluginInstance, result.SubTitle)
-	TranslationTextCost := util.GetSystemTimestamp() - translationTextStart
-	TranslationTextCostUs := time.Since(translationTextTimingStart).Microseconds()
-	translationTailStart := util.GetSystemTimestamp()
-	translationTailTimingStart := time.Now()
-	// translate tail text and assign IDs if not present
-	for i := range result.Tails {
-		if result.Tails[i].Id == "" {
-			result.Tails[i].Id = uuid.NewString()
-		}
-		if result.Tails[i].Type == QueryResultTailTypeText {
-			result.Tails[i].Text = m.translatePlugin(ctx, pluginInstance, result.Tails[i].Text)
-		}
-		if result.Tails[i].Tooltip != "" {
-			result.Tails[i].Tooltip = m.translatePlugin(ctx, pluginInstance, result.Tails[i].Tooltip)
-		}
-	}
-	TranslationTailCost := util.GetSystemTimestamp() - translationTailStart
-	TranslationTailCostUs := time.Since(translationTailTimingStart).Microseconds()
-	translationPreviewMetaStart := util.GetSystemTimestamp()
-	translationPreviewMetaTimingStart := time.Now()
-	result.Preview = m.normalizePreviewMetadata(ctx, pluginInstance, result.Preview)
-	TranslationPreviewMetaCost := util.GetSystemTimestamp() - translationPreviewMetaStart
-	TranslationPreviewMetaCostUs := time.Since(translationPreviewMetaTimingStart).Microseconds()
-	translationActionStart := util.GetSystemTimestamp()
-	translationActionTimingStart := time.Now()
-	// translate action names
-	for actionIndex := range result.Actions {
-		result.Actions[actionIndex].SearchAliases = appendActionEnglishAlias(ctx, pluginInstance, result.Actions[actionIndex].Name, result.Actions[actionIndex].SearchAliases)
-		result.Actions[actionIndex].Name = m.translatePlugin(ctx, pluginInstance, result.Actions[actionIndex].Name)
-		if result.Actions[actionIndex].Type == QueryResultActionTypeForm {
-			for definitionIndex := range result.Actions[actionIndex].Form {
-				if result.Actions[actionIndex].Form[definitionIndex].Value != nil {
-					result.Actions[actionIndex].Form[definitionIndex].Value = result.Actions[actionIndex].Form[definitionIndex].Value.Translate(pluginInstance.API.GetTranslation)
-				}
-			}
-		}
-	}
-	TranslationActionCost := util.GetSystemTimestamp() - translationActionStart
-	TranslationActionCostUs := time.Since(translationActionTimingStart).Microseconds()
-	translationPreviewDataStart := util.GetSystemTimestamp()
-	translationPreviewDataTimingStart := time.Now()
-	// translate preview data if preview type is text
-	if result.Preview.PreviewType == WoxPreviewTypeText || result.Preview.PreviewType == WoxPreviewTypeMarkdown {
-		result.Preview.PreviewData = m.translatePlugin(ctx, pluginInstance, result.Preview.PreviewData)
-	}
-	TranslationPreviewDataCost := util.GetSystemTimestamp() - translationPreviewDataStart
-	TranslationPreviewDataCostUs := time.Since(translationPreviewDataTimingStart).Microseconds()
-	translationGroupStart := util.GetSystemTimestamp()
-	translationGroupTimingStart := time.Now()
-	// translate group name
-	result.Group = m.translatePlugin(ctx, pluginInstance, result.Group)
-	TranslationGroupCost := util.GetSystemTimestamp() - translationGroupStart
-	TranslationGroupCostUs := time.Since(translationGroupTimingStart).Microseconds()
-	TranslationCost := util.GetSystemTimestamp() - translationStart
-	TranslationCostUs := time.Since(translationTimingStart).Microseconds()
-
-	actionNormalizeStart := util.GetSystemTimestamp()
-	actionNormalizeTimingStart := time.Now()
-	actionDefaultStart := util.GetSystemTimestamp()
-	actionDefaultTimingStart := time.Now()
-	// set first action as default if no default action is set
-	defaultActionCount := lo.CountBy(result.Actions, func(item QueryResultAction) bool {
-		return item.IsDefault
-	})
-	if defaultActionCount == 0 {
-		if len(result.Actions) > 0 {
-			result.Actions[0].IsDefault = true
-			result.Actions[0].Hotkey = "Enter"
-		}
-	}
-	ActionDefaultCost := util.GetSystemTimestamp() - actionDefaultStart
-	ActionDefaultCostUs := time.Since(actionDefaultTimingStart).Microseconds()
-
-	actionSortStart := util.GetSystemTimestamp()
-	actionSortTimingStart := time.Now()
-	//move default action to first one of the actions
-	sort.Slice(result.Actions, func(i, j int) bool {
-		return result.Actions[i].IsDefault
-	})
-	ActionSortCost := util.GetSystemTimestamp() - actionSortStart
-	ActionSortCostUs := time.Since(actionSortTimingStart).Microseconds()
-
-	hotkeyNormalizeStart := util.GetSystemTimestamp()
-	hotkeyNormalizeTimingStart := time.Now()
-	// normalize hotkeys for all actions
-	for actionIndex := range result.Actions {
-		var action = result.Actions[actionIndex]
-
-		// if default action's hotkey is empty, set it as Enter
-		if action.IsDefault && action.Hotkey == "" {
-			result.Actions[actionIndex].Hotkey = "Enter"
-		}
-
-		// normalize hotkey for platform specific modifiers
-		result.Actions[actionIndex].Hotkey = normalizeHotkeyForPlatform(result.Actions[actionIndex].Hotkey)
-	}
-	HotkeyNormalizeCost := util.GetSystemTimestamp() - hotkeyNormalizeStart
-	HotkeyNormalizeCostUs := time.Since(hotkeyNormalizeTimingStart).Microseconds()
-	ActionNormalizeCost := util.GetSystemTimestamp() - actionNormalizeStart
-	ActionNormalizeCostUs := time.Since(actionNormalizeTimingStart).Microseconds()
-
-	previewRemoteStart := util.GetSystemTimestamp()
-	previewRemoteTimingStart := time.Now()
-	previewGlobalStart := util.GetSystemTimestamp()
-	previewGlobalTimingStart := time.Now()
-	// Global search stays compact: hide previews, and flatten groups except file search.
-	if shouldHidePreviewForGlobalQuery(query, result.Preview) {
-		result.Preview = WoxPreview{}
-	}
-	if shouldClearGroupForGlobalQuery(query, pluginInstance) {
-		result.Group = ""
-		result.GroupScore = 0
-	}
-	PreviewGlobalCost := util.GetSystemTimestamp() - previewGlobalStart
-	PreviewGlobalCostUs := time.Since(previewGlobalTimingStart).Microseconds()
-
-	// store preview for ui invoke later
-	// because preview may contain some heavy data (E.g. image or large text),
-	// we will store preview in cache and only send preview to ui when user select the result
-	var originalPreview = result.Preview
-	previewWrapStart := util.GetSystemTimestamp()
-	previewWrapTimingStart := time.Now()
-	// Core-owned interactive previews intentionally bypass remote wrapping so the UI
-	// can detect the type before deciding whether grid previews are allowed.
-	if shouldWrapRemotePreview(result.Preview) {
-		result.Preview = WoxPreview{
-			PreviewType: WoxPreviewTypeRemote,
-			PreviewData: fmt.Sprintf("/preview?sessionId=%s&queryId=%s&id=%s", query.SessionId, query.Id, result.Id),
-		}
-	}
-	PreviewWrapCost := util.GetSystemTimestamp() - previewWrapStart
-	PreviewWrapCostUs := time.Since(previewWrapTimingStart).Microseconds()
-	PreviewRemoteCost := util.GetSystemTimestamp() - previewRemoteStart
-	PreviewRemoteCostUs := time.Since(previewRemoteTimingStart).Microseconds()
-
-	scoreStart := util.GetSystemTimestamp()
-	scoreTimingStart := time.Now()
-	result.Score = limitGlobalQueryPluginScore(query, result.Score)
-	scoreFeatureStart := util.GetSystemTimestamp()
-	scoreFeatureTimingStart := time.Now()
-	// ignoreAutoScore is a plugin-context control; global search still needs actioned-result ranking across providers.
-	ignoreAutoScore := !query.IsGlobalQuery() && pluginInstance.Metadata.IsSupportFeature(MetadataFeatureIgnoreAutoScore)
-	isMRUQuery := query.Env.IsMRU
-	if isMRUQuery {
-		// MRU restore owns ranking; plugin/action/favorite scores would leak normal query ranking into the MRU page.
-		ignoreAutoScore = true
-	}
-	ScoreFeatureCost := util.GetSystemTimestamp() - scoreFeatureStart
-	ScoreFeatureCostUs := time.Since(scoreFeatureTimingStart).Microseconds()
-	autoScoreStart := util.GetSystemTimestamp()
-	autoScoreTimingStart := time.Now()
-	if !ignoreAutoScore {
-		score := m.calculateResultScore(ctx, pluginInstance.Metadata.Id, result, query.RawQuery)
-		if score > 0 {
-			logger.Debug(ctx, fmt.Sprintf("<%s> result(%s) add score: %d", pluginInstance.GetName(ctx), result.Title, score))
-			result.Score += score
-		}
-	}
-	AutoScoreCost := util.GetSystemTimestamp() - autoScoreStart
-	AutoScoreCostUs := time.Since(autoScoreTimingStart).Microseconds()
-	favoriteStart := util.GetSystemTimestamp()
-	favoriteTimingStart := time.Now()
-	// check if result is favorite result
-	// favorite result will not be affected by ignoreAutoScore setting, except on the MRU page where MRU score owns ranking.
-	isFavorite := !isMRUQuery && setting.GetSettingManager().IsPinedResult(ctx, pluginInstance.Metadata.Id, result.Title, result.SubTitle)
-	if isFavorite {
-		favScore := int64(100000)
-		logger.Debug(ctx, fmt.Sprintf("<%s> result(%s) is favorite result, add score: %d", pluginInstance.GetName(ctx), result.Title, favScore))
-		result.Score += favScore
-
-		// Add favorite icon to tails if not already present
-		hasFavoriteTail := false
-		for _, tail := range result.Tails {
-			if tail.ContextData[favoriteTailContextDataKey] == favoriteTailContextDataValue {
-				hasFavoriteTail = true
-				break
-			}
-		}
-		if !hasFavoriteTail {
-			result.Tails = append(result.Tails, QueryResultTail{
-				Type:         QueryResultTailTypeImage,
-				Image:        common.PinIcon,
-				ContextData:  common.ContextData{favoriteTailContextDataKey: favoriteTailContextDataValue}, // Use ContextData to identify favorite tail
-				IsSystemTail: true,                                                                         // Mark as system tail so it will be filtered out in GetUpdatableResult
-			})
-		}
-	}
-	FavoriteCost := util.GetSystemTimestamp() - favoriteStart
-	FavoriteCostUs := time.Since(favoriteTimingStart).Microseconds()
-
-	devScoreTailStart := util.GetSystemTimestamp()
-	devScoreTailTimingStart := time.Now()
-	result.Tails = m.appendDevScoreTail(ctx, result.Tails, result.Score)
-	DevScoreTailCost := util.GetSystemTimestamp() - devScoreTailStart
-	DevScoreTailCostUs := time.Since(devScoreTailTimingStart).Microseconds()
-	ScoreCost := util.GetSystemTimestamp() - scoreStart
-	ScoreCostUs := time.Since(scoreTimingStart).Microseconds()
-
-	cacheStart := util.GetSystemTimestamp()
-	cacheTimingStart := time.Now()
-	// Create cache at the end
-	resultCopy := result
-	// Because we may have replaced preview with remote preview
-	// we need to restore the original preview in the cache
-	resultCopy.Preview = originalPreview
-	m.storeQueryResult(ctx, pluginInstance, query, layout, resultCopy)
-	CacheCost := util.GetSystemTimestamp() - cacheStart
-	CacheCostUs := time.Since(cacheTimingStart).Microseconds()
-	polishCost := util.GetSystemTimestamp() - polishStart
-	polishCostUs := time.Since(polishTimingStart).Microseconds()
-	return result, timetracking.ResultPolishTiming{
-		TotalCost:                    polishCost,
-		TotalCostUs:                  polishCostUs,
-		ActionSetupCost:              ActionSetupCost,
-		ActionSetupCostUs:            ActionSetupCostUs,
-		ActionDefaultsCost:           ActionDefaultsCost,
-		ActionDefaultsCostUs:         ActionDefaultsCostUs,
-		ActionIconCost:               ActionIconCost,
-		ActionIconCostUs:             ActionIconCostUs,
-		ActionCallbackCost:           ActionCallbackCost,
-		ActionCallbackCostUs:         ActionCallbackCostUs,
-		ActionIconCount:              ActionIconCount,
-		VisualCost:                   VisualCost,
-		VisualCostUs:                 VisualCostUs,
-		ResultIconCost:               ResultIconCost,
-		ResultIconCostUs:             ResultIconCostUs,
-		ResultIconType:               ResultIconType,
-		ConvertedResultIconType:      ConvertedResultIconType,
-		IconConversion:               IconConversion,
-		IconConversionSet:            IconConversionSet,
-		DragCost:                     DragCost,
-		DragCostUs:                   DragCostUs,
-		TailIconCost:                 TailIconCost,
-		TailIconCostUs:               TailIconCostUs,
-		TailImageCount:               TailImageCount,
-		PreviewCost:                  PreviewCost,
-		PreviewCostUs:                PreviewCostUs,
-		PreviewDefaultCost:           PreviewDefaultCost,
-		PreviewDefaultCostUs:         PreviewDefaultCostUs,
-		PreviewNormalizeCost:         PreviewNormalizeCost,
-		PreviewNormalizeCostUs:       PreviewNormalizeCostUs,
-		TranslationCost:              TranslationCost,
-		TranslationCostUs:            TranslationCostUs,
-		TranslationTextCost:          TranslationTextCost,
-		TranslationTextCostUs:        TranslationTextCostUs,
-		TranslationTailCost:          TranslationTailCost,
-		TranslationTailCostUs:        TranslationTailCostUs,
-		TranslationPreviewMetaCost:   TranslationPreviewMetaCost,
-		TranslationPreviewMetaCostUs: TranslationPreviewMetaCostUs,
-		TranslationActionCost:        TranslationActionCost,
-		TranslationActionCostUs:      TranslationActionCostUs,
-		TranslationPreviewDataCost:   TranslationPreviewDataCost,
-		TranslationPreviewDataCostUs: TranslationPreviewDataCostUs,
-		TranslationGroupCost:         TranslationGroupCost,
-		TranslationGroupCostUs:       TranslationGroupCostUs,
-		ActionNormalizeCost:          ActionNormalizeCost,
-		ActionNormalizeCostUs:        ActionNormalizeCostUs,
-		ActionDefaultCost:            ActionDefaultCost,
-		ActionDefaultCostUs:          ActionDefaultCostUs,
-		ActionSortCost:               ActionSortCost,
-		ActionSortCostUs:             ActionSortCostUs,
-		HotkeyNormalizeCost:          HotkeyNormalizeCost,
-		HotkeyNormalizeCostUs:        HotkeyNormalizeCostUs,
-		PreviewRemoteCost:            PreviewRemoteCost,
-		PreviewRemoteCostUs:          PreviewRemoteCostUs,
-		PreviewGlobalCost:            PreviewGlobalCost,
-		PreviewGlobalCostUs:          PreviewGlobalCostUs,
-		PreviewWrapCost:              PreviewWrapCost,
-		PreviewWrapCostUs:            PreviewWrapCostUs,
-		ScoreCost:                    ScoreCost,
-		ScoreCostUs:                  ScoreCostUs,
-		ScoreFeatureCost:             ScoreFeatureCost,
-		ScoreFeatureCostUs:           ScoreFeatureCostUs,
-		AutoScoreCost:                AutoScoreCost,
-		AutoScoreCostUs:              AutoScoreCostUs,
-		FavoriteCost:                 FavoriteCost,
-		FavoriteCostUs:               FavoriteCostUs,
-		DevScoreTailCost:             DevScoreTailCost,
-		DevScoreTailCostUs:           DevScoreTailCostUs,
-		CacheCost:                    CacheCost,
-		CacheCostUs:                  CacheCostUs,
-		PreviewDataLen:               len(originalPreview.PreviewData),
-	}
-}
-
-// convertActionIcons normalizes each distinct source once within a plugin response.
-func convertActionIcons(ctx context.Context, actions []QueryResultAction, pluginDirectory string, cache map[common.WoxImage]common.WoxImage) int {
-	convertedCount := 0
-	for index := range actions {
-		source := actions[index].Icon
-		if source.IsEmpty() {
-			continue
-		}
-		if converted, found := cache[source]; found {
-			actions[index].Icon = converted
-			continue
-		}
-		converted := common.ConvertIcon(ctx, source, pluginDirectory)
-		actions[index].Icon = converted
-		convertedCount++
-		if cache != nil {
-			cache[source] = converted
-		}
-	}
-	return convertedCount
-}
-
-// logPolishResultTiming preserves the existing slow-result diagnostic for paths that are not already aggregated by query finalize.
-func (m *Manager) logPolishResultTiming(ctx context.Context, query Query, pluginLabel string, result QueryResult, timing timetracking.ResultPolishTiming) {
-	if !util.IsDev() {
-		return
-	}
-	if timing.TotalCost < 1 && timing.TotalCostUs < 500 {
-		return
-	}
-
-	tracker := timetracking.New("polish_result_done")
-	if !tracker.Enabled() {
-		return
-	}
-	tracker.SetRawString("queryId", query.Id)
-	tracker.SetRawString("plugin", pluginLabel)
-	tracker.SetRawString("resultId", result.Id)
-	tracker.SetString("title", result.Title)
-	tracker.SetInt64("totalMs", timing.TotalCost)
-	tracker.SetInt64("totalUs", timing.TotalCostUs)
-	tracker.SetInt64("actionSetupMs", timing.ActionSetupCost)
-	tracker.SetInt64("actionSetupUs", timing.ActionSetupCostUs)
-	tracker.SetInt64("actionDefaultsMs", timing.ActionDefaultsCost)
-	tracker.SetInt64("actionDefaultsUs", timing.ActionDefaultsCostUs)
-	tracker.SetInt64("actionIconMs", timing.ActionIconCost)
-	tracker.SetInt64("actionIconUs", timing.ActionIconCostUs)
-	tracker.SetInt64("actionCallbackMs", timing.ActionCallbackCost)
-	tracker.SetInt64("actionCallbackUs", timing.ActionCallbackCostUs)
-	tracker.SetInt("actionIconCount", timing.ActionIconCount)
-	tracker.SetInt64("visualMs", timing.VisualCost)
-	tracker.SetInt64("visualUs", timing.VisualCostUs)
-	tracker.SetInt64("resultIconMs", timing.ResultIconCost)
-	tracker.SetInt64("resultIconUs", timing.ResultIconCostUs)
-	tracker.SetRawString("resultIconType", timing.ResultIconType)
-	tracker.SetRawString("convertedResultIconType", timing.ConvertedResultIconType)
-	tracker.SetInt64("dragMs", timing.DragCost)
-	tracker.SetInt64("dragUs", timing.DragCostUs)
-	tracker.SetInt64("tailIconMs", timing.TailIconCost)
-	tracker.SetInt64("tailIconUs", timing.TailIconCostUs)
-	tracker.SetInt("tailImageCount", timing.TailImageCount)
-	tracker.SetInt64("previewMs", timing.PreviewCost)
-	tracker.SetInt64("previewUs", timing.PreviewCostUs)
-	tracker.SetInt64("previewDefaultMs", timing.PreviewDefaultCost)
-	tracker.SetInt64("previewDefaultUs", timing.PreviewDefaultCostUs)
-	tracker.SetInt64("previewNormalizeMs", timing.PreviewNormalizeCost)
-	tracker.SetInt64("previewNormalizeUs", timing.PreviewNormalizeCostUs)
-	tracker.SetInt64("translationMs", timing.TranslationCost)
-	tracker.SetInt64("translationUs", timing.TranslationCostUs)
-	tracker.SetInt64("translationTextMs", timing.TranslationTextCost)
-	tracker.SetInt64("translationTextUs", timing.TranslationTextCostUs)
-	tracker.SetInt64("translationTailMs", timing.TranslationTailCost)
-	tracker.SetInt64("translationTailUs", timing.TranslationTailCostUs)
-	tracker.SetInt64("translationPreviewMetaMs", timing.TranslationPreviewMetaCost)
-	tracker.SetInt64("translationPreviewMetaUs", timing.TranslationPreviewMetaCostUs)
-	tracker.SetInt64("translationActionMs", timing.TranslationActionCost)
-	tracker.SetInt64("translationActionUs", timing.TranslationActionCostUs)
-	tracker.SetInt64("translationPreviewDataMs", timing.TranslationPreviewDataCost)
-	tracker.SetInt64("translationPreviewDataUs", timing.TranslationPreviewDataCostUs)
-	tracker.SetInt64("translationGroupMs", timing.TranslationGroupCost)
-	tracker.SetInt64("translationGroupUs", timing.TranslationGroupCostUs)
-	tracker.SetInt64("actionNormalizeMs", timing.ActionNormalizeCost)
-	tracker.SetInt64("actionNormalizeUs", timing.ActionNormalizeCostUs)
-	tracker.SetInt64("actionDefaultMs", timing.ActionDefaultCost)
-	tracker.SetInt64("actionDefaultUs", timing.ActionDefaultCostUs)
-	tracker.SetInt64("actionSortMs", timing.ActionSortCost)
-	tracker.SetInt64("actionSortUs", timing.ActionSortCostUs)
-	tracker.SetInt64("hotkeyNormalizeMs", timing.HotkeyNormalizeCost)
-	tracker.SetInt64("hotkeyNormalizeUs", timing.HotkeyNormalizeCostUs)
-	tracker.SetInt64("previewRemoteMs", timing.PreviewRemoteCost)
-	tracker.SetInt64("previewRemoteUs", timing.PreviewRemoteCostUs)
-	tracker.SetInt64("previewGlobalMs", timing.PreviewGlobalCost)
-	tracker.SetInt64("previewGlobalUs", timing.PreviewGlobalCostUs)
-	tracker.SetInt64("previewWrapMs", timing.PreviewWrapCost)
-	tracker.SetInt64("previewWrapUs", timing.PreviewWrapCostUs)
-	tracker.SetInt64("scoreMs", timing.ScoreCost)
-	tracker.SetInt64("scoreUs", timing.ScoreCostUs)
-	tracker.SetInt64("scoreFeatureMs", timing.ScoreFeatureCost)
-	tracker.SetInt64("scoreFeatureUs", timing.ScoreFeatureCostUs)
-	tracker.SetInt64("autoScoreMs", timing.AutoScoreCost)
-	tracker.SetInt64("autoScoreUs", timing.AutoScoreCostUs)
-	tracker.SetInt64("favoriteMs", timing.FavoriteCost)
-	tracker.SetInt64("favoriteUs", timing.FavoriteCostUs)
-	tracker.SetInt64("devScoreTailMs", timing.DevScoreTailCost)
-	tracker.SetInt64("devScoreTailUs", timing.DevScoreTailCostUs)
-	tracker.SetInt64("cacheMs", timing.CacheCost)
-	tracker.SetInt64("cacheUs", timing.CacheCostUs)
-	tracker.SetInt("actions", len(result.Actions))
-	tracker.SetInt("tails", len(result.Tails))
-	tracker.SetInt("previewDataLen", timing.PreviewDataLen)
-	tracker.Log(ctx)
-}
-
-func (m *Manager) getResultIconSizeForQuery(pluginInstance *Instance, query Query, layout QueryLayout) int {
-	if pluginInstance == nil {
-		return common.ResultListIconSize
-	}
-
-	// QueryResponse layout is now the preferred grid source. The previous check
-	// only read deprecated metadata, which made plugins that migrated to
-	// QueryResponse render grid images at list size before UI placed them
-	// into grid cells.
-	if layout.GridLayout != nil {
-		return common.ResultGridIconSize
-	}
-
-	// Legacy metadata remains a compatibility fallback for older plugins that
-	// still declare gridLayout in plugin.json while they migrate to QueryResponse.
-	if _, isGridLayout, err := pluginInstance.Metadata.GetFeatureParamsForGridLayoutCommand(query.Command); err == nil && isGridLayout {
-		return common.ResultGridIconSize
-	}
-
-	return common.ResultListIconSize
-}
-
-func (m *Manager) PolishUpdatableResult(ctx context.Context, pluginInstance *Instance, result UpdatableResult) UpdatableResult {
-	// Get result cache to update it
-	resultCache, found := m.findResultCacheByIdWithContext(ctx, result.Id)
-	if !found {
-		return result // Result not in cache, just return as-is
-	}
-
-	// Polish actions if they are being updated
-	if result.Actions != nil {
-		actions := *result.Actions
-
-		// Set default action id and icon if not present
-		for actionIndex := range actions {
-			if actions[actionIndex].Id == "" {
-				actions[actionIndex].Id = uuid.NewString()
-			}
-			if actions[actionIndex].Icon.IsEmpty() {
-				actions[actionIndex].Icon = common.ExecuteActionIcon
-			} else {
-				actions[actionIndex].Icon = common.ConvertIcon(ctx, actions[actionIndex].Icon, pluginInstance.PluginDirectory)
-			}
-			if actions[actionIndex].Type == "" {
-				if len(actions[actionIndex].Form) > 0 || actions[actionIndex].OnSubmit != nil {
-					actions[actionIndex].Type = QueryResultActionTypeForm
-				} else {
-					actions[actionIndex].Type = QueryResultActionTypeExecute
-				}
-			}
-		}
-		m.attachExternalActionCallbacks(pluginInstance, actions)
-
-		// Set first action as default if no default action is set
-		defaultActionCount := lo.CountBy(actions, func(item QueryResultAction) bool {
-			return item.IsDefault
-		})
-		if defaultActionCount == 0 && len(actions) > 0 {
-			actions[0].IsDefault = true
-			actions[0].Hotkey = "Enter"
-		}
-
-		// If default action's hotkey is empty, set it as Enter
-		for actionIndex := range actions {
-			if actions[actionIndex].IsDefault && actions[actionIndex].Hotkey == "" {
-				actions[actionIndex].Hotkey = "Enter"
-			}
-			// Normalize hotkey for platform specific modifiers
-			actions[actionIndex].Hotkey = normalizeHotkeyForPlatform(actions[actionIndex].Hotkey)
-		}
-
-		// Move default action to first position
-		sort.Slice(actions, func(i, j int) bool {
-			return actions[i].IsDefault
-		})
-
-		// Add system actions (like pin/unpin)
-		// System actions are added after user actions
-		systemActions := m.getDefaultActions(ctx, pluginInstance, resultCache.Query, resultCache.Result.Title, resultCache.Result.SubTitle)
-		actions = append(actions, systemActions...)
-
-		// Translate action names
-		for actionIndex := range actions {
-			actions[actionIndex].SearchAliases = appendActionEnglishAlias(ctx, pluginInstance, actions[actionIndex].Name, actions[actionIndex].SearchAliases)
-			actions[actionIndex].Name = m.translatePlugin(ctx, pluginInstance, actions[actionIndex].Name)
-			if actions[actionIndex].Type == QueryResultActionTypeForm {
-				for definitionIndex := range actions[actionIndex].Form {
-					if actions[actionIndex].Form[definitionIndex].Value != nil {
-						actions[actionIndex].Form[definitionIndex].Value = actions[actionIndex].Form[definitionIndex].Value.Translate(pluginInstance.API.GetTranslation)
-					}
-				}
-			}
-		}
-
-		result.Actions = &actions
-
-		// Merge callbacks that cannot round-trip through plugin hosts.
-		for i := range actions {
-			// Find matching action in cache by ID
-			var cachedAction *QueryResultAction
-			for j := range resultCache.Result.Actions {
-				if resultCache.Result.Actions[j].Id == actions[i].Id {
-					cachedAction = &resultCache.Result.Actions[j]
-					break
-				}
-			}
-
-			// Preserve callbacks when a host returns only UI-safe fields.
-			if cachedAction != nil {
-				if actions[i].Action == nil && cachedAction.Action != nil {
-					actions[i].Action = cachedAction.Action
-				}
-				if actions[i].Type == QueryResultActionTypeForm && actions[i].OnSubmit == nil && cachedAction.OnSubmit != nil {
-					actions[i].OnSubmit = cachedAction.OnSubmit
-				}
-			}
-		}
-
-		// Update cache with merged actions
-		resultCache.Result.Actions = actions
-	}
-
-	// Translate title if present
-	if result.Title != nil {
-		translated := m.translatePlugin(ctx, pluginInstance, *result.Title)
-		result.Title = &translated
-		resultCache.Result.Title = translated
-	}
-
-	// Translate subtitle if present
-	if result.SubTitle != nil {
-		translated := m.translatePlugin(ctx, pluginInstance, *result.SubTitle)
-		result.SubTitle = &translated
-		resultCache.Result.SubTitle = translated
-	}
-
-	// Translate tails if present
-	if result.Tails != nil {
-		tails := *result.Tails
-		for i := range tails {
-			// Assign ID if not present
-			if tails[i].Id == "" {
-				tails[i].Id = uuid.NewString()
-			}
-			if tails[i].Type == QueryResultTailTypeText {
-				tails[i].Text = m.translatePlugin(ctx, pluginInstance, tails[i].Text)
-			}
-			if tails[i].Tooltip != "" {
-				tails[i].Tooltip = m.translatePlugin(ctx, pluginInstance, tails[i].Tooltip)
-			}
-			if tails[i].Type == QueryResultTailTypeImage {
-				tails[i].Image = common.ConvertIcon(ctx, tails[i].Image, pluginInstance.PluginDirectory)
-			}
-		}
-
-		// Add favorite icon to tails if this is a favorite result
-		isFavorite := setting.GetSettingManager().IsPinedResult(ctx, pluginInstance.Metadata.Id, resultCache.Result.Title, resultCache.Result.SubTitle)
-		if isFavorite {
-			// Check if favorite tail already exists
-			hasFavoriteTail := false
-			for _, tail := range tails {
-				if tail.ContextData[favoriteTailContextDataKey] == favoriteTailContextDataValue {
-					hasFavoriteTail = true
-					break
-				}
-			}
-			if !hasFavoriteTail {
-				tails = append(tails, QueryResultTail{
-					Type:         QueryResultTailTypeImage,
-					Image:        common.PinIcon,
-					ContextData:  common.ContextData{favoriteTailContextDataKey: favoriteTailContextDataValue}, // Use ContextData to identify favorite tail
-					IsSystemTail: true,                                                                         // Mark as system tail so it will be filtered out in GetUpdatableResult
-				})
-			}
-		}
-
-		tails = m.appendDevScoreTail(ctx, tails, resultCache.Result.Score)
-
-		result.Tails = &tails
-		resultCache.Result.Tails = tails
-	}
-
-	// Translate preview properties if present
-	if result.Preview != nil {
-		preview := *result.Preview
-		if shouldHidePreviewForGlobalQuery(resultCache.Query, preview) {
-			preview = WoxPreview{}
-		} else {
-			// Updated previews must use the same list normalization as initial
-			// query results. Long-running actions commonly update list rows in place,
-			// so icon conversion and row text translation cannot live only in the
-			// first result-processing path.
-			preview = m.normalizeListPreviewData(ctx, pluginInstance, preview)
-			preview = m.normalizePreviewMetadata(ctx, pluginInstance, preview)
-		}
-		result.Preview = &preview
-		resultCache.Result.Preview = preview
-	}
-
-	// Update drag data in cache if present. An empty or invalid payload clears the
-	// current drag surface instead of leaving stale file paths on a live result.
-	if result.DragData != nil {
-		dragData := normalizeQueryResultDragData(result.DragData)
-		result.DragData = dragData
-		resultCache.Result.DragData = dragData
-	}
-
-	// Update icon in cache if present
-	if result.Icon != nil {
-		// GetUpdatableResult returns the current icon as a non-nil field, and
-		// callers often pass it back after changing only tails or actions. Treat an
-		// unchanged icon as a no-op so refresh updates do not repeatedly touch the
-		// image conversion/cache path.
-		if result.Icon.ImageType == resultCache.Result.Icon.ImageType && result.Icon.ImageData == resultCache.Result.Icon.ImageData {
-			result.Icon = nil
-			return result
-		}
-
-		// Updated result icons must keep the same surface-aware size as initial results;
-		// otherwise a grid plugin can become blurry after sending an icon update.
-		convertedIcon := m.convertResultIcon(ctx, pluginInstance, resultCache.Query, resultCache.Layout, result.Id, resultCache.Result.Title, *result.Icon)
-		result.Icon = &convertedIcon
-		resultCache.Result.Icon = *result.Icon
-	}
-
-	return result
-}
-
 func (m *Manager) serializeContextData(contextData map[string]string) string {
 	if len(contextData) == 0 {
 		return ""
@@ -3427,109 +1838,29 @@ func (m *Manager) serializeContextData(contextData map[string]string) string {
 	return string(data)
 }
 
-func (m *Manager) appendDevScoreTail(ctx context.Context, tails []QueryResultTail, score int64) []QueryResultTail {
-	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
-	if !util.IsDev() || !woxSetting.ShowScoreTail.Get() {
-		return tails
-	}
-
-	for _, tail := range tails {
-		if tail.ContextData[scoreTailContextDataKey] == "true" {
-			return tails
-		}
-	}
-
-	return append(tails, QueryResultTail{
-		Type:         QueryResultTailTypeText,
-		Text:         fmt.Sprintf("score:%d", score),
-		ContextData:  common.ContextData{scoreTailContextDataKey: "true"},
-		IsSystemTail: true,
-	})
-}
-
-// For external plugins (Node.js/Python), create proxy action callbacks
-// These callbacks will invoke the host's action method, which will then
-// call the actual cached callback in the plugin host
-func (m *Manager) attachExternalActionCallbacks(pluginInstance *Instance, actions []QueryResultAction) {
-	if proxyCreator, ok := pluginInstance.Plugin.(ActionProxyCreator); ok {
-		for actionIndex := range actions {
-			if actions[actionIndex].Type == QueryResultActionTypeExecute && actions[actionIndex].Action == nil {
-				actions[actionIndex].Action = proxyCreator.CreateActionProxy(actions[actionIndex].Id)
-			}
-		}
-	}
-
-	if proxyCreator, ok := pluginInstance.Plugin.(FormActionProxyCreator); ok {
-		for actionIndex := range actions {
-			if actions[actionIndex].Type == QueryResultActionTypeForm && actions[actionIndex].OnSubmit == nil {
-				actions[actionIndex].OnSubmit = proxyCreator.CreateFormActionProxy(actions[actionIndex].Id)
-			}
-		}
-	}
-}
-
-func (m *Manager) GetUpdatableResult(ctx context.Context, resultId string) *UpdatableResult {
-	// Try to find the result in the cache
-	resultCache, found := m.findResultCacheByIdWithContext(ctx, resultId)
-	if !found {
-		return nil // Result not found (no longer visible)
-	}
-
-	// Construct UpdatableResult from cache
-	title := resultCache.Result.Title
-	subTitle := resultCache.Result.SubTitle
-	icon := resultCache.Result.Icon
-	preview := resultCache.Result.Preview
-	var dragData *QueryResultDragData
-	if resultCache.Result.DragData != nil {
-		dragDataCopy := *resultCache.Result.DragData
-		dragDataCopy.Files = append([]string(nil), resultCache.Result.DragData.Files...)
-		dragData = &dragDataCopy
-	}
-
-	// Make a copy of tails to avoid modifying cache when developer appends to it
-	// Filter out system tails (they will be added back in polish)
-	tails := []QueryResultTail{}
-	for _, tail := range resultCache.Result.Tails {
-		if !tail.IsSystemTail {
-			tails = append(tails, tail)
-		}
-	}
-
-	// Make a copy of actions to avoid modifying cache when developer modifies it
-	// Filter out system actions (they will be added back in polish)
-	actions := []QueryResultAction{}
-	for _, action := range resultCache.Result.Actions {
-		if !action.IsSystemAction {
-			actions = append(actions, action)
-		}
-	}
-
-	return &UpdatableResult{
-		Id:       resultId,
-		Title:    &title,
-		SubTitle: &subTitle,
-		Icon:     &icon,
-		Preview:  &preview,
-		Tails:    &tails,
-		Actions:  &actions,
-		DragData: dragData,
-	}
-}
-
 func (m *Manager) Query(ctx context.Context, query Query) QueryExecution {
+	return m.runQuery(ctx, query, m.autoQueryHistory)
+}
+
+// runQuery shares execution with silent hotkeys, which have no visible input to learn.
+func (m *Manager) runQuery(ctx context.Context, query Query, history *autoQueryHistoryRecorder) QueryExecution {
 	queryStart := util.GetSystemTimestamp()
-	if m.autoQueryHistory != nil {
-		m.autoQueryHistory.beginQuery(query)
+	if util.IsHeadlessSession(query.SessionId) {
+		history = nil
+	} else {
+		m.lastInteractiveQuery.Store(queryStart)
+		if history != nil {
+			history.beginQuery(query)
+		}
 	}
 	if tracker := timetracking.New("manager_query_enter"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
-		tracker.SetRawString("query", query.String())
 		tracker.Log(ctx)
 	}
 
 	cacheStart := util.GetSystemTimestamp()
-	m.startSessionQueryCache(query)
+	m.resultStore.startQuery(ctx, query)
+	ctx = m.resultStore.withQueryResultLifetime(ctx, query.SessionId, query.Id)
 	if tracker := timetracking.New("start_session_query_cache"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
 		tracker.SetInt64("costMs", util.GetSystemTimestamp()-cacheStart)
@@ -3537,20 +1868,40 @@ func (m *Manager) Query(ctx context.Context, query Query) QueryExecution {
 	}
 
 	jobs, immediateCount, debouncedCount := m.buildQueryPlan(ctx, query)
-	firstFlushDeadlineMs := m.getQueryFirstFlushDeadlineMs(jobs, util.GetSystemTimestamp()-queryStart)
-	channelCapacity := len(jobs)
-	if channelCapacity < 10 {
-		channelCapacity = 10
-	}
-	resultsChan := make(chan QueryResponseUI, channelCapacity)
-	immediateDoneChan := make(chan bool, 1)
-	doneChan := make(chan bool, 1)
-	queryTracker := newQueryTracker(immediateDoneChan, doneChan)
-	execution := newQueryExecution(ctx, m, query, resultsChan, queryTracker, jobs)
-	go execution.start()
+	firstFlushDeadlineMs := m.queryScheduler.getQueryFirstFlushDeadlineMs(jobs, util.GetSystemTimestamp()-queryStart)
+	homepage := &queryHomepageSnapshot{}
+	execution := m.queryScheduler.start(ctx, query, jobs, firstFlushDeadlineMs, queryExecutionCallbacks{
+		queryPlugin: func(ctx context.Context, instance *Instance, query Query) (QueryResponse, bool) {
+			return m.queryForPlugin(ctx, instance, query, homepage)
+		},
+		restoreAliases: m.restoreResultAliases,
+		timeoutPlugin: func(ctx context.Context, instance *Instance, query Query) QueryResponse {
+			if results, ok := m.resultStore.getQuery(query.SessionId, query.Id); ok {
+				results.timedOutPlugins.Store(instance.Metadata.Id, true)
+			}
+			if query.IsGlobalQuery() {
+				return QueryResponse{}
+			}
+			result := QueryResult{
+				Title:    "i18n:plugin_manager_query_timeout",
+				SubTitle: instance.GetName(ctx),
+				Icon:     icons.Get(icons.StatusWarning),
+			}
+			layout := m.buildMetadataBackedQueryLayout(ctx, instance, query)
+			result = m.PolishResult(ctx, instance, query, layout, result)
+			return QueryResponse{Results: []QueryResult{result}, Context: BuildQueryContext(query, instance), Layout: layout}
+		},
+		onCircuitOpen: func(ctx context.Context, instance *Instance, cooldown time.Duration) {
+			m.notifyPluginCircuitOpen(context.WithoutCancel(ctx), instance, cooldown)
+		},
+		onPluginResponse: func(ctx context.Context, query Query, response QueryResponse) {
+			if history != nil {
+				history.schedule(ctx, query, response)
+			}
+		},
+	})
 	if tracker := timetracking.New("manager_query_exit"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
-		tracker.SetRawString("query", query.String())
 		tracker.SetInt("scheduled", len(jobs))
 		tracker.SetInt("immediate", immediateCount)
 		tracker.SetInt("debounced", debouncedCount)
@@ -3559,36 +1910,43 @@ func (m *Manager) Query(ctx context.Context, query Query) QueryExecution {
 		tracker.Log(ctx)
 	}
 
-	return QueryExecution{
-		Results:              resultsChan,
-		ImmediateDone:        immediateDoneChan,
-		Done:                 doneChan,
-		FirstFlushDeadlineMs: firstFlushDeadlineMs,
-	}
+	return execution
 }
 
-func newQueryExecution(ctx context.Context, manager *Manager, query Query, resultsChan chan QueryResponseUI, tracker *queryTracker, jobs []queryPluginJob) *queryExecution {
-	return &queryExecution{
-		ctx:         ctx,
-		manager:     manager,
-		query:       query,
-		resultsChan: resultsChan,
-		tracker:     tracker,
-		jobs:        jobs,
+// notifyPluginCircuitOpen logs and displays a transient notice when a plugin is paused from global search.
+func (m *Manager) notifyPluginCircuitOpen(ctx context.Context, instance *Instance, cooldown time.Duration) {
+	if instance == nil {
+		return
 	}
-}
-
-func (e *queryExecution) start() {
-	// Register every job before starting any goroutine so fast plugins cannot
-	// complete the lifecycle before later jobs have been counted.
-	for _, job := range e.jobs {
-		e.tracker.startJob(job.blocksFallback)
+	pluginName := instance.GetName(ctx)
+	util.GetLogger().Warn(ctx, fmt.Sprintf("<%s> global query circuit opened for %s after repeated timeouts", queryDiagnosticPluginLabel(instance), cooldown))
+	ui := m.GetUI()
+	if ui == nil {
+		return
 	}
-	e.tracker.signalReadyIfEmpty()
-
-	for _, job := range e.jobs {
-		e.startPluginJob(job)
+	seconds := max(1, int(cooldown/time.Second))
+	message := fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_manager_query_circuit_open"), pluginName, seconds)
+	doctorTrigger := "doctor"
+	if doctor := m.GetPluginInstanceById(common.DoctorPluginID); doctor != nil {
+		if keyword := doctor.PrimaryTriggerKeyword(); keyword != "" {
+			doctorTrigger = keyword
+		}
 	}
+	ui.ShowToast(ctx, common.ToastMsg{
+		Icon:           icons.Get(icons.StatusWarning).String(),
+		Text:           message,
+		DisplaySeconds: 8,
+		Action: &common.ToastAction{
+			Name: "i18n:plugin_manager_query_circuit_open_action",
+			Action: func(actionCtx context.Context) {
+				ui.ChangeQuery(actionCtx, common.PlainQuery{
+					QueryType: QueryTypeInput,
+					QueryText: doctorTrigger + " perf ",
+				})
+				ui.ShowApp(actionCtx, common.ShowContext{})
+			},
+		},
+	})
 }
 
 // buildQueryPlan resolves eligibility once so every runnable plugin starts from the same scheduling boundary.
@@ -3610,16 +1968,26 @@ func (m *Manager) buildQueryPlan(ctx context.Context, query Query) (jobs []query
 		}
 
 		supportsDebounce := pluginInstance.Metadata.IsSupportFeature(MetadataFeatureDebounce)
-		job := queryPluginJob{pluginInstance: pluginInstance, blocksFallback: !supportsDebounce}
+		job := queryPluginJob{pluginInstance: pluginInstance}
 		if supportsDebounce {
 			debounceParams, err := pluginInstance.Metadata.GetFeatureParamsForDebounce()
 			if err != nil {
-				logger.Error(ctx, fmt.Sprintf("[%s] %s, query directly", pluginInstance.GetName(ctx), err))
+				logger.Error(ctx, fmt.Sprintf("[%s] %s, query directly", queryDiagnosticPluginLabel(pluginInstance), err))
 			} else {
-				job.debounced = true
+				job.debounced = debounceParams.IntervalMs > 0
 				job.intervalMs = debounceParams.IntervalMs
 			}
 		}
+
+		if interval, overridden := pluginInstance.queryDebounceOverride(m.applyScopeForPlugin(query, pluginInstance)); overridden {
+			job.debounced = interval > 0
+			job.intervalMs = interval
+		}
+		if util.IsHeadlessSession(query.SessionId) {
+			job.debounced = false
+			job.intervalMs = 0
+		}
+		job.blocksFallback = !job.debounced
 
 		if job.debounced {
 			debouncedCount++
@@ -3643,16 +2011,20 @@ func (m *Manager) buildQueryPlan(ctx context.Context, query Query) (jobs []query
 		}
 	} else {
 		instances := m.pluginInstancesSnapshot()
-		jobs = make([]queryPluginJob, 0, len(instances))
+		jobs = make([]queryPluginJob, 0, len(instances)+1)
 		checkedCount = len(instances)
 		for _, pluginInstance := range instances {
 			appendJob(pluginInstance)
 		}
 	}
 
+	if query.IsGlobalQuery() && strings.TrimSpace(query.Search) != "" && m.hasResultAliases() {
+		jobs = append([]queryPluginJob{{aliasRestore: true}}, jobs...)
+		immediateCount++
+	}
+
 	if tracker := timetracking.New("query_plan"); tracker.Enabled() {
 		tracker.SetRawString("queryId", query.Id)
-		tracker.SetRawString("query", query.String())
 		tracker.SetInt("checked", checkedCount)
 		tracker.SetInt("scheduled", len(jobs))
 		tracker.SetInt("immediate", immediateCount)
@@ -3666,161 +2038,25 @@ func (m *Manager) buildQueryPlan(ctx context.Context, query Query) (jobs []query
 	return jobs, immediateCount, debouncedCount
 }
 
-func (e *queryExecution) startPluginJob(job queryPluginJob) {
-	pluginLabel := queryDiagnosticPluginLabel(job.pluginInstance)
-	if job.debounced {
-		if tracker := timetracking.New("start_plugin_job"); tracker.Enabled() {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetRawString("mode", "debounced")
-			tracker.SetInt("intervalMs", job.intervalMs)
-			tracker.Log(e.ctx)
-		}
-		e.replaceDebouncedJob(job)
-		return
-	}
-	e.runPluginJob(job)
-}
-
-func (e *queryExecution) replaceDebouncedJob(job queryPluginJob) {
-	pluginInstance := job.pluginInstance
-	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
-	logger.Debug(e.ctx, fmt.Sprintf("[%s] debounce query, will execute in %d ms", pluginInstance.GetName(e.ctx), job.intervalMs))
-	if tracker := timetracking.New("debounce_schedule"); tracker.Enabled() {
-		tracker.SetRawString("queryId", e.query.Id)
-		tracker.SetRawString("plugin", pluginLabel)
-		tracker.SetInt("intervalMs", job.intervalMs)
-		tracker.Log(e.ctx)
-	}
-	if v, ok := e.manager.debounceQueryTimer.Load(pluginInstance.Metadata.Id); ok {
-		if v.timer.Stop() {
-			v.onStop()
-		}
-	}
-
-	debounceScheduledAt := util.GetSystemTimestamp()
-	timer := time.AfterFunc(time.Duration(job.intervalMs)*time.Millisecond, func() {
-		if tracker := timetracking.New("debounce_fire"); tracker.Enabled() {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetInt64("waitedMs", util.GetSystemTimestamp()-debounceScheduledAt)
-			tracker.Log(e.ctx)
-		}
-		e.runPluginJob(job)
-	})
-	onStop := func() {
-		// A newer query replaced this debounced run before it started. Mark this
-		// job as finished for the current query lifecycle so counters do not hang.
-		logger.Debug(e.ctx, fmt.Sprintf("[%s] previous debounced query cancelled", pluginInstance.GetName(e.ctx)))
-		if tracker := timetracking.New("debounce_cancel"); tracker.Enabled() {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetInt64("waitedMs", util.GetSystemTimestamp()-debounceScheduledAt)
-			tracker.Log(e.ctx)
-		}
-		e.tracker.finishJob(job.blocksFallback)
-	}
-	e.manager.debounceQueryTimer.Store(pluginInstance.Metadata.Id, &debounceTimer{
-		timer:  timer,
-		onStop: onStop,
-	})
-}
-
-func (e *queryExecution) runPluginJob(job queryPluginJob) {
-	pluginInstance := job.pluginInstance
-	pluginLabel := queryDiagnosticPluginLabel(pluginInstance)
-	util.Go(e.ctx, fmt.Sprintf("[%s] parallel query", pluginInstance.GetName(e.ctx)), func() {
-		jobStart := util.GetSystemTimestamp()
-		jobTimingStart := time.Now()
-		// QueryResponse keeps result rows and query-scoped UI metadata together.
-		// Sending one normalized response through the query pipeline prevents the
-		// UI from applying refinements or layout from a different query execution.
-		queryForPluginStart := util.GetSystemTimestamp()
-		queryResponse := e.manager.queryForPlugin(e.ctx, pluginInstance, e.query)
-		queryForPluginCost := util.GetSystemTimestamp() - queryForPluginStart
-		if e.manager.autoQueryHistory != nil {
-			e.manager.autoQueryHistory.schedule(e.ctx, e.query, queryResponse)
-		}
-		if tracker := timetracking.New("query_for_plugin_done"); tracker.Enabled() && (len(queryResponse.Results) > 0 || queryForPluginCost >= 5) {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetInt("resultCount", len(queryResponse.Results))
-			tracker.SetInt64("costMs", queryForPluginCost)
-			tracker.Log(e.ctx)
-		}
-		// Bug diagnostics: queryForPlugin logs before response conversion and
-		// tracker completion. These boundaries make it clear whether a future
-		// spinner is stuck while converting/sending results or while marking the
-		// plugin as finished for the query lifecycle.
-		toUIStart := util.GetSystemTimestamp()
-		toUITimingStart := time.Now()
-		queryResponseUI := queryResponse.ToUI()
-		toUICost := util.GetSystemTimestamp() - toUIStart
-		toUICostUs := time.Since(toUITimingStart).Microseconds()
-		if tracker := timetracking.New("to_ui"); tracker.Enabled() && len(queryResponseUI.Results) > 0 {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetInt("resultCount", len(queryResponseUI.Results))
-			tracker.SetInt64("costMs", toUICost)
-			tracker.SetInt64("costUs", toUICostUs)
-			tracker.Log(e.ctx)
-		}
-		sendStart := util.GetSystemTimestamp()
-		sendTimingStart := time.Now()
-		e.resultsChan <- queryResponseUI
-		sendCost := util.GetSystemTimestamp() - sendStart
-		sendCostUs := time.Since(sendTimingStart).Microseconds()
-		deliveryElapsedUs := time.Since(jobTimingStart).Microseconds()
-		if len(queryResponseUI.Results) > 0 {
-			e.manager.updatePluginResultDeliveryLatency(pluginInstance.Metadata.Id, float64(deliveryElapsedUs)/1000)
-			logger.Debug(e.ctx, fmt.Sprintf("<%s> query response delivered to query pipeline, result count: %d", pluginInstance.GetName(e.ctx), len(queryResponseUI.Results)))
-		}
-		if tracker := timetracking.New("channel_send"); tracker.Enabled() && (len(queryResponseUI.Results) > 0 || deliveryElapsedUs >= 5000) {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetInt("resultCount", len(queryResponseUI.Results))
-			tracker.SetInt64("costMs", sendCost)
-			tracker.SetInt64("costUs", sendCostUs)
-			tracker.SetInt64("elapsedSinceJobStartMs", util.GetSystemTimestamp()-jobStart)
-			tracker.SetInt64("elapsedSinceJobStartUs", deliveryElapsedUs)
-			tracker.Log(e.ctx)
-		}
-		finishStart := util.GetSystemTimestamp()
-		e.tracker.finishJob(job.blocksFallback)
-		finishCost := util.GetSystemTimestamp() - finishStart
-		if tracker := timetracking.New("tracker_finish_job"); tracker.Enabled() && len(queryResponseUI.Results) > 0 {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.SetBool("blocksFallback", job.blocksFallback)
-			tracker.SetInt("remaining", int(e.tracker.remaining.Load()))
-			tracker.SetInt("fallbackRemaining", int(e.tracker.fallbackRemaining.Load()))
-			tracker.SetInt64("costMs", finishCost)
-			tracker.Log(e.ctx)
-		}
-	}, func() {
-		logger.Warn(e.ctx, fmt.Sprintf("<%s> query goroutine recovered, force finishing tracker", pluginInstance.GetName(e.ctx)))
-		if tracker := timetracking.New("plugin_job_recovered"); tracker.Enabled() {
-			tracker.SetRawString("queryId", e.query.Id)
-			tracker.SetRawString("plugin", pluginLabel)
-			tracker.Log(e.ctx)
-		}
-		e.tracker.finishJob(job.blocksFallback)
-	})
-}
-
 func (m *Manager) QuerySilent(ctx context.Context, query Query) bool {
+	// Silent hotkeys own temporary sessions without a window to release their callbacks.
+	defer m.resultStore.clearSession(query.SessionId)
 	var startTimestamp = util.GetSystemTimestamp()
 	var results []QueryResultUI
-	execution := m.Query(ctx, query)
+	execution := m.runQuery(ctx, query, nil)
 	for {
 		select {
 		case r := <-execution.Results:
 			results = append(results, r.Results...)
 		case <-execution.Done:
+			// All producers have sent their responses, but select can receive Done first.
+			for range len(execution.Results) {
+				response := <-execution.Results
+				results = append(results, response.Results...)
+			}
 			logger.Info(ctx, fmt.Sprintf("silent query done, total results: %d, cost %d ms", len(results), util.GetSystemTimestamp()-startTimestamp))
 
 			// execute default action if only one result
-			woxIcon, _ := common.WoxIcon.ToImage()
 			if len(results) == 1 {
 				result := results[0]
 				for _, action := range result.Actions {
@@ -3828,8 +2064,8 @@ func (m *Manager) QuerySilent(ctx context.Context, query Query) bool {
 						actionCtx := util.WithQueryIdContext(util.WithSessionContext(ctx, query.SessionId), query.Id)
 						executeErr := m.ExecuteAction(actionCtx, query.SessionId, query.Id, result.Id, action.Id)
 						if executeErr != nil {
-							logger.Error(ctx, fmt.Sprintf("silent query execute failed: %s", executeErr.Error()))
-							notifier.Notify(woxIcon, fmt.Sprintf("Silent query execute failed: %s", executeErr.Error()))
+							logger.Error(ctx, fmt.Sprintf("silent query execute failed: %s", diagnostic.ErrorKind(executeErr)))
+							notifier.ShowToastAsync(ctx, notifier.Toast{Status: common.ToastStatusError, Message: fmt.Sprintf("Silent query execute failed: %s", executeErr.Error())})
 							return false
 						}
 
@@ -3837,7 +2073,7 @@ func (m *Manager) QuerySilent(ctx context.Context, query Query) bool {
 					}
 				}
 			} else {
-				notifier.Notify(woxIcon, fmt.Sprintf("Silent query failed, there shouldbe only one result, but got %d", len(results)))
+				notifier.ShowToastAsync(ctx, notifier.Toast{Status: common.ToastStatusError, Message: fmt.Sprintf("Silent query failed, there shouldbe only one result, but got %d", len(results))})
 			}
 
 			return false
@@ -3860,9 +2096,19 @@ func (m *Manager) QueryFallback(ctx context.Context, query Query, queryPlugin *I
 	var queryResults []QueryResult
 	if query.IsGlobalQuery() {
 		for _, pluginInstance := range m.pluginInstancesSnapshot() {
-			if v, ok := pluginInstance.Plugin.(FallbackSearcher); ok {
+			// Disabled plugins stay registered so they can be enabled later, but Init is
+			// skipped. Their API is nil, and QueryFallback would panic and discard every
+			// other fallback result for this query.
+			if pluginInstanceDisabled(pluginInstance) {
+				continue
+			}
+			if v, ok := pluginInstance.Implementation().(FallbackSearcher); ok {
 				fallbackResults := v.QueryFallback(ctx, query)
+				if ctx.Err() != nil {
+					return response
+				}
 				for _, fallbackResult := range fallbackResults {
+					fallbackResult.isFallback = true
 					polishedFallbackResult := m.PolishResult(ctx, pluginInstance, query, QueryLayout{}, fallbackResult)
 					queryResults = append(queryResults, polishedFallbackResult)
 				}
@@ -3912,54 +2158,14 @@ func (m *Manager) QueryFallback(ctx context.Context, query Query, queryPlugin *I
 	return response
 }
 
-func newQueryTracker(fallbackReady chan bool, done chan bool) *queryTracker {
-	return &queryTracker{
-		remaining:         &atomic.Int32{},
-		fallbackRemaining: &atomic.Int32{},
-		fallbackReady:     fallbackReady,
-		done:              done,
-	}
-}
-
-func (t *queryTracker) startJob(blocksFallback bool) {
-	t.remaining.Add(1)
-	if blocksFallback {
-		t.fallbackRemaining.Add(1)
-	}
-}
-
-// signalReadyIfEmpty covers queries with no jobs or only debounced jobs.
-func (t *queryTracker) signalReadyIfEmpty() {
-	if t.remaining.Load() == 0 {
-		t.done <- true
-	}
-	if t.fallbackRemaining.Load() == 0 {
-		t.fallbackReady <- true
-	}
-}
-
-func (t *queryTracker) finishJob(blocksFallback bool) {
-	fallbackReady := blocksFallback && t.fallbackRemaining.Add(-1) == 0
-	done := t.remaining.Add(-1) == 0
-	// Queue done first when the last immediate job also completes the whole run.
-	// The UI can then coalesce immediate-ready and final into one response.
-	if done {
-		t.done <- true
-	}
-	if fallbackReady {
-		t.fallbackReady <- true
-	}
-}
-
 func queryDiagnosticPluginLabel(pluginInstance *Instance) string {
 	if pluginInstance == nil {
 		return "<nil>"
 	}
-	name := string(pluginInstance.Metadata.Name)
-	if name == "" {
-		name = pluginInstance.Metadata.Id
+	if pluginInstance.IsSystemPlugin {
+		return pluginInstance.Metadata.Id
 	}
-	return fmt.Sprintf("%s(%s)", name, pluginInstance.Metadata.Id)
+	return "third-party"
 }
 
 func (m *Manager) translatePlugin(ctx context.Context, pluginInstance *Instance, key string) string {
@@ -3970,68 +2176,37 @@ func (m *Manager) translatePlugin(ctx context.Context, pluginInstance *Instance,
 	return pluginInstance.Metadata.translate(ctx, common.I18nString(key))
 }
 
-// appendActionEnglishAlias makes the default English translation searchable without plugin boilerplate.
-func appendActionEnglishAlias(ctx context.Context, pluginInstance *Instance, name string, aliases []string) []string {
-	if !strings.HasPrefix(name, "i18n:") {
-		return aliases
-	}
-	englishName := pluginInstance.Metadata.translateEn(ctx, common.I18nString(name))
-	if englishName == name || lo.Contains(aliases, englishName) {
-		return aliases
-	}
-	return append(aliases, englishName)
-}
-
 func (m *Manager) GetUI() common.UI {
 	return m.ui
 }
 
-// updatePluginResultDeliveryLatency learns only from jobs that produced visible results.
-func (m *Manager) updatePluginResultDeliveryLatency(pluginId string, costMs float64) {
-	ewma, ok := m.pluginResultDeliveryLatency.Load(pluginId)
-	if !ok {
-		ewma, _ = m.pluginResultDeliveryLatency.LoadOrStore(pluginId, util.NewEWMA(0.3))
-	}
-	ewma.Add(costMs)
+// AttachUI sets the UI used by plugin APIs without loading plugins or hosts.
+func (m *Manager) AttachUI(ui common.UI) {
+	m.ui = ui
 }
 
-// getQueryFirstFlushDeadlineMs bounds first-batch waiting while favoring historically complete local results.
-func (m *Manager) getQueryFirstFlushDeadlineMs(jobs []queryPluginJob, planElapsedMs int64) int64 {
-	const minDeadlineMs int64 = 12
-	const maxDeadlineMs int64 = 20
-	const deliveryGuardMs int64 = 4
-
-	var maxDeliveryMs float64
-	hasDeliveryHistory := false
-	for _, job := range jobs {
-		if job.debounced {
-			continue
-		}
-		if ewma, ok := m.pluginResultDeliveryLatency.Load(job.pluginInstance.Metadata.Id); ok {
-			if avg, hasValue := ewma.Value(); hasValue {
-				hasDeliveryHistory = true
-				if avg > maxDeliveryMs {
-					maxDeliveryMs = avg
-				}
-			}
-		}
+// WaitPluginInit waits until the named plugin finishes its current init cycle.
+func (m *Manager) WaitPluginInit(ctx context.Context, pluginID string) error {
+	instance := m.GetPluginInstanceById(pluginID)
+	if instance == nil {
+		return fmt.Errorf("plugin %s is not loaded", pluginID)
 	}
-
-	if !hasDeliveryHistory {
-		return maxDeadlineMs
+	if err := instance.WaitInit(ctx); err != nil {
+		return err
 	}
-
-	deadlineMs := planElapsedMs + int64(math.Ceil(maxDeliveryMs)) + deliveryGuardMs
-	if deadlineMs < minDeadlineMs {
-		return minDeadlineMs
+	initialized, initErr := instance.initStatus()
+	if initialized {
+		return nil
 	}
-	if deadlineMs > maxDeadlineMs {
-		return maxDeadlineMs
+	if initErr != nil {
+		return initErr
 	}
-	return deadlineMs
+	return fmt.Errorf("plugin %s did not initialize", pluginID)
 }
 
 func (m *Manager) NewQuery(ctx context.Context, plainQuery common.PlainQuery) (Query, *Instance, error) {
+
+	plainQuery.QueryHint = plainQuery.QueryHint.NormalizeForQuery(plainQuery.QueryType, plainQuery.QueryText)
 	refinements := plainQuery.QueryRefinements
 	if refinements == nil {
 		// Query refinements are optional in older UI requests. Normalize nil to
@@ -4045,7 +2220,9 @@ func (m *Manager) NewQuery(ctx context.Context, plainQuery common.PlainQuery) (Q
 	scope := plainQuery.QueryScope.NormalizeForRouting()
 
 	attachEnv := func(query *Query) {
+		query.QueryHint = plainQuery.QueryHint.Clone()
 		activeWindowSnapshot := m.GetUI().GetActiveWindowSnapshot(ctx)
+		query.QueryVariables = activeWindowSnapshot.QueryVariables
 		query.Env.ActiveWindowTitle = activeWindowSnapshot.Name
 		query.Env.ActiveWindowPid = activeWindowSnapshot.Pid
 		query.Env.ActiveWindowId = activeWindowSnapshot.WindowId
@@ -4086,11 +2263,12 @@ func (m *Manager) NewQuery(ctx context.Context, plainQuery common.PlainQuery) (Q
 	if plainQuery.QueryType == QueryTypeInput {
 		newQuery := plainQuery.QueryText
 		woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
-		if len(woxSetting.QueryShortcuts.Get()) > 0 {
+		// A handoff already supplies the recipient's actual trigger keyword.
+		if contextData[QueryContextDataRecipientKey] == "" && len(woxSetting.QueryAliases.Get()) > 0 {
 			originQuery := plainQuery.QueryText
-			expandedQuery := m.expandQueryShortcut(ctx, plainQuery.QueryText, woxSetting.QueryShortcuts.Get())
+			expandedQuery := m.expandQueryAlias(ctx, plainQuery.QueryText, slices.Clone(woxSetting.QueryAliases.Get()))
 			if originQuery != expandedQuery {
-				logger.Info(ctx, fmt.Sprintf("expand query shortcut: %s -> %s", originQuery, expandedQuery))
+				logger.Info(ctx, "expanded query alias")
 				newQuery = expandedQuery
 			}
 		}
@@ -4099,6 +2277,9 @@ func (m *Manager) NewQuery(ctx context.Context, plainQuery common.PlainQuery) (Q
 		query.SessionId = util.GetContextSessionId(ctx)
 		query.Refinements = refinements
 		query.ContextData = contextData
+		if contextData[QueryContextDataRecipientKey] != "" && query.IsGlobalQuery() {
+			query.ContextData = nil
+		}
 		if conflictErr := m.newTriggerKeywordConflictErrorIfNeeded(ctx, query); conflictErr != nil {
 			return query, nil, conflictErr
 		}
@@ -4134,12 +2315,11 @@ func (m *Manager) NewQuery(ctx context.Context, plainQuery common.PlainQuery) (Q
 
 func (m *Manager) getActiveBrowserUrl(ctx context.Context) string {
 	activeWindowSnapshot := m.GetUI().GetActiveWindowSnapshot(ctx)
-	isGoogleChrome := strings.ToLower(activeWindowSnapshot.Name) == "google chrome"
-	if !isGoogleChrome {
+	if !browser.IsBrowserWindowName(activeWindowSnapshot.Name) {
 		return ""
 	}
 
-	return m.activeBrowserUrl
+	return m.lastBrowserURL()
 }
 
 func (m *Manager) getActiveFileExplorerPath(ctx context.Context) string {
@@ -4152,35 +2332,34 @@ func (m *Manager) getActiveFileExplorerPath(ctx context.Context) string {
 	return window.GetActiveFileExplorerPath()
 }
 
-func (m *Manager) expandQueryShortcut(ctx context.Context, query string, queryShorts []setting.QueryShortcut) (newQuery string) {
+func (m *Manager) expandQueryAlias(ctx context.Context, query string, queryAliases []setting.QueryAlias) (newQuery string) {
 	newQuery = query
 
-	//sort query shorts by shortcut length, we will expand the longest shortcut first
-	slices.SortFunc(queryShorts, func(i, j setting.QueryShortcut) int {
-		return len(j.Shortcut) - len(i.Shortcut)
+	// Expand the longest alias first so "wix" wins over "wi".
+	slices.SortFunc(queryAliases, func(i, j setting.QueryAlias) int {
+		return len(j.Alias) - len(i.Alias)
 	})
 
-	for _, shortcut := range queryShorts {
-		if shortcut.Disabled {
+	for _, alias := range queryAliases {
+		if alias.Disabled {
 			continue
 		}
 
-		// Query shortcuts are command-style aliases for the first query token. Plain
-		// prefix matching made short aliases such as "th" rewrite normal queries like
-		// "theme xx", so the shortcut must end at the query boundary while still
-		// supporting "th args".
-		if query == shortcut.Shortcut || strings.HasPrefix(query, shortcut.Shortcut+" ") {
-			if !shortcut.HasPlaceholder() {
-				newQuery = strings.Replace(query, shortcut.Shortcut, shortcut.Query, 1)
+		// Query aliases rewrite only the first token. Plain prefix matching made
+		// short aliases such as "th" rewrite normal queries like "theme xx", so
+		// the alias must end at the query boundary while still supporting "th args".
+		if query == alias.Alias || strings.HasPrefix(query, alias.Alias+" ") {
+			if !alias.HasPlaceholder() {
+				newQuery = strings.Replace(query, alias.Alias, alias.Query, 1)
 				break
 			} else {
-				queryWithoutShortcut := strings.Replace(query, shortcut.Shortcut, "", 1)
-				queryWithoutShortcut = strings.TrimLeft(queryWithoutShortcut, " ")
-				parameters := strings.Split(queryWithoutShortcut, " ")
-				placeholderCount := shortcut.PlaceholderCount()
+				queryWithoutAlias := strings.Replace(query, alias.Alias, "", 1)
+				queryWithoutAlias = strings.TrimLeft(queryWithoutAlias, " ")
+				parameters := strings.Split(queryWithoutAlias, " ")
+				placeholderCount := alias.PlaceholderCount()
 				var paramsCount = 0
 
-				var params []any
+				var params []string
 				var nonPrams string
 				for _, param := range parameters {
 					if paramsCount < placeholderCount {
@@ -4190,7 +2369,15 @@ func (m *Manager) expandQueryShortcut(ctx context.Context, query string, querySh
 						nonPrams += " " + param
 					}
 				}
-				newQuery = stringFormatter.Format(shortcut.Query, params...) + nonPrams
+				if len(params) == 0 {
+					newQuery = alias.Query + nonPrams
+				} else {
+					replacerArgs := make([]string, 0, len(params)*2)
+					for i, param := range params {
+						replacerArgs = append(replacerArgs, fmt.Sprintf("{%d}", i), param)
+					}
+					newQuery = strings.NewReplacer(replacerArgs...).Replace(alias.Query) + nonPrams
+				}
 				break
 			}
 		}
@@ -4200,148 +2387,148 @@ func (m *Manager) expandQueryShortcut(ctx context.Context, query string, querySh
 }
 
 func (m *Manager) ExecuteAction(ctx context.Context, sessionId string, queryId string, resultId string, actionId string) error {
-	resultCache, found := m.findResultCacheInSession(sessionId, queryId, resultId)
-	if !found {
-		return fmt.Errorf("result cache not found for result id (execute action): %s", resultId)
+	resultCache, actionCache, done, err := m.prepareCachedAction(ctx, sessionId, queryId, resultId, actionId)
+	if err != nil {
+		return err
 	}
-
-	// Find the action in cache
-	var actionCache *QueryResultAction
-	for i := range resultCache.Result.Actions {
-		if resultCache.Result.Actions[i].Id == actionId {
-			actionCache = &resultCache.Result.Actions[i]
-			break
-		}
-	}
-	if actionCache == nil {
-		return fmt.Errorf("action not found for result id: %s, action id: %s", resultId, actionId)
-	}
-
-	// Check if action callback is nil
+	defer done()
 	if actionCache.Action == nil {
-		return fmt.Errorf("action callback is nil for result id: %s, action id: %s", resultId, actionId)
+		return fmt.Errorf("action %s cannot be dispatched", actionId)
 	}
-
+	resultId, actionId = resultCache.Result.Id, actionCache.Id
 	meta := resultCache.PluginInstance.Metadata
-	analytics.TrackActionExecuted(ctx, meta.Id, resultCache.PluginInstance.GetName(ctx))
 
+	m.presentation.allowGlobalToolbarForAction(sessionId, queryId, meta.Id)
 	actionCtx := util.WithQueryIdContext(util.WithSessionContext(ctx, resultCache.Query.SessionId), resultCache.Query.Id)
+	var declined atomic.Bool
+	actionCtx = context.WithValue(actionCtx, actionConfirmationKey{}, &declined)
 	actionCache.Action(actionCtx, ActionContext{
+		HostCallbackId: actionCache.HostCallbackId,
 		ResultId:       resultId,
 		ResultActionId: actionId,
 		ContextData:    actionCache.ContextData,
+		dispatchErr:    &err,
 	})
 
+	if err != nil {
+		return err
+	}
+	if declined.Load() {
+		if util.IsHeadlessSession(sessionId) {
+			return util.ErrRequiresInteraction
+		}
+		return ErrActionCancelled
+	}
+	if util.IsHeadlessSession(sessionId) {
+		return nil
+	}
+	analytics.TrackActionExecuted(ctx, meta.Id, resultCache.PluginInstance.GetName(ctx))
+	// A foreign callback has no producer-owned restore context to persist for homepage.
+	if actionCache.IsInjectedAction {
+		return nil
+	}
 	util.Go(actionCtx, fmt.Sprintf("[%s] post execute action", resultCache.PluginInstance.GetName(actionCtx)), func() {
-		m.postExecuteAction(actionCtx, resultCache, actionCache.ContextData)
+		m.postExecuteAction(actionCtx, resultCache, actionId, actionCache.ContextData)
 	})
 
 	return nil
 }
 
 func (m *Manager) SubmitFormAction(ctx context.Context, sessionId string, queryId string, resultId string, actionId string, values map[string]string) error {
-	resultCache, found := m.findResultCacheInSession(sessionId, queryId, resultId)
-	if !found {
-		return fmt.Errorf("result cache not found for result id (submit form action): %s", resultId)
+	resultCache, actionCache, done, err := m.prepareCachedAction(ctx, sessionId, queryId, resultId, actionId)
+	if err != nil {
+		return err
 	}
-
-	var actionCache *QueryResultAction
-	for i := range resultCache.Result.Actions {
-		if resultCache.Result.Actions[i].Id == actionId && resultCache.Result.Actions[i].Type == QueryResultActionTypeForm {
-			actionCache = &resultCache.Result.Actions[i]
-			break
-		}
+	defer done()
+	if actionCache.OnSubmit == nil || actionCache.Type != QueryResultActionTypeForm {
+		return fmt.Errorf("action %s cannot be dispatched", actionId)
 	}
-	if actionCache == nil {
-		return fmt.Errorf("form action not found for result id: %s, action id: %s", resultId, actionId)
-	}
-
-	if actionCache.OnSubmit == nil {
-		return fmt.Errorf("form action callback is nil for result id: %s, action id: %s", resultId, actionId)
-	}
-
+	resultId, actionId = resultCache.Result.Id, actionCache.Id
 	meta := resultCache.PluginInstance.Metadata
-	analytics.TrackActionExecuted(ctx, meta.Id, resultCache.PluginInstance.GetName(ctx))
 
+	m.presentation.allowGlobalToolbarForAction(sessionId, queryId, meta.Id)
 	actionCtx := util.WithQueryIdContext(util.WithSessionContext(ctx, resultCache.Query.SessionId), resultCache.Query.Id)
 	actionCache.OnSubmit(actionCtx, FormActionContext{
 		ActionContext: ActionContext{
+			HostCallbackId: actionCache.HostCallbackId,
 			ResultId:       resultId,
 			ResultActionId: actionId,
 			ContextData:    actionCache.ContextData,
+			dispatchErr:    &err,
 		},
 		Values: values,
 	})
 
+	if err != nil {
+		return err
+	}
+	if util.IsHeadlessSession(sessionId) {
+		return nil
+	}
+	analytics.TrackActionExecuted(ctx, meta.Id, resultCache.PluginInstance.GetName(ctx))
+	// A foreign callback has no producer-owned restore context to persist for homepage.
+	if actionCache.IsInjectedAction {
+		return nil
+	}
 	util.Go(actionCtx, fmt.Sprintf("[%s] post execute action", resultCache.PluginInstance.GetName(actionCtx)), func() {
-		m.postExecuteAction(actionCtx, resultCache, actionCache.ContextData)
+		m.postExecuteAction(actionCtx, resultCache, actionId, actionCache.ContextData)
 	})
 
 	return nil
 }
 
-func (m *Manager) postExecuteAction(ctx context.Context, resultCache *QueryResultCache, contextData map[string]string) {
-	// Add actioned result for statistics
+func (m *Manager) postExecuteAction(ctx context.Context, resultCache *QueryResultCache, actionId string, contextData map[string]string) {
 	meta := resultCache.PluginInstance.Metadata
-	scoreHash := resultScoreHash(meta.Id, resultCache.Result)
+	// History actions must not save the history filter in either query or ranking history.
+	if isResultBindingMaintenanceAction(actionId) || meta.Id == common.QueryHistoryPluginID {
+		return
+	}
+
+	if key, ok := recommendationUsage(resultCache); ok && actionId != systemActionPinInQueryID && actionId != systemActionUnpinInQueryID {
+		recordEntrance(ctx, key, time.Now(), strings.TrimSpace(resultCache.Query.Search) == "")
+	}
+
+	// Ranking history describes how often a result is used, so maintenance actions
+	// that only change Wox configuration must not boost the result they were run from.
+	scoreHash := resultIdentityHash(meta.Id, resultCache.Result)
 	setting.GetSettingManager().AddActionedResultByHash(ctx, scoreHash, resultCache.Query.RawQuery)
 
-	// Add to MRU if plugin supports it
-	if meta.IsSupportFeature(MetadataFeatureMRU) {
-		mruItem := setting.MRUItem{
-			PluginID:    meta.Id,
-			Title:       resultCache.Result.Title,
-			SubTitle:    resultCache.Result.SubTitle,
-			Icon:        resultCache.Result.Icon,
-			ContextData: contextData,
-		}
-
-		// Decide MRU identity hash based on plugin metadata feature params
-		hashTitle := mruItem.Title
-		hashSubTitle := mruItem.SubTitle
-		if params, err := meta.GetFeatureParamsForMRU(); err == nil {
-			switch params.HashBy {
-			case "rawquery":
-				if resultCache.Query.RawQuery != "" {
-					hashTitle = resultCache.Query.RawQuery
-					hashSubTitle = ""
-				}
-			case "search":
-				if resultCache.Query.Search != "" {
-					hashTitle = resultCache.Query.Search
-					hashSubTitle = ""
-				}
-			case "scorekey":
-				if resultCache.Result.ScoreKey != "" {
-					hashTitle = resultCache.Result.ScoreKey
-					hashSubTitle = ""
-				}
-			default:
-				// "title" or unknown: keep default Title/SubTitle based hash
-			}
-		}
-		mruItem.Hash = string(setting.NewResultHash(meta.Id, hashTitle, hashSubTitle))
-		if err := setting.GetSettingManager().AddMRUItem(ctx, mruItem); err != nil {
-			util.GetLogger().Error(ctx, fmt.Sprintf("failed to add MRU item: %s", err.Error()))
+	if item, ok := buildHomepageItem(ctx, resultCache, contextData); ok {
+		if err := setting.GetSettingManager().RecordHomepageItem(ctx, item); err != nil {
+			util.GetLogger().Error(ctx, fmt.Sprintf("failed to record homepage item: %s", diagnostic.ErrorKind(err)))
 		}
 	}
 
-	// Add to query history only if query is not empty (skip empty queries like MRU)
-	if resultCache.Query.RawQuery != "" {
-		setting.GetSettingManager().AddQueryHistory(ctx, plainQueryForHistory(resultCache.Query))
+	query := resultCache.Query
+	if query.RawQuery != "" {
+		if m.autoQueryHistory != nil {
+			m.autoQueryHistory.finish(query.SessionId, query.Id)
+		}
+		setting.GetSettingManager().AddQueryHistory(ctx, plainQueryForHistory(query))
 	}
 }
 
 func (m *Manager) GetResultPreview(ctx context.Context, sessionId string, queryId string, resultId string) (WoxPreview, error) {
-	resultCache, found := m.findResultCacheInSession(sessionId, queryId, resultId)
+	resultCache, found := m.resultStore.findInSession(sessionId, queryId, resultId)
 	if !found {
 		return WoxPreview{}, fmt.Errorf("result cache not found for result id (get preview): %s", resultId)
 	}
 
-	// if preview text is too long, ellipsis it, otherwise UI maybe freeze when render
-	preview := resultCache.Result.Preview
+	snapshot := resultCache.previewSnapshot.Load()
+	if snapshot == nil {
+		return WoxPreview{}, fmt.Errorf("preview unavailable for result id: %s", resultId)
+	}
+	preview := *snapshot
+	preview.PreviewTags = slices.Clone(preview.PreviewTags)
+	if load := preview.Load; load != nil {
+		preview.Load = nil
+		ctx = util.WithQueryIdContext(util.WithSessionContext(ctx, resultCache.Query.SessionId), resultCache.Query.Id)
+		load(ctx, &preview)
+	}
+
+	// Bound long text before passing it to the renderer.
 	if preview.PreviewType == WoxPreviewTypeText {
-		preview.PreviewData = util.EllipsisMiddle(preview.PreviewData, 2000)
+		preview.PreviewData = util.EllipsisMiddle(preview.PreviewData, remotePreviewTextMaxRunes)
 		// translate preview data if preview type is text
 		preview.PreviewData = m.translatePlugin(ctx, resultCache.PluginInstance, preview.PreviewData)
 	}
@@ -4351,65 +2538,29 @@ func (m *Manager) GetResultPreview(ctx context.Context, sessionId string, queryI
 }
 
 func (m *Manager) ReplaceQueryVariable(ctx context.Context, queryText string) common.PlainQuery {
-	// Track whether {wox:selected_file} was resolved so we can promote the query to
-	// QueryTypeSelection. Plugins that handle file selections expect a Selection context,
-	// not raw file paths embedded in a text query.
-	var resolvedFileSelection *selection.Selection
-
-	if strings.Contains(queryText, QueryVariableSelectedText) {
-		selected, selectedErr := selection.GetSelected(ctx)
-		if selectedErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to get selected text: %s", selectedErr.Error()))
-		} else {
-			if selected.Type == selection.SelectionTypeText {
-				queryText = strings.ReplaceAll(queryText, QueryVariableSelectedText, selected.Text)
-			} else {
-				logger.Error(ctx, fmt.Sprintf("selected data is not text, type: %s", selected.Type))
-			}
-		}
+	values, selected := m.captureQueryVariables(ctx, queryText)
+	fileQuery := selected.Type == selection.SelectionTypeFile && strings.Contains(queryText, QueryVariableSelectedFile)
+	if fileQuery {
+		values[QueryVariableSelectedFile] = ""
 	}
 
-	// Replace selected file variable. When resolved, capture the selection so the caller
-	// can promote the query to QueryTypeSelection instead of embedding paths as plain text.
-	// Also strip the placeholder from queryText so the remaining text (e.g. a trigger keyword)
-	// is still passed as QueryText and can be used for plugin routing in NewQuery.
-	if strings.Contains(queryText, QueryVariableSelectedFile) {
-		selected, selectedErr := selection.GetSelected(ctx)
-		if selectedErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to get selected file: %s", selectedErr.Error()))
-		} else {
-			if selected.Type == selection.SelectionTypeFile {
-				resolvedFileSelection = &selected
-				queryText = strings.ReplaceAll(queryText, QueryVariableSelectedFile, "")
-			} else {
-				logger.Error(ctx, fmt.Sprintf("selected data is not file, type: %s", selected.Type))
-			}
-		}
+	// Substitute the original template once so captured text cannot introduce new variables.
+	var replacements []string
+	for token, value := range values {
+		replacements = append(replacements, token, value)
 	}
-
-	if strings.Contains(queryText, QueryVariableActiveBrowserUrl) {
-		activeBrowserUrl := m.activeBrowserUrl
-		queryText = strings.ReplaceAll(queryText, QueryVariableActiveBrowserUrl, activeBrowserUrl)
-	}
-
-	// Replace file explorer path variable if present
-	if strings.Contains(queryText, QueryVariableFileExplorerPath) {
-		startTime := time.Now()
-		explorerPath := m.getActiveFileExplorerPath(ctx)
-		queryText = strings.ReplaceAll(queryText, QueryVariableFileExplorerPath, explorerPath)
-		logger.Debug(ctx, fmt.Sprintf("replaced file explorer path variable in %d ms", time.Since(startTime).Milliseconds()))
-	}
+	queryText = strings.NewReplacer(replacements...).Replace(queryText)
 
 	// If {wox:selected_file} was successfully resolved, promote to QueryTypeSelection
 	// so that selection-aware plugins receive a proper file selection context rather
 	// than raw path strings in a text query.
 	// QueryText carries the remainder of the template string (e.g. a trigger keyword like "files")
 	// so that NewQuery can parse it and route the query to the right plugin.
-	if resolvedFileSelection != nil {
+	if fileQuery {
 		return common.PlainQuery{
 			QueryType:      QueryTypeSelection,
 			QueryText:      queryText,
-			QuerySelection: *resolvedFileSelection,
+			QuerySelection: selected,
 		}
 	}
 
@@ -4419,61 +2570,11 @@ func (m *Manager) ReplaceQueryVariable(ctx context.Context, queryText string) co
 	}
 }
 
-func (m *Manager) IsHostStarted(ctx context.Context, runtime Runtime) bool {
-	if runtime == PLUGIN_RUNTIME_GO {
-		return true
-	}
-
-	for _, host := range AllHosts {
-		if host.GetRuntime(ctx) == runtime {
-			return host.IsStarted(ctx)
-		}
-	}
-
-	return false
-}
-
 func (m *Manager) RuntimeStatusForRuntime(ctx context.Context, runtime Runtime) (RuntimeHostStatus, bool) {
-	pluginHost, exist := lo.Find(AllHosts, func(item Host) bool {
-		return strings.EqualFold(string(item.GetRuntime(ctx)), string(runtime))
-	})
-	if !exist {
-		return RuntimeHostStatus{}, false
-	}
-
 	// Feature: callers that present install/load failures can reuse the same
 	// structured runtime diagnosis as /runtime/status instead of parsing wrapped
 	// startup errors that are meant for logs.
-	return pluginHost.RuntimeStatus(ctx), true
-}
-
-// EnsureHostStarted makes runtime startup an explicit, reusable preflight for
-// install and load paths that need a live plugin host before mutating plugin files.
-func (m *Manager) EnsureHostStarted(ctx context.Context, runtime Runtime) error {
-	if runtime == PLUGIN_RUNTIME_GO || runtime == PLUGIN_RUNTIME_SCRIPT {
-		return nil
-	}
-
-	pluginHost, exist := lo.Find(AllHosts, func(item Host) bool {
-		return strings.EqualFold(string(item.GetRuntime(ctx)), string(runtime))
-	})
-	if !exist {
-		return fmt.Errorf("unsupported runtime: %s", runtime)
-	}
-
-	if pluginHost.IsStarted(ctx) {
-		return nil
-	}
-
-	// Bug fix: install flows previously stopped at a generic "runtime is not started"
-	// check, which blocked recovery after users corrected a Node.js/Python path.
-	// Starting the host here preserves the explicit preflight while returning the
-	// concrete startup or websocket connection error from the host layer.
-	if err := pluginHost.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start host for runtime %s: %w", runtime, err)
-	}
-
-	return nil
+	return RuntimeStatusForRegisteredHost(ctx, runtime)
 }
 
 func (m *Manager) IsTriggerKeywordAIChat(ctx context.Context, triggerKeyword string) bool {
@@ -4488,7 +2589,7 @@ func (m *Manager) IsTriggerKeywordAIChat(ctx context.Context, triggerKeyword str
 func (m *Manager) GetAIChatPluginInstance(ctx context.Context) *Instance {
 	aiChatPlugin := m.GetPluginInstances()
 	aiChatPluginInstance, exist := lo.Find(aiChatPlugin, func(item *Instance) bool {
-		return item.Metadata.Id == "a9cfd85a-6e53-415c-9d44-68777aa6323d"
+		return item.Metadata.Id == common.AIChatPluginID
 	})
 	if exist {
 		return aiChatPluginInstance
@@ -4512,14 +2613,6 @@ func (m *Manager) GetAIChatPluginChater(ctx context.Context) common.AIChater {
 }
 
 func (m *Manager) GetAIProvider(ctx context.Context, provider common.ProviderName, alias string) (ai.Provider, error) {
-	key := string(provider)
-	if alias != "" {
-		key = fmt.Sprintf("%s_%s", provider, alias)
-	}
-	if v, exist := m.aiProviders.Load(key); exist {
-		return v, nil
-	}
-
 	//check if provider has setting
 	aiProviderSettings := setting.GetSettingManager().GetWoxSetting(ctx).AIProviders.Get()
 	providerSetting, providerSettingExist := lo.Find(aiProviderSettings, func(item setting.AIProvider) bool {
@@ -4529,12 +2622,8 @@ func (m *Manager) GetAIProvider(ctx context.Context, provider common.ProviderNam
 		return nil, fmt.Errorf("ai provider setting not found: %s (alias=%s)", provider, alias)
 	}
 
-	newProvider, newProviderErr := ai.NewProvider(ctx, providerSetting)
-	if newProviderErr != nil {
-		return nil, newProviderErr
-	}
-	m.aiProviders.Store(key, newProvider)
-	return newProvider, nil
+	// Build from the same current configuration used for capability lookup.
+	return ai.NewProvider(ctx, providerSetting)
 }
 
 func (m *Manager) ExecutePluginDeeplink(ctx context.Context, pluginId string, arguments map[string]string) {
@@ -4542,26 +2631,52 @@ func (m *Manager) ExecutePluginDeeplink(ctx context.Context, pluginId string, ar
 		return item.Metadata.Id == pluginId
 	})
 	if !exist {
-		logger.Error(ctx, fmt.Sprintf("plugin not found: %s", pluginId))
+		logger.Error(ctx, "plugin not found for deeplink")
 		return
 	}
 
-	logger.Info(ctx, fmt.Sprintf("execute deeplink for plugin: %s, callbacks: %d", pluginInstance.GetName(ctx), len(pluginInstance.DeepLinkCallbacks)))
-
-	for _, callback := range pluginInstance.DeepLinkCallbacks {
-		util.Go(ctx, fmt.Sprintf("[%s] execute deeplink callback", pluginInstance.GetName(ctx)), func() {
-			callback(ctx, arguments)
-		})
+	done, err := m.lifecycle.useProcess(ctx, pluginInstance)
+	if err != nil {
+		return
 	}
+	callbacks := pluginInstance.Callbacks().DeepLinkCallbacks
+	util.Go(ctx, "dispatch plugin deeplink", func() {
+		defer done()
+		for _, callback := range callbacks {
+			callback(ctx, arguments)
+		}
+	})
 }
 
-func (m *Manager) QueryMRU(ctx context.Context, sessionId string, queryId string) []QueryResultUI {
-	activeWindowSnapshot := m.GetUI().GetActiveWindowSnapshot(ctx)
+// resultRestoreTimeout bounds how long homepage waits for a live in-process restore
+// before showing its saved snapshot.
+const resultRestoreTimeout = 300 * time.Millisecond
+
+func (m *Manager) QueryHomepage(ctx context.Context, sessionId string, queryId string) []QueryResultUI {
+	return m.queryHomepage(ctx, sessionId, queryId, &FeatureTipContext{})
+}
+
+// queryHomepage reports automatic recommendations only after restoration and deduplication.
+func (m *Manager) queryHomepage(ctx context.Context, sessionId, queryId string, eval *FeatureTipContext) []QueryResultUI {
+	ctx = util.WithQueryIdContext(util.WithSessionContext(ctx, sessionId), queryId)
+	m.ensureSystemActionHandlers()
 	query := Query{
 		Id:        queryId,
 		SessionId: sessionId,
 		Type:      QueryTypeInput,
 	}
+	// The homepage bypasses runUIQuery, but still leaves the previous plugin
+	// context. Clear its toolbar before potentially slow restores.
+	m.HandleQueryLifecycle(ctx, query, nil)
+	query.Env.IsHomepage = true
+	settings := setting.GetSettingManager().GetWoxSetting(ctx)
+	m.resultStore.startQuery(ctx, query)
+	ctx = m.resultStore.withQueryResultLifetime(ctx, query.SessionId, query.Id)
+
+	if !settings.ShowHomepageResults.Get() {
+		return nil
+	}
+	activeWindowSnapshot := m.GetUI().GetActiveWindowSnapshot(ctx)
 	query.Env.ActiveWindowTitle = activeWindowSnapshot.Name
 	query.Env.ActiveWindowPid = activeWindowSnapshot.Pid
 	query.Env.ActiveWindowId = activeWindowSnapshot.WindowId
@@ -4569,66 +2684,90 @@ func (m *Manager) QueryMRU(ctx context.Context, sessionId string, queryId string
 	query.Env.ActiveWindowIsOpenSaveDialog = activeWindowSnapshot.IsOpenSaveDialog
 	query.Env.ActiveWindowIsOpenSaveDialogSelectFolder = activeWindowSnapshot.IsOpenSaveDialogSelectFolder
 	query.Env.ActiveBrowserUrl = m.getActiveBrowserUrl(ctx)
-	query.Env.IsMRU = true
-	m.startSessionQueryCache(query)
 
-	mruItems, err := setting.GetSettingManager().GetMRUItems(ctx, 10)
+	homepageItems, err := setting.GetSettingManager().GetHomepageItems(ctx, settings.HomepageResultLimit())
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("failed to get MRU items: %s", err.Error()))
-		return []QueryResultUI{}
+		util.GetLogger().Error(ctx, fmt.Sprintf("failed to get homepage items: %s", diagnostic.ErrorKind(err)))
+		return nil
 	}
 
-	// Deduplicate restored MRU results by (pluginId, title, subTitle, contextData)
+	// Deduplicate restored homepage results by (pluginId, title, subTitle, contextData)
 	seen := make(map[string]bool)
 
 	var results []QueryResultUI
-	for _, item := range mruItems {
-		util.GetLogger().Debug(ctx, fmt.Sprintf("start to restore mru item: %s", item.Title))
+	var pendingRefreshes []pendingSnapshotRefresh
+	for _, item := range homepageItems {
+		if ctx.Err() != nil {
+			return nil
+		}
+		util.GetLogger().Debug(ctx, "start to restore homepage item")
 		pluginInstance := m.getPluginInstance(item.PluginID)
 		if pluginInstance == nil {
-			util.GetLogger().Debug(ctx, fmt.Sprintf("plugin not found, skip restore mru item: %s", item.Title))
+			util.GetLogger().Debug(ctx, "plugin not found, skip restore homepage item")
 			continue
 		}
-		if !pluginInstance.Metadata.IsSupportFeature(MetadataFeatureMRU) {
-			util.GetLogger().Debug(ctx, fmt.Sprintf("plugin does not support mru, skip restore mru item: %s", item.Title))
+		if !pluginInstance.canRestoreQueryResult() {
+			util.GetLogger().Debug(ctx, "plugin does not support result restoration, skip restore homepage item")
 			continue
 		}
 
 		pluginQuery := m.buildPluginQueryEnv(ctx, pluginInstance, query)
-		if restored := m.restoreFromMRU(ctx, pluginInstance, item, pluginQuery.Env); restored != nil {
-			util.GetLogger().Debug(ctx, fmt.Sprintf("mru item restored: %s", item.Title))
+		if restored := m.restoreHomepageItem(ctx, pluginInstance, item, pluginQuery.Env); restored != nil {
+			util.GetLogger().Debug(ctx, fmt.Sprintf("homepage item restored: %s", item.Title))
 
-			// Build a stable dedupe key using restored values, which are language-independent for Go plugins
-			key := fmt.Sprintf("%s|%s|%s|%s", item.PluginID, restored.Title, restored.SubTitle, m.serializeContextData(item.ContextData))
+			// Prefer IdentityKey so distinct items sharing display text with empty ContextData are not collapsed.
+			identityKey := strings.TrimSpace(restored.IdentityKey)
+			if identityKey == "" {
+				identityKey = strings.TrimSpace(item.IdentityKey)
+			}
+			var key string
+			if identityKey != "" {
+				key = fmt.Sprintf("%s|id:%s", item.PluginID, identityKey)
+			} else {
+				key = fmt.Sprintf("%s|%s|%s|%s", item.PluginID, restored.Title, restored.SubTitle, m.serializeContextData(item.ContextData))
+			}
 			if seen[key] {
-				util.GetLogger().Debug(ctx, fmt.Sprintf("duplicate mru item, skip restore mru item: %s", item.Title))
+				util.GetLogger().Debug(ctx, "duplicate homepage item, skip restore homepage item")
 				continue
 			}
 			seen[key] = true
 
 			// Keep the core-owned plugin settings action consistent with regular query results.
 			restored.Actions = append(restored.Actions, m.newOpenPluginSettingAction(ctx, pluginInstance))
+			restored.Actions = append(restored.Actions, m.newResultBindingActions(ctx, pluginInstance, query, *restored, item.Hash)...)
 
-			// Add "Remove from MRU" action to each MRU result
-			removeMRUAction := QueryResultAction{
-				Id:   uuid.NewString(),
-				Name: i18n.GetI18nManager().TranslateWox(ctx, "mru_remove_action"),
-				Icon: common.TrashIcon,
-				Action: func(ctx context.Context, actionContext ActionContext) {
-					err := setting.GetSettingManager().RemoveMRUItem(ctx, item.Hash)
-					if err != nil {
-						util.GetLogger().Error(ctx, fmt.Sprintf("failed to remove MRU item: %s", err.Error()))
-					} else {
-						util.GetLogger().Info(ctx, fmt.Sprintf("removed MRU item: %s - %s", item.Title, item.SubTitle))
-					}
-				},
+			// Keep the homepage visible so users can continue managing its items.
+			removeHomepageAction := QueryResultAction{
+				Id:                     systemActionRemoveFromHomepageID,
+				Name:                   i18n.GetI18nManager().TranslateWox(ctx, "homepage_remove_action"),
+				Icon:                   icons.Get(icons.ActionRemoveFromHomepage),
+				IsSystemAction:         true,
+				PreventHideAfterAction: true,
+				Action:                 m.removeFromHomepageActionFn,
 			}
 
-			restored.Actions = append(restored.Actions, removeMRUAction)
+			restored.Actions = append(restored.Actions, removeHomepageAction)
 			restored.Score = item.Score
 
-			polishedResult := m.PolishResult(ctx, pluginInstance, query, QueryLayout{}, *restored)
+			deferred := restored.isSnapshotPlaceholder
+			if !deferred && pluginInstance.process != nil {
+				m.recordSnapshotRefreshed(item.Hash, time.Now())
+				saveHomepageSnapshot(ctx, item, *restored)
+			}
+			polishedResult := m.polishResultWithSource(ctx, pluginInstance, query, QueryLayout{}, *restored, item.Hash, aliasMatchNone)
 			results = append(results, polishedResult.ToUI())
+			eval.HasAutomaticResult = eval.HasAutomaticResult || item.Automatic
+
+			// A live restore already timed out. Keep its snapshot for this visit.
+			if deferred && !restored.restoreTimedOut && isDynamicSnapshotRefreshEligible(pluginInstance, item) {
+				pendingRefreshes = append(pendingRefreshes, pendingSnapshotRefresh{
+					resultID:       polishedResult.Id,
+					pluginInstance: pluginInstance,
+					item:           item,
+					query:          query,
+					env:            pluginQuery.Env,
+				})
+			}
 		}
 	}
 
@@ -4636,7 +2775,13 @@ func (m *Manager) QueryMRU(ctx context.Context, sessionId string, queryId string
 		return results
 	}
 
-	return m.BuildQueryResultsSnapshot(query.SessionId, query.Id)
+	snapshot := m.BuildQueryResultsSnapshot(query.SessionId, query.Id)
+	m.scheduleDynamicSnapshotRefreshes(pendingRefreshes)
+	return snapshot
+}
+
+func isDeferredSnapshotPlaceholder(result QueryResult) bool {
+	return result.isSnapshotPlaceholder || (len(result.Actions) > 0 && result.Actions[0].Id == RestoreDefaultActionID && result.Actions[0].restoreDefault)
 }
 
 // BuildScopeIcons resolves core-owned query-box icons from QueryScope order.
@@ -4654,10 +2799,10 @@ func (m *Manager) BuildScopeIcons(ctx context.Context, query Query) []common.Wox
 		}
 		iconImg, parseErr := common.ParseWoxImage(pluginInstance.Metadata.Icon)
 		if parseErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to parse scope icon for %s: %s", pluginInstance.Metadata.Id, parseErr.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to parse scope icon for %s: %s", queryDiagnosticPluginLabel(pluginInstance), diagnostic.ErrorKind(parseErr)))
 			continue
 		}
-		icons = append(icons, common.ConvertIcon(ctx, iconImg, pluginInstance.PluginDirectory))
+		icons = append(icons, pluginInstance.ConvertIcon(ctx, iconImg))
 		if len(icons) >= 3 {
 			break
 		}
@@ -4676,513 +2821,238 @@ func (m *Manager) getPluginInstance(pluginID string) *Instance {
 	return nil
 }
 
-// restoreFromMRU attempts to restore a QueryResult from MRU data
-func (m *Manager) restoreFromMRU(ctx context.Context, pluginInstance *Instance, item setting.MRUItem, env QueryEnv) *QueryResult {
-	// For Go plugins, call MRU restore callbacks directly
-	if len(pluginInstance.MRURestoreCallbacks) > 0 {
-		mruData := MRUData{
-			PluginID:    item.PluginID,
-			Title:       item.Title,
-			SubTitle:    item.SubTitle,
-			Icon:        item.Icon,
-			ContextData: item.ContextData,
-			Env:         env,
-			LastUsed:    item.LastUsed,
-			UseCount:    item.UseCount,
-		}
-
-		// Call the first (and typically only) MRU restore callback
-		if restored, err := pluginInstance.MRURestoreCallbacks[0](ctx, mruData); err == nil {
-			return restored
-		} else {
-			util.GetLogger().Debug(ctx, fmt.Sprintf("MRU restore failed for plugin %s: %s", pluginInstance.GetName(ctx), err.Error()))
-		}
+// restoreHomepageItem falls back to the saved snapshot when a live restore times out.
+func (m *Manager) restoreHomepageItem(ctx context.Context, pluginInstance *Instance, item setting.HomepageItem, env QueryEnv) *QueryResult {
+	if ctx.Err() != nil || pluginInstance == nil {
+		return nil
 	}
-
-	// For external plugins (Python/Node.js), MRU support will be implemented later
-	// Currently only Go plugins support MRU functionality
-	if pluginInstance.Host != nil {
-		util.GetLogger().Debug(ctx, fmt.Sprintf("External plugin MRU restore not yet implemented for plugin %s", pluginInstance.GetName(ctx)))
-	}
-
-	return nil
-}
-
-// normalizeHotkeyForPlatform converts hotkey strings to platform-specific format
-// This function provides better cross-platform hotkey support by handling various
-// modifier key aliases and converting them to the appropriate platform format
-func normalizeHotkeyForPlatform(hotkey string) string {
-	if hotkey == "" {
-		return hotkey
-	}
-
-	// Convert to lowercase for case-insensitive matching
-	normalized := strings.ToLower(strings.TrimSpace(hotkey))
-
-	// Define platform-specific modifier mappings
-	var modifierMappings map[string]string
-
-	if util.IsMacOS() {
-		// On macOS: convert Windows/Linux style to macOS style
-		modifierMappings = map[string]string{
-			"win":     "cmd",
-			"windows": "cmd",
-			"ctrl":    "control", // Keep ctrl as control on macOS
-			"control": "control", // Keep explicit control as-is
-			"alt":     "option",
-		}
-	} else {
-		// On Windows/Linux: convert macOS style to Windows/Linux style
-		modifierMappings = map[string]string{
-			"cmd":     "win", // Map cmd to win key on Windows/Linux
-			"command": "win",
-			"option":  "alt",
-			"control": "ctrl", // Keep control as ctrl
-			"ctrl":    "ctrl", // Keep ctrl as-is
-		}
-	}
-
-	// Split hotkey into parts and process each modifier
-	parts := strings.Split(normalized, "+")
-	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		if replacement, exists := modifierMappings[part]; exists {
-			parts[i] = replacement
-		} else {
-			parts[i] = part
-		}
-	}
-
-	return strings.Join(parts, "+")
-}
-
-type toolbarMsgActionEntry struct {
-	PluginId string
-	Actions  map[string]ToolbarMsgAction
-}
-
-func glanceActionCacheKey(pluginId, glanceId, actionId string) string {
-	return pluginId + "\x00" + glanceId + "\x00" + actionId
-}
-
-func (m *Manager) clearGlanceActions(pluginId string, glanceIds []string) {
-	// A refreshed glance may return no items, so stale callbacks must be removed
-	// before the new response is normalized instead of relying on UI visibility.
-	prefixes := make([]string, 0, len(glanceIds))
-	for _, glanceId := range glanceIds {
-		prefixes = append(prefixes, glanceActionCacheKey(pluginId, glanceId, ""))
-	}
-
-	for _, key := range m.glanceActions.Keys() {
-		for _, prefix := range prefixes {
-			if strings.HasPrefix(key, prefix) {
-				m.glanceActions.Delete(key)
-				break
-			}
-		}
-	}
-}
-
-func (m *Manager) GetGlanceItems(ctx context.Context, keys []GlanceKey, reason GlanceRefreshReason) []GlanceItemUI {
-	requestIdsByPlugin := map[string][]string{}
-	requested := map[string]bool{}
-	for _, key := range keys {
-		if key.PluginId == "" || key.GlanceId == "" {
-			continue
-		}
-		cacheKey := key.PluginId + "\x00" + key.GlanceId
-		if requested[cacheKey] {
-			continue
-		}
-		requested[cacheKey] = true
-		requestIdsByPlugin[key.PluginId] = append(requestIdsByPlugin[key.PluginId], key.GlanceId)
-	}
-
-	var uiItems []GlanceItemUI
-	for pluginId, ids := range requestIdsByPlugin {
-		pluginInstance := m.GetPluginInstanceById(pluginId)
-		if pluginInstance == nil || pluginInstance.Setting.Disabled.Get() {
-			continue
-		}
-		provider, ok := pluginInstance.Plugin.(GlanceProvider)
-		if !ok {
-			continue
-		}
-
-		declared := map[string]bool{}
-		var declaredIds []string
-		for _, id := range ids {
-			if pluginInstance.Metadata.HasGlance(id) {
-				declared[id] = true
-				declaredIds = append(declaredIds, id)
-			}
-		}
-		if len(declaredIds) == 0 {
-			continue
-		}
-
-		// Global Glance is a pull-based API. Calling the plugin only for user-selected
-		// ids keeps third-party providers from occupying the query-box accessory area
-		// unless the setting explicitly points at them.
-		m.clearGlanceActions(pluginId, declaredIds)
-		response := provider.Glance(ctx, GlanceRequest{Ids: declaredIds, Reason: reason})
-		for _, item := range response.Items {
-			if !declared[item.Id] {
-				continue
-			}
-			uiItems = append(uiItems, m.normalizeGlanceItem(ctx, pluginInstance, item))
-		}
-	}
-	return uiItems
-}
-
-func (m *Manager) normalizeGlanceItem(ctx context.Context, pluginInstance *Instance, item GlanceItem) GlanceItemUI {
-	uiItem := GlanceItemUI{
-		PluginId: pluginInstance.Metadata.Id,
-		Id:       item.Id,
-		Text:     pluginInstance.translateMetadataText(ctx, common.I18nString(item.Text)),
-		Icon:     common.ConvertIcon(ctx, item.Icon, pluginInstance.PluginDirectory),
-		Tooltip:  pluginInstance.translateMetadataText(ctx, common.I18nString(item.Tooltip)),
-	}
-
-	if item.Action != nil {
-		// Glance intentionally exposes only one action in v1. A single optional
-		// callback keeps the query-box accessory glanceable instead of turning it
-		// into a secondary action menu.
-		action := *item.Action
-		if action.Id == "" {
-			action.Id = uuid.NewString()
-		}
-		action.Name = pluginInstance.translateMetadataText(ctx, common.I18nString(action.Name))
-		action.ContextData = common.ContextData(lo.Assign(map[string]string{}, action.ContextData))
-		if !action.Icon.IsEmpty() {
-			action.Icon = common.ConvertIcon(ctx, action.Icon, pluginInstance.PluginDirectory)
-		}
-		m.glanceActions.Store(glanceActionCacheKey(pluginInstance.Metadata.Id, item.Id, action.Id), action)
-		uiItem.Action = &GlanceActionUI{
-			Id:                     action.Id,
-			Name:                   action.Name,
-			Icon:                   action.Icon,
-			PreventHideAfterAction: action.PreventHideAfterAction,
-			ContextData:            common.ContextData(lo.Assign(map[string]string{}, action.ContextData)),
-		}
-	}
-
-	return uiItem
-}
-
-func (m *Manager) ExecuteGlanceAction(ctx context.Context, pluginId string, glanceId string, actionId string) error {
-	action, found := m.glanceActions.Load(glanceActionCacheKey(pluginId, glanceId, actionId))
-	if !found {
-		return fmt.Errorf("glance action not found: %s/%s/%s", pluginId, glanceId, actionId)
-	}
-	if action.Action == nil {
-		return fmt.Errorf("glance action callback missing: %s", actionId)
-	}
-	action.Action(ctx, GlanceActionContext{
-		PluginId:    pluginId,
-		GlanceId:    glanceId,
-		ActionId:    actionId,
-		ContextData: common.ContextData(lo.Assign(map[string]string{}, action.ContextData)),
+	restoreCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan *QueryResult, 1)
+	util.Go(restoreCtx, "restore homepage item", func() {
+		done <- m.restoreHomepageOrAliasItem(restoreCtx, pluginInstance, item, env)
 	})
-	return nil
-}
-
-type sessionPluginQueryState struct {
-	PluginId string
-	QueryId  string
-}
-
-// ShowToolbarMsg normalizes action callbacks, replaces the current toolbar msg owned by this plugin,
-// and forwards the latest snapshot to UI.
-func (m *Manager) ShowToolbarMsg(ctx context.Context, pluginInstance *Instance, msg ToolbarMsg) {
-	if pluginInstance == nil {
-		return
-	}
-	resolvedCtx, ok := m.resolveActiveToolbarMsgContext(ctx, pluginInstance.Metadata.Id)
-	if !ok {
-		return
-	}
-	if msg.Id == "" {
-		msg.Id = uuid.NewString()
-	}
-
-	normalized := m.normalizeToolbarMsg(resolvedCtx, pluginInstance, msg)
-	m.clearCurrentPluginToolbarMsgAction(pluginInstance.Metadata.Id)
-
-	actionEntry := &toolbarMsgActionEntry{
-		PluginId: pluginInstance.Metadata.Id,
-		Actions:  make(map[string]ToolbarMsgAction, len(normalized.Actions)),
-	}
-	for _, action := range normalized.Actions {
-		actionEntry.Actions[action.Id] = action
-	}
-
-	m.toolbarMsgActions.Store(normalized.Id, actionEntry)
-	m.pluginToolbarMsgIds.Store(pluginInstance.Metadata.Id, normalized.Id)
-	m.GetUI().ShowToolbarMsg(resolvedCtx, normalized.toToolbarMsgUI())
-}
-
-// ClearToolbarMsg removes the toolbar msg action callbacks owned by the current plugin and asks UI
-// to clear the matching toolbar msg if it is still visible.
-func (m *Manager) ClearToolbarMsg(ctx context.Context, pluginInstance *Instance, toolbarMsgId string) {
-	if pluginInstance == nil || toolbarMsgId == "" {
-		return
-	}
-	resolvedCtx, ok := m.resolveActiveToolbarMsgContext(ctx, pluginInstance.Metadata.Id)
-	if !ok {
-		resolvedCtx = ctx
-	}
-
-	if currentToolbarMsgId, found := m.pluginToolbarMsgIds.Load(pluginInstance.Metadata.Id); found && currentToolbarMsgId == toolbarMsgId {
-		m.pluginToolbarMsgIds.Delete(pluginInstance.Metadata.Id)
-	}
-	m.toolbarMsgActions.Delete(toolbarMsgId)
-	m.GetUI().ClearToolbarMsg(resolvedCtx, toolbarMsgId)
-}
-
-// ExecuteToolbarMsgAction resolves the current toolbar msg action callback and invokes it.
-func (m *Manager) ExecuteToolbarMsgAction(ctx context.Context, sessionId string, toolbarMsgId string, actionId string) error {
-	entry, found := m.toolbarMsgActions.Load(toolbarMsgId)
-	if !found {
-		return fmt.Errorf("toolbar msg not found: %s", toolbarMsgId)
-	}
-
-	action, found := entry.Actions[actionId]
-	if !found {
-		return fmt.Errorf("toolbar msg action not found: %s", actionId)
-	}
-	if action.Action == nil {
-		return fmt.Errorf("toolbar msg action callback missing: %s", actionId)
-	}
-
-	actionCtx := ToolbarMsgActionContext{
-		ToolbarMsgId:       toolbarMsgId,
-		ToolbarMsgActionId: actionId,
-		ContextData:        common.ContextData(lo.Assign(map[string]string{}, action.ContextData)),
-	}
-
-	callbackCtx := ctx
-	if sessionId != "" {
-		callbackCtx = util.WithSessionContext(callbackCtx, sessionId)
-	}
-	action.Action(callbackCtx, actionCtx)
-	return nil
-}
-
-// HasVisibleToolbarMsg reports whether backend currently tracks any persistent toolbar msg. This is
-// an approximation used for routing Notify() calls without maintaining toolbar visibility policy.
-func (m *Manager) HasVisibleToolbarMsg(ctx context.Context) bool {
-	return m.pluginToolbarMsgIds.Len() > 0
-}
-
-func (m *Manager) clearCurrentPluginToolbarMsgAction(pluginId string) {
-	if pluginId == "" {
-		return
-	}
-
-	currentToolbarMsgId, found := m.pluginToolbarMsgIds.Load(pluginId)
-	if !found || currentToolbarMsgId == "" {
-		return
-	}
-
-	m.pluginToolbarMsgIds.Delete(pluginId)
-	m.toolbarMsgActions.Delete(currentToolbarMsgId)
-}
-
-func (m *Manager) clearCurrentPluginToolbarMsg(ctx context.Context, pluginId string) {
-	if pluginId == "" {
-		return
-	}
-
-	currentToolbarMsgId, found := m.pluginToolbarMsgIds.Load(pluginId)
-	if !found || currentToolbarMsgId == "" {
-		return
-	}
-
-	m.clearCurrentPluginToolbarMsgAction(pluginId)
-	m.GetUI().ClearToolbarMsg(ctx, currentToolbarMsgId)
-}
-
-func (m *Manager) resolveActiveToolbarMsgContext(ctx context.Context, pluginId string) (context.Context, bool) {
-	sessionId := util.GetContextSessionId(ctx)
-	if sessionId != "" {
-		return ctx, m.isPluginActiveInSession(sessionId, pluginId)
-	}
-
-	activeSessionId, activeQueryId, found := m.findActivePluginQuery(pluginId)
-	if !found {
-		return nil, false
-	}
-
-	resolvedCtx := util.WithSessionContext(ctx, activeSessionId)
-	if activeQueryId != "" {
-		resolvedCtx = util.WithQueryIdContext(resolvedCtx, activeQueryId)
-	}
-	return resolvedCtx, true
-}
-
-// normalizeToolbarMsg translates user-facing text, normalizes UI-facing icons, clones context data,
-// and backfills host proxies for external plugin action callbacks.
-func (m *Manager) normalizeToolbarMsg(ctx context.Context, pluginInstance *Instance, msg ToolbarMsg) ToolbarMsg {
-	icon := msg.Icon
-	if icon.IsEmpty() {
-		icon = common.ParseWoxImageOrDefault(pluginInstance.Metadata.Icon, common.WoxImage{})
-	}
-	normalizedIcon := common.ConvertIcon(ctx, icon, pluginInstance.PluginDirectory)
-
-	normalized := ToolbarMsg{
-		Id:            msg.Id,
-		Title:         pluginInstance.translateMetadataText(ctx, common.I18nString(msg.Title)),
-		Icon:          normalizedIcon,
-		Progress:      msg.Progress,
-		Indeterminate: msg.Indeterminate,
-		Actions:       make([]ToolbarMsgAction, 0, len(msg.Actions)),
-	}
-
-	for _, action := range msg.Actions {
-		if action.Id == "" {
-			action.Id = uuid.NewString()
+	timer := time.NewTimer(resultRestoreTimeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-timer.C:
+		cancel()
+		if ctx.Err() != nil || pluginInstanceDisabled(pluginInstance) {
+			return nil
 		}
-		action.Name = pluginInstance.translateMetadataText(ctx, common.I18nString(action.Name))
-		action.ContextData = common.ContextData(lo.Assign(map[string]string{}, action.ContextData))
-		if !action.Icon.IsEmpty() {
-			// Action icons share the same toolbar payload path as the message icon. Normalize them
-			// before storing callbacks so plugin-relative assets stay usable when actions are shown.
-			action.Icon = common.ConvertIcon(ctx, action.Icon, pluginInstance.PluginDirectory)
-		}
-
-		if action.Action == nil {
-			if proxyCreator, ok := pluginInstance.Plugin.(ToolbarMsgActionProxyCreator); ok {
-				action.Action = proxyCreator.CreateToolbarMsgActionProxy(action.Id)
-			}
-		}
-
-		normalized.Actions = append(normalized.Actions, action)
-	}
-
-	return normalized
-}
-
-// toToolbarMsgUI strips callbacks and returns a UI-safe snapshot.
-func (m ToolbarMsg) toToolbarMsgUI() ToolbarMsgUI {
-	uiMsg := ToolbarMsgUI{
-		Id:            m.Id,
-		Title:         m.Title,
-		Icon:          m.Icon,
-		Progress:      m.Progress,
-		Indeterminate: m.Indeterminate,
-		Actions:       make([]ToolbarMsgActionUI, 0, len(m.Actions)),
-	}
-	for _, action := range m.Actions {
-		uiMsg.Actions = append(uiMsg.Actions, ToolbarMsgActionUI{
-			Id:                     action.Id,
-			Name:                   action.Name,
-			Icon:                   action.Icon,
-			Hotkey:                 action.Hotkey,
-			IsDefault:              action.IsDefault,
-			PreventHideAfterAction: action.PreventHideAfterAction,
-			ContextData:            common.ContextData(lo.Assign(map[string]string{}, action.ContextData)),
-		})
-	}
-	return uiMsg
-}
-
-// HandleQueryLifecycle updates the active plugin query for the session and fires enter/leave callbacks
-// when the owning plugin changes. Leaving a plugin query also clears its toolbar msg snapshot.
-func (m *Manager) HandleQueryLifecycle(ctx context.Context, query Query, pluginInstance *Instance) {
-	sessionId := query.SessionId
-	if sessionId == "" {
-		return
-	}
-
-	nextPluginId := ""
-	singleScopeOwner := query.HasScope() && len(query.Scope.Deduplicate().Plugins) == 1
-	traditionalKeywordOwner := query.Type == QueryTypeInput && query.TriggerKeyword != ""
-	if pluginInstance != nil && (singleScopeOwner || traditionalKeywordOwner) {
-		nextPluginId = pluginInstance.Metadata.Id
-	}
-
-	prevState, hasPrev := m.sessionPluginQueries.Load(sessionId)
-	prevPluginId := ""
-	prevQueryId := ""
-	if hasPrev {
-		prevPluginId = prevState.PluginId
-		prevQueryId = prevState.QueryId
-	}
-
-	if prevPluginId == nextPluginId {
-		if nextPluginId == "" {
-			m.sessionPluginQueries.Delete(sessionId)
-		} else {
-			m.sessionPluginQueries.Store(sessionId, &sessionPluginQueryState{PluginId: nextPluginId, QueryId: query.Id})
-		}
-		return
-	}
-
-	// Switch the active owner first so background plugin callbacks cannot re-resolve the
-	// previous plugin after we leave its query context.
-	if nextPluginId == "" {
-		m.sessionPluginQueries.Delete(sessionId)
-	} else {
-		m.sessionPluginQueries.Store(sessionId, &sessionPluginQueryState{PluginId: nextPluginId, QueryId: query.Id})
-	}
-
-	if prevPluginId != "" {
-		leaveCtx := util.WithQueryIdContext(util.WithSessionContext(ctx, sessionId), prevQueryId)
-		m.clearCurrentPluginToolbarMsg(leaveCtx, prevPluginId)
-
-		if prevInstance := m.getPluginInstance(prevPluginId); prevInstance != nil {
-			for _, callback := range prevInstance.LeavePluginQueryCallbacks {
-				util.Go(leaveCtx, fmt.Sprintf("[%s] leave plugin query callback", prevInstance.GetName(leaveCtx)), func() {
-					callback(leaveCtx)
-				})
-			}
-		}
-	}
-
-	if nextPluginId == "" {
-		return
-	}
-
-	if nextInstance := m.getPluginInstance(nextPluginId); nextInstance != nil {
-		enterCtx := util.WithQueryIdContext(util.WithSessionContext(ctx, sessionId), query.Id)
-		for _, callback := range nextInstance.EnterPluginQueryCallbacks {
-			util.Go(enterCtx, fmt.Sprintf("[%s] enter plugin query callback", nextInstance.GetName(enterCtx)), func() {
-				callback(enterCtx)
-			})
-		}
+		util.GetLogger().Warn(ctx, fmt.Sprintf("Result restore exceeded %s, using saved snapshot: plugin=%s", resultRestoreTimeout, queryDiagnosticPluginLabel(pluginInstance)))
+		restored := staticSnapshotPlaceholder(ctx, item)
+		restored.restoreTimedOut = true
+		return restored
+	case restored := <-done:
+		return restored
 	}
 }
 
-// isPluginActiveInSession reports whether the given plugin currently owns the session query context.
-func (m *Manager) isPluginActiveInSession(sessionId string, pluginId string) bool {
-	if sessionId == "" || pluginId == "" {
+// canRestoreQueryResult reports whether the plugin can reconstruct results from persisted snapshots.
+func (i *Instance) canRestoreQueryResult() bool {
+	if i == nil {
 		return false
 	}
-
-	state, found := m.sessionPluginQueries.Load(sessionId)
-	return found && state.PluginId == pluginId
+	if i.process != nil {
+		return true
+	}
+	if _, ok := i.Implementation().(QueryResultRestorer); ok {
+		return true
+	}
+	return len(i.Callbacks().MRURestoreCallbacks) > 0
 }
 
-// findActivePluginQuery returns one active session/query pair for the plugin.
-// Toolbar msg routing uses this to resolve the UI session when plugins fire status updates
-// without carrying a session-bound context.
-func (m *Manager) findActivePluginQuery(pluginId string) (string, string, bool) {
-	if pluginId == "" {
-		return "", "", false
+// isResultRestorable reports whether a specific result supports Homepage/ResultBinding restoration.
+func isResultRestorable(pluginInstance *Instance, result QueryResult) bool {
+	if pluginInstance == nil {
+		return false
+	}
+	if result.Restore != nil {
+		return pluginInstance.canRestoreQueryResult()
+	}
+	return pluginInstance.Metadata.IsSupportFeature(MetadataFeatureMRU) && pluginInstance.canRestoreQueryResult()
+}
+
+// canShowOnHomepage reports whether a result can be manually added to or recorded for the homepage.
+func canShowOnHomepage(pluginInstance *Instance, result QueryResult) bool {
+	return isResultRestorable(pluginInstance, result) && (result.Restore == nil || !result.Restore.ExcludeFromHomepage)
+}
+
+func buildHomepageItem(ctx context.Context, resultCache *QueryResultCache, fallbackContextData map[string]string) (setting.HomepageItem, bool) {
+	if resultCache == nil || resultCache.PluginInstance == nil {
+		return setting.HomepageItem{}, false
+	}
+	res := resultCache.Result
+	meta := resultCache.PluginInstance.Metadata
+	if !canShowOnHomepage(resultCache.PluginInstance, res) {
+		return setting.HomepageItem{}, false
+	}
+	var restoreData common.ContextData
+	isDynamic := false
+	if res.Restore != nil {
+		restoreData = maps.Clone(res.Restore.Data)
+		isDynamic = res.Restore.Dynamic
+	} else if meta.IsSupportFeature(MetadataFeatureMRU) {
+		isDynamic = isLegacyDynamicMRUPlugin(resultCache.PluginInstance)
+		if fallbackContextData != nil {
+			restoreData = maps.Clone(fallbackContextData)
+		} else if defaultAction := defaultPluginAction(res); defaultAction != nil {
+			restoreData = maps.Clone(defaultAction.ContextData)
+		}
+	} else {
+		return setting.HomepageItem{}, false
+	}
+	hash := resolveResultSourceHash(resultCache.PluginInstance, resultCache.Query, res, resultCache.SourceResultHash)
+	if hash == "" {
+		return setting.HomepageItem{}, false
+	}
+	return setting.HomepageItem{
+		Hash:        hash,
+		PluginID:    meta.Id,
+		IdentityKey: res.IdentityKey,
+		Title:       res.Title,
+		SubTitle:    res.SubTitle,
+		Icon:        res.Icon,
+		TailsJSON:   encodeSnapshotTails(ctx, res.Tails),
+		ActionsJSON: encodeSnapshotActions(ctx, res.Actions),
+		ContextData: restoreData,
+		IsDynamic:   isDynamic,
+	}, true
+}
+
+// restoreHomepageOrAliasItem restores a QueryResult from persisted snapshot data.
+func (m *Manager) restoreHomepageOrAliasItem(ctx context.Context, pluginInstance *Instance, item setting.HomepageItem, env QueryEnv) *QueryResult {
+	if pluginInstanceDisabled(pluginInstance) {
+		return nil
+	}
+	if pluginInstance.process != nil {
+		// External plugins always render their durable snapshot first so opening Wox never blocks
+		// or wakes sleeping processes; Dynamic results refresh asynchronously on open.
+		return staticSnapshotPlaceholder(ctx, item)
+	}
+	return m.restoreLiveItem(ctx, pluginInstance, item, env)
+}
+
+// staticSnapshotPlaceholder rebuilds a result completely offline from saved snapshot fields and ActionsJSON.
+func staticSnapshotPlaceholder(ctx context.Context, item setting.HomepageItem) *QueryResult {
+	var tails []QueryResultTail
+	if item.TailsJSON != "" {
+		if err := json.Unmarshal([]byte(item.TailsJSON), &tails); err != nil {
+			util.GetLogger().Warn(ctx, "decode snapshot tails: "+diagnostic.ErrorKind(err))
+			tails = nil
+		}
+	}
+	actions := decodeSnapshotActions(ctx, item.ActionsJSON)
+	if len(actions) == 0 {
+		actions = []QueryResultAction{{
+			Id:             RestoreDefaultActionID,
+			restoreDefault: true,
+			Name:           "i18n:ui_plugin_process_execute",
+			IsDefault:      true,
+			ContextData:    item.ContextData,
+		}}
+	}
+	return &QueryResult{
+		IdentityKey:           item.IdentityKey,
+		Title:                 item.Title,
+		SubTitle:              item.SubTitle,
+		Icon:                  item.Icon,
+		Tails:                 tails,
+		Actions:               actions,
+		restoreItem:           &item,
+		isSnapshotPlaceholder: true,
+		Restore: &QueryResultRestore{
+			Data:    maps.Clone(item.ContextData),
+			Dynamic: item.IsDynamic,
+		},
+	}
+}
+
+func (m *Manager) restoreLiveItem(ctx context.Context, i *Instance, item setting.HomepageItem, env QueryEnv) *QueryResult {
+	return m.restoreLiveRow(ctx, i, item, env, "")
+}
+
+// restoreLiveRow registers external callbacks against an existing row during deferred restoration.
+func (m *Manager) restoreLiveRow(ctx context.Context, pluginInstance *Instance, item setting.HomepageItem, env QueryEnv, resultID string) *QueryResult {
+	restored, _ := m.restoreLiveRowWithError(ctx, pluginInstance, item, env, resultID)
+	return restored
+}
+
+// restoreLiveRowWithError distinguishes explicit removal (nil, nil) from transient restore errors.
+func (m *Manager) restoreLiveRowWithError(ctx context.Context, pluginInstance *Instance, item setting.HomepageItem, env QueryEnv, resultID string) (*QueryResult, error) {
+	req := RestoreQueryResultRequest{
+		RestoredResultID: resultID,
+		IdentityKey:      item.IdentityKey,
+		Data:             maps.Clone(item.ContextData),
+		Title:            item.Title,
+		SubTitle:         item.SubTitle,
+		Icon:             item.Icon,
+		Env:              env,
+	}
+	legacyData := MRUData{
+		RestoredResultID: resultID,
+		PluginID:         item.PluginID,
+		Title:            item.Title,
+		SubTitle:         item.SubTitle,
+		Icon:             item.Icon,
+		ContextData:      item.ContextData,
+		Env:              env,
+		LastUsed:         item.LastUsed,
+		UseCount:         item.UseCount,
+	}
+	bindRestored := func(restored *QueryResult, producer *Plugin) (*QueryResult, error) {
+		if restored != nil {
+			if restored.Restore == nil {
+				restored.Restore = &QueryResultRestore{
+					Data:    maps.Clone(item.ContextData),
+					Dynamic: item.IsDynamic,
+				}
+			}
+			if pluginInstance.process != nil {
+				if producer == nil || producer != pluginInstance.implementationSlot() {
+					return nil, fmt.Errorf("plugin instance %s reloaded during result restore", pluginInstance.Metadata.Id)
+				}
+				restored.restoreItem = &item
+				restored.producer = producer
+			}
+		}
+		return restored, nil
 	}
 
-	var sessionId string
-	var queryId string
-	m.sessionPluginQueries.Range(func(currentSessionId string, state *sessionPluginQueryState) bool {
-		if state != nil && state.PluginId == pluginId {
-			sessionId = currentSessionId
-			queryId = state.QueryId
-			return false
+	// Legacy third-party external plugins that registered runtime OnMRURestore callbacks take that path directly.
+	if pluginInstance.process != nil && len(pluginInstance.Callbacks().MRURestoreCallbacks) > 0 {
+		producer := pluginInstance.implementationSlot()
+		restored, err := pluginInstance.Callbacks().MRURestoreCallbacks[0](ctx, legacyData)
+		if err != nil {
+			util.GetLogger().Debug(ctx, fmt.Sprintf("result restore failed for plugin %s: %s", queryDiagnosticPluginLabel(pluginInstance), err.Error()))
+			return nil, err
 		}
-		return true
-	})
+		return bindRestored(restored, producer)
+	}
 
-	return sessionId, queryId, sessionId != ""
+	if restorer, ok := pluginInstance.Implementation().(QueryResultRestorer); ok {
+		producer := pluginInstance.implementationSlot()
+		restored, err := restorer.RestoreQueryResult(ctx, req)
+		if err != nil {
+			util.GetLogger().Debug(ctx, fmt.Sprintf("result restore failed for plugin %s: %s", queryDiagnosticPluginLabel(pluginInstance), err.Error()))
+			return nil, err
+		}
+		return bindRestored(restored, producer)
+	}
+
+	// Legacy in-process callback fallback (primarily for compatibility tests).
+	if callbacks := pluginInstance.Callbacks().MRURestoreCallbacks; len(callbacks) > 0 {
+		producer := pluginInstance.implementationSlot()
+		restored, err := callbacks[0](ctx, legacyData)
+		if err != nil {
+			util.GetLogger().Debug(ctx, fmt.Sprintf("result restore failed for plugin %s: %s", queryDiagnosticPluginLabel(pluginInstance), err.Error()))
+			return nil, err
+		}
+		return bindRestored(restored, producer)
+	}
+
+	return nil, fmt.Errorf("no result restore handler registered for plugin %s", pluginInstance.Metadata.Id)
 }

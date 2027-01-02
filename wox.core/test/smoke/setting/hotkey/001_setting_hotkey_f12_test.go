@@ -4,6 +4,9 @@ package hotkey
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"wox/test/automationdriver"
@@ -42,17 +45,11 @@ func testMainHotkeyRecording(t *testing.T, ctx context.Context, client *automati
 
 func openMainHotkeySettings(t *testing.T, ctx context.Context, client *automationdriver.Client) string {
 	t.Helper()
-	if err := client.OpenSettings(ctx, "/general"); err != nil {
-		t.Fatalf("open General settings: %v", err)
-	}
-	if err := client.Perform(ctx, "settings-search-field", woxui.AccessibilityActionSetValue, "main hotkey"); err != nil {
-		t.Fatalf("search for the main hotkey setting: %v", err)
-	}
-	if err := client.PressKey(ctx, woxui.KeyEnter, 0); err != nil {
-		t.Fatalf("open the main hotkey setting from search: %v", err)
+	if err := client.OpenSettings(ctx, "/hotkeys"); err != nil {
+		t.Fatalf("open Hotkey settings: %v", err)
 	}
 	snapshot, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-		_, pageFound := automationdriver.Find(snapshot, "settings.page.general")
+		_, pageFound := automationdriver.Find(snapshot, "settings.page.hotkey")
 		field, fieldFound := automationdriver.Find(snapshot, mainHotkeyFieldID)
 		return pageFound && fieldFound && field.Value != ""
 	})
@@ -120,8 +117,13 @@ func ensureMainHotkey(t *testing.T, ctx context.Context, client *automationdrive
 		return
 	}
 	recorderDescription := startMainHotkeyRecording(t, ctx, client)
+	logPath := filepath.Join(os.Getenv(automationdriver.SharedDataDirectoryEnvironment), "log", "wox.log")
+	offset := currentHotkeyLogSize(t, logPath)
 	sendNativeHotkey(t, hotkey)
 	waitForMainHotkeyValue(t, ctx, client, hotkey)
+	// The field displays the recorded candidate before async availability probing and
+	// persistence complete; stopping early clears Recording() and drops the save.
+	waitForHotkeyLog(t, ctx, logPath, offset, fmt.Sprintf("hotkey UI save: key=MainHotkey hotkey=%s error=<nil>", hotkey))
 	stopMainHotkeyRecording(t, ctx, client, recorderDescription)
 }
 
@@ -140,8 +142,11 @@ func restoreMainHotkey(t *testing.T, client *automationdriver.Client, previous s
 		return
 	}
 	recorderDescription := startMainHotkeyRecording(t, ctx, client)
+	logPath := filepath.Join(os.Getenv(automationdriver.SharedDataDirectoryEnvironment), "log", "wox.log")
+	offset := currentHotkeyLogSize(t, logPath)
 	sendNativeHotkey(t, previous)
 	waitForMainHotkeyValue(t, ctx, client, previous)
+	waitForHotkeyLog(t, ctx, logPath, offset, fmt.Sprintf("hotkey UI save: key=MainHotkey hotkey=%s error=<nil>", previous))
 	stopMainHotkeyRecording(t, ctx, client, recorderDescription)
 	if err := client.Hide(ctx); err != nil {
 		t.Errorf("close settings after restoring main hotkey: %v", err)

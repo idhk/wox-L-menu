@@ -2,17 +2,23 @@ package system
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"testing"
 	"wox/common"
+	"wox/common/icons"
 	"wox/database"
 	"wox/plugin"
-	"wox/setting/definition"
+	"wox/plugin/plugintest"
+	"wox/util"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 type attentionActionTestAPI struct {
+	plugintest.StubAPI
+
 	changedQuery string
 }
 
@@ -20,69 +26,8 @@ func (a *attentionActionTestAPI) ChangeQuery(ctx context.Context, query common.P
 	a.changedQuery = query.QueryText
 }
 
-func (a *attentionActionTestAPI) HideApp(ctx context.Context)                    {}
-func (a *attentionActionTestAPI) ShowApp(ctx context.Context)                    {}
-func (a *attentionActionTestAPI) Notify(ctx context.Context, description string) {}
-func (a *attentionActionTestAPI) PushAttention(ctx context.Context, request plugin.PushAttentionRequest) {
-}
-func (a *attentionActionTestAPI) Log(ctx context.Context, level plugin.LogLevel, msg string) {}
 func (a *attentionActionTestAPI) GetTranslation(ctx context.Context, key string) string {
 	return key
-}
-func (a *attentionActionTestAPI) GetSetting(ctx context.Context, key string) string {
-	return ""
-}
-func (a *attentionActionTestAPI) SaveSetting(ctx context.Context, key string, value string, isPlatformSpecific bool) {
-}
-func (a *attentionActionTestAPI) SetSetting(ctx context.Context, option plugin.SetSettingOption) plugin.SetSettingResult {
-	return plugin.SetSettingResult{Success: true}
-}
-func (a *attentionActionTestAPI) OnSettingChanged(ctx context.Context, callback func(ctx context.Context, key string, value string)) {
-}
-func (a *attentionActionTestAPI) OnGetDynamicSetting(ctx context.Context, callback func(ctx context.Context, key string) definition.PluginSettingDefinitionItem) {
-}
-func (a *attentionActionTestAPI) OnDeepLink(ctx context.Context, callback func(ctx context.Context, arguments map[string]string)) {
-}
-func (a *attentionActionTestAPI) OnUnload(ctx context.Context, callback func(ctx context.Context)) {
-}
-func (a *attentionActionTestAPI) OnMRURestore(ctx context.Context, callback func(ctx context.Context, mruData plugin.MRUData) (*plugin.QueryResult, error)) {
-}
-func (a *attentionActionTestAPI) OnHandlePluginCommand(ctx context.Context, handler plugin.PluginCommandHandler) {
-}
-func (a *attentionActionTestAPI) InvokePluginCommand(ctx context.Context, request plugin.PluginCommandRequest) (plugin.PluginCommandResult, error) {
-	return plugin.PluginCommandResult{}, nil
-}
-func (a *attentionActionTestAPI) ShowToolbarMsg(ctx context.Context, msg plugin.ToolbarMsg) {}
-func (a *attentionActionTestAPI) ClearToolbarMsg(ctx context.Context, toolbarMsgId string)  {}
-func (a *attentionActionTestAPI) OnEnterPluginQuery(ctx context.Context, callback func(ctx context.Context)) {
-}
-func (a *attentionActionTestAPI) OnLeavePluginQuery(ctx context.Context, callback func(ctx context.Context)) {
-}
-func (a *attentionActionTestAPI) RegisterQueryCommands(ctx context.Context, commands []plugin.MetadataCommand) {
-}
-func (a *attentionActionTestAPI) AIChatStream(ctx context.Context, model common.Model, conversations []common.Conversation, options common.ChatOptions, callback common.ChatStreamFunc) error {
-	return nil
-}
-func (a *attentionActionTestAPI) GetUpdatableResult(ctx context.Context, resultId string) *plugin.UpdatableResult {
-	return nil
-}
-func (a *attentionActionTestAPI) UpdateResult(ctx context.Context, result plugin.UpdatableResult) bool {
-	return false
-}
-func (a *attentionActionTestAPI) PushResults(ctx context.Context, query plugin.Query, results []plugin.QueryResult) bool {
-	return false
-}
-func (a *attentionActionTestAPI) IsVisible(ctx context.Context) bool {
-	return false
-}
-func (a *attentionActionTestAPI) RefreshQuery(ctx context.Context, param plugin.RefreshQueryParam) {
-}
-func (a *attentionActionTestAPI) RefreshGlance(ctx context.Context, ids []string) {
-}
-func (a *attentionActionTestAPI) Copy(ctx context.Context, params plugin.CopyParams) {
-}
-func (a *attentionActionTestAPI) Screenshot(ctx context.Context, option plugin.ScreenshotOption) plugin.ScreenshotResult {
-	return plugin.ScreenshotResult{}
 }
 
 func newSystemAttentionTestManager(t *testing.T) *plugin.AttentionManager {
@@ -99,30 +44,84 @@ func newSystemAttentionTestManager(t *testing.T) *plugin.AttentionManager {
 	return plugin.NewAttentionManager(db)
 }
 
-func TestAttentionActionMarksItemRead(t *testing.T) {
+// TestAttentionSettingsActionIsDefault verifies the persisted action reaches the inbox as its primary action.
+func TestAttentionSettingsActionIsDefault(t *testing.T) {
 	ctx := context.Background()
 	manager := newSystemAttentionTestManager(t)
+	item, err := manager.Push(ctx, plugin.AttentionPluginSource{PluginID: "file-search"}, plugin.PushAttentionRequest{
+		Key: "update", Title: "Update available",
+		Action: &plugin.AttentionAction{Type: plugin.AttentionActionTypeOpenPluginSettings},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := (&AttentionPlugin{manager: manager}).buildItemActions(ctx, item)
+	if len(actions) != 2 || actions[0].Id != attentionOpenActionID || !actions[0].IsDefault || actions[1].IsDefault {
+		t.Fatalf("settings action must precede mark-read as the default: %+v", actions)
+	}
+	if actions[0].Icon != icons.Get(icons.ActionSettings) || actions[1].Icon != icons.Get(icons.ActionCorrect) {
+		t.Fatal("settings and mark-read must use their respective action glyphs")
+	}
+}
 
-	_, err := manager.Push(ctx, plugin.AttentionPluginSource{
-		PluginID:    "github",
+func TestAttentionActionMarksItemRead(t *testing.T) {
+	// Fuzzy matching reads process-wide pinyin settings. Isolate them from the other plugin tests.
+	if os.Getenv("WOX_ATTENTION_SEARCH_CHILD") == "" {
+		t.Setenv(util.TestWoxDataDirEnv, t.TempDir())
+		t.Setenv(util.TestUserDataDirEnv, t.TempDir())
+		t.Setenv("WOX_ATTENTION_SEARCH_CHILD", "1")
+		if out, err := exec.Command(os.Args[0], "-test.run=^TestAttentionActionMarksItemRead$").CombinedOutput(); err != nil {
+			t.Fatalf("attention search: %v\n%s", err, out)
+		}
+		return
+	}
+	ctx := context.Background()
+	if err := util.GetLocation().Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.GetDB().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	manager := newSystemAttentionTestManager(t)
+	api := &attentionActionTestAPI{}
+	attentionPlugin := &AttentionPlugin{api: api, manager: manager}
+	query := plugin.Query{Type: plugin.QueryTypeInput, TriggerKeyword: "attention"}
+	empty := attentionPlugin.Query(ctx, query)
+	if len(empty.Results) != 0 || empty.EmptyState == nil || empty.EmptyState.Title != "i18n:plugin_attention_no_items" {
+		t.Fatalf("empty attention list = %+v", empty)
+	}
+	query.Search = "zzzzzzz"
+	if miss := attentionPlugin.Query(ctx, query); len(miss.Results) != 0 || miss.EmptyState != nil {
+		t.Fatalf("search in an empty list should use the default no-match message: %+v", miss)
+	}
+
+	_, err = manager.Push(ctx, plugin.AttentionPluginSource{
+		PluginID:    "tracker",
 		DefaultIcon: common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>`),
 	}, plugin.PushAttentionRequest{
 		Key:         "notifications",
 		Title:       "3 unread notifications",
-		Description: "Review pending GitHub notifications",
+		Description: "Review pending Tracker notifications",
 		Action: &plugin.AttentionAction{
 			Type:  plugin.AttentionActionTypeChangeQuery,
-			Query: "gh notifications",
+			Query: "tr notifications",
 		},
 	})
 	if err != nil {
 		t.Fatalf("push item: %v", err)
 	}
 
-	api := &attentionActionTestAPI{}
-	attentionPlugin := &AttentionPlugin{api: api, manager: manager}
-	response := attentionPlugin.Query(ctx, plugin.Query{Type: plugin.QueryTypeInput})
-	if len(response.Results) != 1 {
+	if miss := attentionPlugin.Query(ctx, query); len(miss.Results) != 0 || miss.EmptyState != nil {
+		t.Fatalf("search miss hid existing attention items: %+v", miss)
+	}
+	query.Search = "notifications"
+	response := attentionPlugin.Query(ctx, query)
+	if len(response.Results) != 1 || response.EmptyState != nil {
 		t.Fatalf("expected one attention result, got %d", len(response.Results))
 	}
 	if len(response.Results[0].Actions) == 0 {
@@ -141,7 +140,53 @@ func TestAttentionActionMarksItemRead(t *testing.T) {
 	if len(items.Unread) != 0 || len(items.Read) != 1 {
 		t.Fatalf("expected action to mark item read, got unread=%d read=%d", len(items.Unread), len(items.Read))
 	}
-	if api.changedQuery != "gh notifications" {
+	if api.changedQuery != "tr notifications" {
 		t.Fatalf("expected action to change query, got %q", api.changedQuery)
+	}
+}
+
+func TestAttentionActionMarksItemUnread(t *testing.T) {
+	ctx := context.Background()
+	manager := newSystemAttentionTestManager(t)
+
+	item, err := manager.Push(ctx, plugin.AttentionPluginSource{
+		PluginID:    "tracker",
+		DefaultIcon: common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>`),
+	}, plugin.PushAttentionRequest{
+		Key:   "notifications",
+		Title: "1 unread notification",
+		Action: &plugin.AttentionAction{
+			Type:  plugin.AttentionActionTypeChangeQuery,
+			Query: "tr notifications",
+		},
+	})
+	if err != nil {
+		t.Fatalf("push item: %v", err)
+	}
+	if err := manager.MarkRead(ctx, item.IdentityKey); err != nil {
+		t.Fatalf("mark read: %v", err)
+	}
+
+	attentionPlugin := &AttentionPlugin{api: &attentionActionTestAPI{}, manager: manager}
+	response := attentionPlugin.Query(ctx, plugin.Query{Type: plugin.QueryTypeInput})
+	if len(response.Results) != 1 {
+		t.Fatalf("expected one attention result, got %d", len(response.Results))
+	}
+	if len(response.Results[0].Actions) < 2 || response.Results[0].Actions[1].Id != attentionMarkUnreadActionID {
+		t.Fatalf("read item actions = %#v, want mark unread", response.Results[0].Actions)
+	}
+	actions := response.Results[0].Actions
+	if actions[0].Icon != icons.Get(icons.ActionOpen) || actions[1].Icon != icons.Get(icons.ActionMarkUnread) {
+		t.Fatal("query and mark-unread must use their respective action glyphs")
+	}
+
+	response.Results[0].Actions[1].Action(ctx, plugin.ActionContext{})
+
+	items, err := manager.List(ctx)
+	if err != nil {
+		t.Fatalf("list items: %v", err)
+	}
+	if len(items.Unread) != 1 || len(items.Read) != 0 {
+		t.Fatalf("expected action to mark item unread, got unread=%d read=%d", len(items.Unread), len(items.Read))
 	}
 }

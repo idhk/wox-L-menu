@@ -3,20 +3,51 @@ package util
 import (
 	"regexp"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
-var urlPattern = regexp.MustCompile(`^(http://www\.|https://www\.|http://|https://)?([a-z0-9]+([\-\.][a-z0-9]+)*\.[a-z]{2,5}|((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))(:[0-9]{1,5})?(/.*)?$`)
+// Keep the historical behavior for short suffixes, including private ones.
+const maxUncheckedBareTLDLength = 5
 
-// UrlPattern exposes the shared URL matcher for legacy callers that still need regexp semantics.
-func UrlPattern() *regexp.Regexp {
-	return urlPattern
+var urlPattern = regexp.MustCompile(`^(?i:http://www\.|https://www\.|http://|https://)?([a-zA-Z0-9]+([\-\.][a-zA-Z0-9]+)*\.[a-zA-Z]{2,63}|((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))(:[0-9]{1,5})?([/?#].*)?$`)
+
+func hasHTTPScheme(value string) bool {
+	scheme, _, found := strings.Cut(value, "://")
+	return found && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https"))
 }
 
 // IsUrl keeps Wox's URL recognition rule in one place so direct URL queries
-// and clipboard link filtering do not drift. The pattern is intentionally the
-// same whole-string rule that the URL plugin used before this shared helper.
+// and clipboard link filtering do not drift. Without a scheme, a long ending
+// must be a real top-level domain, so "example.social" is a URL while
+// "report.markdown" stays plain text.
 func IsUrl(raw string) bool {
-	return len(urlPattern.FindStringIndex(strings.TrimSpace(raw))) > 0
+	value := strings.TrimSpace(raw)
+	// Every supported host contains a dot. Avoid running the regexp over large
+	// clipboard texts that cannot possibly match it.
+	if !strings.Contains(value, ".") || !urlPattern.MatchString(value) {
+		return false
+	}
+	if hasHTTPScheme(value) {
+		return true
+	}
+
+	// Only the host matters for suffix checks. Avoid allocating regexp captures
+	// for every match when filtering clipboard history.
+	host := value
+	if end := strings.IndexAny(host, ":/?#"); end >= 0 {
+		host = host[:end]
+	}
+	// Mixed-case text without a scheme is more likely a file or type name.
+	if host != strings.ToLower(host) {
+		return false
+	}
+	tld := host[strings.LastIndexByte(host, '.')+1:]
+	if len(tld) <= maxUncheckedBareTLDLength {
+		return true
+	}
+	_, isICANN := publicsuffix.PublicSuffix(tld)
+	return isICANN
 }
 
 // NormalizeUrl prepares a URL-like value for shell opening. Bare domains and IP
@@ -24,7 +55,7 @@ func IsUrl(raw string) bool {
 // and HTTPS links are left unchanged.
 func NormalizeUrl(raw string) string {
 	normalized := strings.TrimSpace(raw)
-	if strings.HasPrefix(normalized, "http://") || strings.HasPrefix(normalized, "https://") {
+	if hasHTTPScheme(normalized) {
 		return normalized
 	}
 	return "https://" + normalized

@@ -34,7 +34,43 @@ type skillManifestFrontMatter struct {
 
 // DiscoverSkills scans known local skill directories for SKILL.md bundles.
 func DiscoverSkills(ctx context.Context) ([]common.Skill, error) {
-	roots := discoverSkillRoots(ctx)
+	return discoverSkillsFromRoots(discoverSkillRoots(ctx))
+}
+
+// DiscoverProjectSkills discovers only the skill bundles belonging to the supplied project roots.
+func DiscoverProjectSkills(directories []string) ([]common.Skill, error) {
+	roots := make([]skillDiscoveryRoot, 0, len(directories))
+	for _, directory := range directories {
+		if strings.TrimSpace(directory) != "" {
+			roots = append(roots, skillDiscoveryRoot{Path: filepath.Join(directory, ".agents", "skills"), Source: "project", SourceName: "Project"})
+		}
+	}
+	var result []common.Skill
+	var errors []string
+	seen := make(map[string]bool)
+	for _, root := range dedupeSkillRoots(roots) {
+		skills, err := discoverSkillsFromRoots([]skillDiscoveryRoot{root})
+		if err != nil {
+			errors = append(errors, err.Error())
+		}
+		for _, skill := range skills {
+			name := strings.ToLower(strings.TrimSpace(skill.Name))
+			if skill.Enabled && name != "" {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+			}
+			result = append(result, skill)
+		}
+	}
+	if len(errors) != 0 {
+		return result, fmt.Errorf("%s", strings.Join(errors, "; "))
+	}
+	return result, nil
+}
+
+func discoverSkillsFromRoots(roots []skillDiscoveryRoot) ([]common.Skill, error) {
 	skillsByManifestPath := map[string]common.Skill{}
 	var scanErrors []string
 
@@ -98,12 +134,10 @@ func discoverSkillRoots(ctx context.Context) []skillDiscoveryRoot {
 		ctx = context.Background()
 	}
 
-	var roots []skillDiscoveryRoot
+	roots := []skillDiscoveryRoot{builtinSkillRoot()}
 	remoteCacheByURL := map[string]string{}
 
-	// Skills are only added by the user (local directory or remote git URL).
-	// There is no built-in Wox skill directory scan — all skills come from the
-	// AISkills setting.
+	// User skills may come from a local directory or a remote git URL.
 	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
 	for _, skill := range woxSetting.AISkills.Get() {
 		dir := strings.TrimSpace(skill.Path)
@@ -153,6 +187,29 @@ func discoverSkillRoots(ctx context.Context) []skillDiscoveryRoot {
 	}
 
 	return dedupeSkillRoots(roots)
+}
+
+// builtinSkillRoot identifies the immutable skill bundle shipped with Wox.
+func builtinSkillRoot() skillDiscoveryRoot {
+	return skillDiscoveryRoot{
+		Path:       util.GetLocation().GetAISkillsDirectory(),
+		Source:     "builtin",
+		SourceName: "Wox",
+		Builtin:    true,
+	}
+}
+
+// SanitizeUserSkills keeps built-in skills out of user settings and cloud sync.
+func SanitizeUserSkills(skills []common.Skill) []common.Skill {
+	builtinPath := filepath.Clean(builtinSkillRoot().Path)
+	userSkills := make([]common.Skill, 0, len(skills))
+	for _, skill := range skills {
+		if skill.Builtin || isPathInside(builtinPath, skill.Path) {
+			continue
+		}
+		userSkills = append(userSkills, skill)
+	}
+	return userSkills
 }
 
 // isPathInside reports whether path is equal to or nested inside root after cleaning both paths.

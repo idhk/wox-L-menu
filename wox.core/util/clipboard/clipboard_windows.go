@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -26,6 +29,9 @@ const (
 	clipboardDiagLogThrottleMs = 2000
 )
 
+// lastSeqNum is the sequence a poll has already observed. Writers advance it
+// when they publish so an overlapping poll does not read a half-written
+// clipboard. pendingOwnChange still lets history record that copy.
 var lastSeqNum uint32
 var lastClipboardDiagLogTs int64
 
@@ -48,6 +54,7 @@ func readText() (string, error) {
 	var cText *C.wchar_t
 	var cLen C.int
 	ret := C.clipboardReadText(&cText, &cLen)
+	C.clipboardReleaseDataCache()
 	if ret != 0 {
 		if ret == -1 {
 			return "", noDataErr
@@ -116,6 +123,7 @@ func readFilePaths() ([]string, error) {
 	return paths, nil
 }
 
+// readImage decodes directly from the native clipboard buffer to avoid an extra full-frame Go copy.
 func readImage() (image.Image, error) {
 	var cData *C.uchar
 	var cLen C.int
@@ -129,37 +137,132 @@ func readImage() (image.Image, error) {
 		return nil, fmt.Errorf("clipboard: readImage failed (code=%d)", int(ret))
 	}
 	defer C.free(unsafe.Pointer(cData))
+	if cLen <= 0 {
+		return nil, noDataErr
+	}
 
-	dataLen := int(cLen)
-	data := C.GoBytes(unsafe.Pointer(cData), cLen)
-
-	// PNG format: decode directly
+	// raw stays valid until C.free runs on return; every decoder below produces an independent Go image.
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
 	if int(cIsPNG) != 0 {
-		img, err := png.Decode(bytes.NewReader(data))
+		img, _, err := image.Decode(bytes.NewReader(raw))
 		if err != nil {
-			return nil, fmt.Errorf("clipboard: failed to decode PNG data (%d bytes): %w", dataLen, err)
+			return nil, fmt.Errorf("decode image: %w", err)
 		}
-		logClipboardDiagnostic(fmt.Sprintf("clipboard: decoded PNG image %dx%d (%d bytes)",
-			img.Bounds().Dx(), img.Bounds().Dy(), dataLen))
 		return img, nil
 	}
+	if int(cInfo.bitCount) == 32 {
+		return decode32bppDIB(raw, int(cInfo.headerSize), int(cInfo.width), int(cInfo.height), int(cInfo.compression))
+	}
+	return decodeNon32bppDIB(raw, int(cInfo.headerSize), int(cInfo.width), int(cInfo.height), int(cInfo.bitCount), int(cInfo.compression), int(cInfo.sizeImage), int(cInfo.clrUsed))
+}
 
-	// DIB format: decode based on header info
-	headerSize := int(cInfo.headerSize)
-	width := int(cInfo.width)
-	height := int(cInfo.height)
-	bitCount := int(cInfo.bitCount)
-	compression := int(cInfo.compression)
-	clrUsed := int(cInfo.clrUsed)
-	sizeImage := int(cInfo.sizeImage)
-
-	// 32-bit images: manual decoder (common from Chrome/Edge, Go's bmp.Decode often fails)
-	if bitCount == 32 {
-		return decode32bppDIB(data, headerSize, width, height, compression)
+// readImageSnapshot copies native bytes while leaving pixel decoding to the caller.
+func readImageSnapshot() (*ImageSnapshot, error) {
+	var cData *C.uchar
+	var cLen C.int
+	var cIsPNG C.int
+	var cInfo C.BitmapInfo
+	ret := C.clipboardReadImage(&cData, &cLen, &cIsPNG, &cInfo)
+	if ret != 0 {
+		if ret == -1 {
+			return nil, noDataErr
+		}
+		return nil, fmt.Errorf("clipboard: readImage failed (code=%d)", int(ret))
 	}
 
-	// Non-32bpp: construct BMP file header and use standard decoder
-	return decodeNon32bppDIB(data, headerSize, width, height, bitCount, compression, sizeImage, clrUsed)
+	data := C.GoBytes(unsafe.Pointer(cData), cLen)
+	C.free(unsafe.Pointer(cData))
+	if int(cIsPNG) != 0 {
+		return encodedImageSnapshot(data)
+	}
+
+	height := int(cInfo.height)
+	if height < 0 {
+		height = -height
+	}
+	return &ImageSnapshot{bounds: image.Rect(0, 0, int(cInfo.width), height), data: data, native: true}, nil
+}
+
+// readWatchImageSnapshot spills large clipboard images directly to disk without a Go heap copy.
+func readWatchImageSnapshot() (*ImageSnapshot, error) {
+	f, err := os.CreateTemp("", "wox-clip-stage-*")
+	if err != nil {
+		return readImageSnapshot()
+	}
+	stagePath := f.Name()
+	_ = f.Close()
+	stagePtr, err := syscall.UTF16PtrFromString(stagePath)
+	if err != nil {
+		_ = os.Remove(stagePath)
+		return readImageSnapshot()
+	}
+
+	var cData *C.uchar
+	var cLen, cIsPNG, cStaged C.int
+	var cInfo C.BitmapInfo
+	ret := C.clipboardReadImageSnapshot(
+		(*C.wchar_t)(unsafe.Pointer(stagePtr)),
+		C.int(directStageClipboardImageBytes),
+		&cData,
+		&cLen,
+		&cIsPNG,
+		&cStaged,
+		&cInfo,
+	)
+	if ret != 0 {
+		_ = os.Remove(stagePath)
+		if ret == -1 {
+			return nil, noDataErr
+		}
+		return nil, fmt.Errorf("clipboard: readWatchImageSnapshot failed (code=%d)", int(ret))
+	}
+
+	if int(cStaged) == 0 {
+		_ = os.Remove(stagePath)
+		data := C.GoBytes(unsafe.Pointer(cData), cLen)
+		C.free(unsafe.Pointer(cData))
+		if int(cIsPNG) != 0 {
+			return encodedImageSnapshot(data)
+		}
+		height := int(cInfo.height)
+		if height < 0 {
+			height = -height
+		}
+		return &ImageSnapshot{bounds: image.Rect(0, 0, int(cInfo.width), height), data: data, native: true}, nil
+	}
+
+	if int(cIsPNG) != 0 {
+		snap, err := encodedImageSnapshotFile(stagePath)
+		if err != nil {
+			_ = os.Remove(stagePath)
+			return nil, err
+		}
+		return snap, nil
+	}
+	height := int(cInfo.height)
+	if height < 0 {
+		height = -height
+	}
+	return &ImageSnapshot{bounds: image.Rect(0, 0, int(cInfo.width), height), stagedPath: stagePath, native: true}, nil
+}
+
+// The snapshot keeps the full DIB header, including palette and signed row order.
+func decodeNativeSnapshotWithPNG(data []byte) (image.Image, []byte, error) {
+	if len(data) < 40 {
+		return nil, nil, fmt.Errorf("clipboard: truncated DIB header")
+	}
+	u32 := binary.LittleEndian.Uint32
+	headerSize, width, height := int(u32(data)), int(int32(u32(data[4:]))), int(int32(u32(data[8:])))
+	bitCount, compression := int(binary.LittleEndian.Uint16(data[14:])), int(u32(data[16:]))
+	if headerSize < 40 || headerSize > len(data) {
+		return nil, nil, fmt.Errorf("clipboard: invalid DIB header")
+	}
+	if bitCount == 32 {
+		img, err := decode32bppDIB(data, headerSize, width, height, compression)
+		return img, nil, err
+	}
+	img, err := decodeNon32bppDIB(data, headerSize, width, height, bitCount, compression, int(u32(data[20:])), int(u32(data[32:])))
+	return img, nil, err
 }
 
 // decode32bppDIB manually decodes a 32-bit per pixel DIB from raw data.
@@ -257,21 +360,19 @@ func decodeNon32bppDIB(data []byte, headerSize, width, height, bitCount, compres
 
 	fileSize := offset + uint32(sizeImage)
 
-	// Construct BMP file
-	buf := new(bytes.Buffer)
-	binary.Write(buf, binary.LittleEndian, uint16('B')|(uint16('M')<<8)) // bfType
-	binary.Write(buf, binary.LittleEndian, uint32(fileSize))             // bfSize
-	binary.Write(buf, binary.LittleEndian, uint32(0))                    // bfReserved1, bfReserved2
-	binary.Write(buf, binary.LittleEndian, uint32(offset))               // bfOffBits
+	// Build the 14-byte BMP file header on the stack and stream DIB bytes without copying them.
+	var fileHeader [fileHeaderLen]byte
+	fileHeader[0] = 'B'
+	fileHeader[1] = 'M'
+	binary.LittleEndian.PutUint32(fileHeader[2:6], fileSize)
+	binary.LittleEndian.PutUint32(fileHeader[10:14], offset)
 
-	// Write DIB data from our copy
 	dibSize := fileSize - fileHeaderLen
 	if int(dibSize) > len(data) {
 		dibSize = uint32(len(data))
 	}
-	buf.Write(data[:dibSize])
 
-	decoded, decodeErr := bmp.Decode(buf)
+	decoded, decodeErr := bmp.Decode(io.MultiReader(bytes.NewReader(fileHeader[:]), bytes.NewReader(data[:dibSize])))
 	if decodeErr != nil {
 		return nil, fmt.Errorf("clipboard: failed to decode BMP (headerSize=%d bitCount=%d compression=%d): %w",
 			headerSize, bitCount, compression, decodeErr)
@@ -282,35 +383,65 @@ func decodeNon32bppDIB(data []byte, headerSize, width, height, bitCount, compres
 }
 
 func writeTextData(text string) error {
+	return writeTextDataIfSequence(text, 0)
+}
+
+// writeTextDataIfSequence writes text to the clipboard. expectedSeq == 0 performs an unconditional write;
+// otherwise Windows re-checks the sequence number after OpenClipboard and before EmptyClipboard.
+func writeTextDataIfSequence(text string, expectedSeq uint64) error {
+	return writeWindowsText(text, expectedSeq, false)
+}
+
+func writeMarkedText(text string, _, _ bool) error {
+	return writeWindowsText(text, 0, true)
+}
+
+// writeWindowsText applies privacy markers while still owning the clipboard.
+func writeWindowsText(text string, expectedSeq uint64, marked bool) error {
 	start := time.Now()
 
-	if len(text) == 0 {
-		cText := (*C.wchar_t)(unsafe.Pointer(&[]uint16{0}[0]))
-		ret := C.clipboardWriteText(cText, 0)
-		if ret != 0 {
-			return fmt.Errorf("clipboard: writeText(empty) failed (code=%d)", int(ret))
-		}
-		return nil
+	var emptyBuf [1]uint16
+	cText := (*C.wchar_t)(unsafe.Pointer(&emptyBuf[0]))
+	textLen := C.int(0)
+	var u16 []uint16
+	if len(text) > 0 {
+		u16 = utf16Encode(text)
+		cText = (*C.wchar_t)(unsafe.Pointer(&u16[0]))
+		textLen = C.int(len(u16))
 	}
 
-	u16 := utf16Encode(text)
-	cText := (*C.wchar_t)(unsafe.Pointer(&u16[0]))
-	ret := C.clipboardWriteText(cText, C.int(len(u16)))
+	var ret C.int
+	if marked {
+		ret = C.clipboardWriteMarkedText(cText, textLen)
+	} else if expectedSeq != 0 {
+		ret = C.clipboardWriteTextIfSequence(cText, textLen, C.DWORD(expectedSeq))
+	} else {
+		ret = C.clipboardWriteText(cText, textLen)
+	}
 
-	if d := time.Since(start); d > 200*time.Millisecond {
+	if d := time.Since(start); len(u16) > 0 && d > 200*time.Millisecond {
 		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("clipboard: writeTextData took %s (chars=%d)", d.String(), len(u16)))
 	}
 
+	if ret == C.CLIPBOARD_ERR_CHANGED {
+		return errClipboardChanged
+	}
 	if ret != 0 {
-		return fmt.Errorf("clipboard: writeText failed (code=%d)", int(ret))
+		if len(text) == 0 {
+			return fmt.Errorf("clipboard: writeText(empty) failed (code=%d, %s)", int(ret), buildWatchSnapshot())
+		}
+		return fmt.Errorf("clipboard: writeText failed (code=%d, %s)", int(ret), buildWatchSnapshot())
 	}
 
-	// Update lastSeqNum to avoid triggering watchChange on our own writes
 	lastSeqNum = uint32(C.clipboardGetSequenceNumber())
 	return nil
 }
 
 func writeFilePaths(filePaths []string) error {
+	return writeFilePathsIfSequence(filePaths, 0)
+}
+
+func writeFilePathsIfSequence(filePaths []string, expectedSeq uint64) error {
 	trimmedPaths := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
 		trimmedPath := strings.TrimSpace(filePath)
@@ -331,7 +462,15 @@ func writeFilePaths(filePaths []string) error {
 	}
 	buffer = append(buffer, 0)
 
-	ret := C.clipboardWriteFilePaths((*C.wchar_t)(unsafe.Pointer(&buffer[0])), C.int(len(buffer)))
+	var ret C.int
+	if expectedSeq != 0 {
+		ret = C.clipboardWriteFilePathsIfSequence((*C.wchar_t)(unsafe.Pointer(&buffer[0])), C.int(len(buffer)), C.DWORD(expectedSeq))
+	} else {
+		ret = C.clipboardWriteFilePaths((*C.wchar_t)(unsafe.Pointer(&buffer[0])), C.int(len(buffer)))
+	}
+	if ret == C.CLIPBOARD_ERR_CHANGED {
+		return errClipboardChanged
+	}
 	if ret != 0 {
 		return fmt.Errorf("clipboard: writeFilePaths failed (code=%d)", int(ret))
 	}
@@ -340,9 +479,83 @@ func writeFilePaths(filePaths []string) error {
 	return nil
 }
 
-func writeImageData(img image.Image) error {
-	const fileHeaderLen = 14
+func writeAnimatedGIFFile(filePath string) error {
+	return writeAnimatedGIFFileIfSequence(filePath, 0)
+}
 
+func writeAnimatedGIFFileIfSequence(filePath string, expectedSeq uint64) error {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return fmt.Errorf("clipboard: gif file path is empty")
+	}
+
+	gifData, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("clipboard: read gif file: %w", err)
+	}
+	if !isGIFBytes(gifData) {
+		return fmt.Errorf("clipboard: file is not a GIF")
+	}
+
+	buffer := utf16Encode(filePath)
+	buffer = append(buffer, 0)
+
+	var cGIF *C.uchar
+	cGIFLen := C.int(0)
+	if len(gifData) > 0 {
+		cGIF = (*C.uchar)(unsafe.Pointer(&gifData[0]))
+		cGIFLen = C.int(len(gifData))
+	}
+
+	var ret C.int
+	if expectedSeq != 0 {
+		ret = C.clipboardWriteAnimatedGIFIfSequence(
+			(*C.wchar_t)(unsafe.Pointer(&buffer[0])),
+			C.int(len(buffer)),
+			cGIF,
+			cGIFLen,
+			C.DWORD(expectedSeq),
+		)
+	} else {
+		ret = C.clipboardWriteAnimatedGIF(
+			(*C.wchar_t)(unsafe.Pointer(&buffer[0])),
+			C.int(len(buffer)),
+			cGIF,
+			cGIFLen,
+		)
+	}
+	if ret == C.CLIPBOARD_ERR_CHANGED {
+		return errClipboardChanged
+	}
+	if ret != 0 {
+		return fmt.Errorf("clipboard: writeAnimatedGIF failed (code=%d)", int(ret))
+	}
+
+	lastSeqNum = uint32(C.clipboardGetSequenceNumber())
+	return nil
+}
+
+func writeImageData(img image.Image) error {
+	return writeImageDataIfSequence(img, 0)
+}
+
+// writePNGFile skips rasterization on a cache hit and only rebuilds the DIB on a miss.
+func writePNGFile(path string, dib []byte) error {
+	payload, err := loadEncodedPNG(path)
+	if err != nil {
+		return err
+	}
+	if len(dib) > 0 {
+		return writeImageBytes(payload.png, dib)
+	}
+	img, err := png.Decode(bytes.NewReader(payload.png))
+	if err != nil {
+		return err
+	}
+	return writeImageWithPNG(img, payload.png, 0)
+}
+
+func writeImageDataIfSequence(img image.Image, expectedSeq uint64) error {
 	// Encode outside clipboard lock
 	var pngData []byte
 	pngBuf := new(bytes.Buffer)
@@ -350,6 +563,12 @@ func writeImageData(img image.Image) error {
 		pngData = pngBuf.Bytes()
 	}
 
+	return writeImageWithPNG(img, pngData, expectedSeq)
+}
+
+// writeImageWithPNG converts just the compatibility bitmap before opening the clipboard.
+func writeImageWithPNG(img image.Image, pngData []byte, expectedSeq uint64) error {
+	const fileHeaderLen = 14
 	bmpBuf := new(bytes.Buffer)
 	if err := bmp.Encode(bmpBuf, img); err != nil {
 		return fmt.Errorf("clipboard: failed to encode image to BMP: %w", err)
@@ -360,10 +579,14 @@ func writeImageData(img image.Image) error {
 	}
 	dibData := bmpData[fileHeaderLen:]
 
-	return writeImageBytes(pngData, dibData)
+	return writeImageBytesIfSequence(pngData, dibData, expectedSeq)
 }
 
 func writeImageBytes(pngData []byte, dibData []byte) error {
+	return writeImageBytesIfSequence(pngData, dibData, 0)
+}
+
+func writeImageBytesIfSequence(pngData []byte, dibData []byte, expectedSeq uint64) error {
 	if len(dibData) == 0 {
 		return fmt.Errorf("clipboard: DIB data is empty")
 	}
@@ -379,17 +602,24 @@ func writeImageBytes(pngData []byte, dibData []byte) error {
 	cDIB := (*C.uchar)(unsafe.Pointer(&dibData[0]))
 	cDIBLen := C.int(len(dibData))
 
-	ret := C.clipboardWriteImage(cPNG, cPNGLen, cDIB, cDIBLen)
+	var ret C.int
+	if expectedSeq != 0 {
+		ret = C.clipboardWriteImageIfSequence(cPNG, cPNGLen, cDIB, cDIBLen, C.DWORD(expectedSeq))
+	} else {
+		ret = C.clipboardWriteImage(cPNG, cPNGLen, cDIB, cDIBLen)
+	}
 
 	if d := time.Since(start); d > 200*time.Millisecond {
 		util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("clipboard: writeImageBytes took %s (pngBytes=%d dibBytes=%d)", d.String(), len(pngData), len(dibData)))
 	}
 
+	if ret == C.CLIPBOARD_ERR_CHANGED {
+		return errClipboardChanged
+	}
 	if ret != 0 {
 		return fmt.Errorf("clipboard: writeImage failed (code=%d)", int(ret))
 	}
 
-	// Update lastSeqNum to avoid triggering watchChange on our own writes
 	lastSeqNum = uint32(C.clipboardGetSequenceNumber())
 	return nil
 }
@@ -406,6 +636,18 @@ func isClipboardChanged() bool {
 	return false
 }
 
+func isClipboardSensitive() bool {
+	return C.clipboardIsSensitive() != 0
+}
+
+func readClipboardSequenceNumber() uint64 {
+	return uint64(C.clipboardGetSequenceNumber())
+}
+
+func platformRevisionSupported() bool {
+	return true
+}
+
 func buildWatchSnapshot() string {
 	buf := make([]byte, 1024)
 	n := C.clipboardGetDiagnosticInfo((*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf)))
@@ -413,6 +655,12 @@ func buildWatchSnapshot() string {
 		return ""
 	}
 	return string(buf[:int(n)])
+}
+
+func checkPlatformAfterWake() {}
+
+func defaultIgnoredApplications() []DefaultIgnoredApp {
+	return nil
 }
 
 func logClipboardDiagnostic(message string) {

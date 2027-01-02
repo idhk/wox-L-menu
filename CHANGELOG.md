@@ -1,5 +1,750 @@
 # Changelog
 
+## v2.5.4 - 2026-12-23
+
+Search for `2026` in Wox to see which apps you launched most and when you were busiest. Your Year in Review is generated on your device. Merry Christmas! 🎄
+
+![Wox v2.5.4 Year in Review cover](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.4-year-in-review.png)
+
+- Add
+  - [`Year in Review`] Explore your Wox activity by hour, compare weekday and weekend routines, and leave a note for yourself in 2027. The 2026 review is available through January 15, 2027.
+    ![2026 Year in Review](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/year-in-review-2026.png)
+  - [`Hotkeys`] Wox suggests up to three available shortcuts for queries you type often. Accept a suggestion, change the keys, or turn suggestions off.
+  - [`Cloud Sync`] View and restore plugin configuration backups in **Cloud Storage**.
+
+- Improve
+  - [`Privacy`] **Your privacy matters to us at Wox.** In this release, we’ve strengthened privacy protections with clearer plugin permission controls, installation warnings for plugins that run outside the sandbox, tighter network restrictions in offline mode, and better filtering of sensitive clipboard content. For details, see [How WASM plugins help Wox protect your privacy](https://www.woxlauncher.com/blog/plugin-privacy.html).
+  - [`Plugins`] Preselect scheduled runs when a plugin requests them during installation. Running in the background still requires you to opt in.
+  - [`Cloud Sync`] Sync plugin settings as soon as you install the plugin.
+  - [`Hotkeys`] Press the same shortcut again to dismiss a focused preview window or bring a background preview back to the front.
+  - [`Plugin Indicator`] Show trigger keywords with their own icons and descriptions as separate searchable results. [#4882](https://github.com/Wox-launcher/Wox/issues/4882) [#4880](https://github.com/Wox-launcher/Wox/issues/4880)
+  - [`Web Search`] Choose from installed browsers and open custom links, including browser extension links. Leave the icon blank to fetch the site icon automatically when you save. [#4877](https://github.com/Wox-launcher/Wox/issues/4877) [#4884](https://github.com/Wox-launcher/Wox/issues/4884)
+  - [`Homepage Widgets`] Hover over a chart to see the corresponding value in its header.
+  - [`Settings`] Open and scroll through large tables with many icons more smoothly. [#4878](https://github.com/Wox-launcher/Wox/issues/4878)
+  - Improve scrolling in long Markdown documents and support closing plugin windows with `Cmd+W` or `Ctrl+W`.
+  - Update the Arabic translation. [#4888](https://github.com/Wox-launcher/Wox/pull/4888) [@moamen-ui](https://github.com/moamen-ui)
+
+- Fix
+  - [`Notes`] Preserve literal Markdown, nested underlines, formatting around images, and link and image addresses when editing and saving notes.
+  - [`Shell`] Use a monospaced font in previews so columns line up correctly. [#4876](https://github.com/Wox-launcher/Wox/issues/4876)
+  - [`Images`] Show JPEG photos in the correct orientation and fix missing ICO icons and gradients in SVG icons. [#4881](https://github.com/Wox-launcher/Wox/issues/4881) [#4890](https://github.com/Wox-launcher/Wox/issues/4890)
+  - [`Updater`] Retry failed update checks and clear temporary errors once the connection recovers. [#4849](https://github.com/Wox-launcher/Wox/issues/4849)
+  - [`macOS`] Fix Show Desktop when a full-screen app is active.
+  - [`Linux`] Prevent false crash reports and repeated restarts when logging out or shutting down. [#4840](https://github.com/Wox-launcher/Wox/issues/4840)
+
+- Store
+  - Plugin
+    - [SoundSwitch](https://github.com/dragonish/Wox.Plugin.SoundSwitch) Switch playback and recording devices, toggle microphone mute and trigger SoundSwitch profiles [@dragonish](https://github.com/dragonish) [#4867](https://github.com/Wox-launcher/Wox/pull/4867)
+    - [Qinglong](https://github.com/dragonish/Wox.Plugin.Qinglong) View, run, and manage scheduled tasks for the self-hosted Qinglong in Wox. [@dragonish](https://github.com/dragonish) [#4874](https://github.com/Wox-launcher/Wox/pull/4874)
+    - [Ladder Scout](https://github.com/Jiawen-Zhang111/Wox.Plugin.LadderScout) Search the battle.training Armor leaderboard, inspect recent sets from either side and open replays. [@Jiawen-Zhang111](https://github.com/Jiawen-Zhang111) [#4879](https://github.com/Wox-launcher/Wox/pull/4879)
+
+## v2.5.3 - 2026-12-19
+
+Pin [live widgets](https://www.woxlauncher.com/blog/homepage-widgets.html) to your Wox homepage and run an interactive terminal in the preview pane. Cloud Sync can now sync favorite clipboard images and note attachments with end-to-end encryption.
+
+![Wox v2.5.3 Homepage Widgets cover](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.3-homepage-widgets.png)
+
+- Add
+  - [`Homepage Widgets`] Pin a configurable grid of live cards (up to 5 rows and 20 cards) to the top of your homepage above frequent results, or turn off frequent results for a widget-only start page. Drag, resize, and configure cards in **Settings > General > Start page** (or search `widgets`), with built-in widgets for system load, memory, world clock, exchange rates, target dates, clipboard favorites, media controls, saved shell commands, and plugin processes, plus support for third-party plugin widgets, keyboard navigation, and auto-paging.
+    ![Homepage Widgets](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/homepage_widgets.webp)
+  - [`Interactive Shell`] Open a live terminal right inside the Shell preview (`> `) for Bash, Zsh, PowerShell, and interactive interpreters such as Python and Node.js. Sessions stay open while you browse results, save history grouped by day so you can reopen past sessions and continue working, and include text search, selection, and fullscreen viewing.
+    ![Interactive Shell](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/interactive_shell.webp)
+  - [`Local API`] Turn on the optional token-protected local API in Settings so scripts and local tools can query Wox, run actions, and install plugins without adding entries to your launcher or clipboard history. [#4813](https://github.com/Wox-launcher/Wox/issues/4813)
+
+- Improve
+  - [`Wox Doctor`] Show why `gtk-layer-shell` failed to load on Linux.
+  - [`Cloud Sync`] Sync favorited clipboard images and plugin attachments (such as Note attachments) with end-to-end encryption and on-demand downloads, and check usage or clean up files per plugin under **Cloud Storage** in Settings. Cloud Sync settings also support trials, one-time passes, and redeem codes, strengthen sync encryption and local-only privacy boundaries, and split cross-platform shortcut syncing into separate toggles for launch, query/result, and in-launcher shortcuts.
+    ![Cloud Storage](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/cloud_sync_storage.webp)
+  - [`AI`] Pass custom JSON request parameters for each AI Command, use OpenAI's Responses API on OpenAI endpoints, and see model capabilities and estimated context usage in AI Chat with manual and automatic conversation compaction. [#4814](https://github.com/Wox-launcher/Wox/issues/4814)
+  - [`Plugin Store`] Filter plugins in `wpm install` by runtime or **Widgets**, reset active store filters in one click, and view star counts, downloads, runtime and widget badges, and widget layout previews in plugin details. Completed updates in `wpm update` now show a checkmark right away.
+  - [`Preview`] Preview PDF, audio, and video files natively in Wox, and view file attachment cards in Markdown notes and documents.
+  - [`Quick Jump`] Independently disable type-to-search or hide the search hint bar in file dialogs while keeping Quick Jump shortcuts active. [#4837](https://github.com/Wox-launcher/Wox/issues/4837)
+  - [`Converter`] Choose a default unit system (**Auto**, **Metric**, or **Imperial**) so conversions without an explicit target unit automatically use your preferred measurement system. [#4826](https://github.com/Wox-launcher/Wox/issues/4826)
+  - [`Calculator`] Support scientific notation expressions such as `2.7e4` and `1.5e-3`. [#4843](https://github.com/Wox-launcher/Wox/issues/4843)
+  - [`Browser`] Connect browser extensions directly through native browser messaging, register only for browsers already installed on macOS and Linux, and show a clear status notice when a browser is unsupported or sandboxed.
+  - [`Feedback`] Preview and include sanitized crash summaries in bug reports so you can report crashes without attaching raw logs or crash dumps. [#4769](https://github.com/Wox-launcher/Wox/issues/4769)
+  - [`Settings`] Read bundled open source licenses offline under **Settings > About > Open Source Licenses**, and give plugin and theme lists more room in a wider Settings window.
+  - [`Performance`] Reduce input and result redraw lag on Linux, and eliminate typing lag in the Windows Shell preview when sessions have long output history.
+  - [`macOS`] Raise the minimum supported macOS version to macOS 13.
+
+- Fix
+  - [`Notes`] Keep underlines, escaped punctuation, and links with parentheses intact when you reopen a note. [#4857](https://github.com/Wox-launcher/Wox/pull/4857) [#4861](https://github.com/Wox-launcher/Wox/pull/4861) [#4863](https://github.com/Wox-launcher/Wox/pull/4863) [@FranprzDev](https://github.com/FranprzDev)
+  - [`Calculator`] Treat the comma in expressions like `pow(2,1000)` as an argument separator and point to the correct error position after non-ASCII characters. [#4850](https://github.com/Wox-launcher/Wox/pull/4850) [@farisbasha](https://github.com/farisbasha) [#4852](https://github.com/Wox-launcher/Wox/pull/4852) [@751836594](https://github.com/751836594)
+  - [`Cloud Sync`] Pause syncing when your session expires, hide Cloud Storage for accounts without access, and prevent crashes when opening damaged encrypted attachments. [#4854](https://github.com/Wox-launcher/Wox/pull/4854) [@751836594](https://github.com/751836594)
+  - [`SVG`] Display icons sized in points or physical units at the correct size and ignore incomplete RGB color values. [#4855](https://github.com/Wox-launcher/Wox/pull/4855) [@FranprzDev](https://github.com/FranprzDev) [#4853](https://github.com/Wox-launcher/Wox/pull/4853) [@751836594](https://github.com/751836594)
+  - [`macOS`] Restore media controls in the packaged app and reduce false warnings about missing Full Disk Access.
+  - [`Homepage Widgets`] Prevent the add button from accidentally dragging a widget.
+  - [`Updater`] Refresh the update preview when Wox can retrieve release information again.
+  - [`Quick Jump`] Make jumping to folders in macOS Open and Save dialogs more reliable by verifying the path before confirming and hardening dialog detection against crashes. [#4830](https://github.com/Wox-launcher/Wox/issues/4830) [#4844](https://github.com/Wox-launcher/Wox/issues/4844)
+  - [`Windows`] Remove unwanted Explorer borders around Windows shortcut icons, support `Ctrl+Esc` as a hotkey when Windows reserves it, stop background shell commands from flashing empty console windows, and fix opening and previewing local Markdown images in Notes on Windows. [#4836](https://github.com/Wox-launcher/Wox/issues/4836)
+  - [`Linux`] Re-authorize the GNOME clipboard portal automatically after disconnects or sleep, keep KDE Wayland shortcuts across restarts and remove stale entries, recognize native Hyprland shortcuts in Wox Doctor, deduplicate desktop apps for the active session, stop repeated app rescans, and clean up exited helper processes. [#4817](https://github.com/Wox-launcher/Wox/issues/4817) [#4819](https://github.com/Wox-launcher/Wox/issues/4819) [#4835](https://github.com/Wox-launcher/Wox/issues/4835) [#4841](https://github.com/Wox-launcher/Wox/issues/4841)
+  - [`Hotkey`] Verify that query shortcuts can be registered before saving them in Settings, and allow re-recording an existing shortcut without false conflicts.
+  - [`UI`] Remove visual seams in widget charts and gauges, limit holiday decorations to the main launcher window, and restore focus reliably after pressing `Esc` in interactive previews.
+  - [`Plugin`] Allow plugins to mark their attention items as read automatically, prevent local plugin installations from failing during startup, and cap saved result history so Cloud Sync stays within limits.
+
+- Store
+  - Plugin
+    - [Raindrop.io](https://github.com/YeeChak/wox-plugins) Instant local-first search, browse, star, and save bookmarks in Raindrop.io. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Window Walker](https://github.com/YeeChak/wox-plugins) Instant window switcher with pinyin search, UWP detection, slots, refinements, in-place window actions, DWM live preview, and optional virtual desktops. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Decision Router](https://github.com/YeeChak/wox-plugins) Route natural-language requests globally or with dr and ask, using SubQ and Liquid with optional launcher context. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Memos Local](https://github.com/YeeChak/wox-plugins) Instant local-first search, quick capture, and lightweight editing for Memos. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Argus](https://github.com/dragonish/Wox.Plugin.Argus) Query the Argus task manager: overview, processes, history, services and startup items. [#4833](https://github.com/Wox-launcher/Wox/pull/4833) [@dragonish](https://github.com/dragonish)
+    - [Gofer](https://github.com/dragonish/Wox.Plugin.Gofer) Unread mail, search and new-mail attention items from your Gofer server. [#4838](https://github.com/Wox-launcher/Wox/pull/4838) [@dragonish](https://github.com/dragonish)
+
+## v2.5.3-beta.1 - 2026-12-17
+
+Wox now brings live Homepage Widgets to the top of your launcher and a built-in Interactive Shell right inside the preview pane. Cloud Sync also gains encrypted attachment and image syncing with Cloud Storage management, alongside a new opt-in Local API and AI Chat upgrades. Learn more in [Introducing Homepage Widgets](https://www.woxlauncher.com/blog/homepage-widgets.html).
+
+![Wox v2.5.3-beta.1 Homepage Widgets cover](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.3-beta.1-homepage-widgets.webp)
+
+- Add
+  - [`Homepage Widgets`] Pin a configurable grid of live cards (up to 5 rows and 20 cards) to the top of your homepage above frequent results, or turn off frequent results for a widget-only start page. Drag, resize, and configure cards in **Settings > General > Start page** (or search `widgets`), with built-in widgets for system load, memory, world clock, exchange rates, target dates, clipboard favorites, media controls, saved shell commands, and plugin processes, plus support for third-party plugin widgets, keyboard navigation, and auto-paging.
+    ![Homepage Widgets](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/homepage_widgets.webp)
+  - [`Interactive Shell`] Open a live terminal right inside the Shell preview (`> `) for Bash, Zsh, PowerShell, and interactive interpreters such as Python and Node.js. Sessions stay open while you browse results, save history grouped by day so you can reopen past sessions and continue working, and include text search, selection, and fullscreen viewing.
+    ![Interactive Shell](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/interactive_shell.webp)
+  - [`Local API`] Turn on the optional token-protected local API in Settings so scripts and local tools can query Wox, run actions, and install plugins without adding entries to your launcher or clipboard history. [#4813](https://github.com/Wox-launcher/Wox/issues/4813)
+
+- Improve
+  - [`Cloud Sync`] Sync favorited clipboard images and plugin attachments (such as Note attachments) with end-to-end encryption and on-demand downloads, and check usage or clean up files per plugin under **Cloud Storage** in Settings. Cloud Sync settings also support trials, one-time passes, and redeem codes, strengthen sync encryption and local-only privacy boundaries, and split cross-platform shortcut syncing into separate toggles for launch, query/result, and in-launcher shortcuts.
+    ![Cloud Storage](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/cloud_sync_storage.webp)
+  - [`AI`] Pass custom JSON request parameters for each AI Command, use OpenAI's Responses API on OpenAI endpoints, and see model capabilities and estimated context usage in AI Chat with manual and automatic conversation compaction. [#4814](https://github.com/Wox-launcher/Wox/issues/4814)
+  - [`Plugin Store`] Filter plugins in `wpm install` by runtime or **Widgets**, reset active store filters in one click, and view star counts, downloads, runtime and widget badges, and widget layout previews in plugin details. Completed updates in `wpm update` now show a checkmark right away.
+  - [`Preview`] Preview PDF, audio, and video files natively in Wox, and view file attachment cards in Markdown notes and documents.
+  - [`Quick Jump`] Independently disable type-to-search or hide the search hint bar in file dialogs while keeping Quick Jump shortcuts active. [#4837](https://github.com/Wox-launcher/Wox/issues/4837)
+  - [`Converter`] Choose a default unit system (**Auto**, **Metric**, or **Imperial**) so conversions without an explicit target unit automatically use your preferred measurement system. [#4826](https://github.com/Wox-launcher/Wox/issues/4826)
+  - [`Calculator`] Support scientific notation expressions such as `2.7e4` and `1.5e-3`. [#4843](https://github.com/Wox-launcher/Wox/issues/4843)
+  - [`Browser`] Connect browser extensions directly through native browser messaging, register only for browsers already installed on macOS and Linux, and show a clear status notice when a browser is unsupported or sandboxed.
+  - [`Feedback`] Preview and include sanitized crash summaries in bug reports so you can report crashes without attaching raw logs or crash dumps. [#4769](https://github.com/Wox-launcher/Wox/issues/4769)
+  - [`Settings`] Read bundled open source licenses offline under **Settings > About > Open Source Licenses**, and give plugin and theme lists more room in a wider Settings window.
+  - [`Performance`] Reduce input and result redraw lag on Linux, and eliminate typing lag in the Windows Shell preview when sessions have long output history.
+  - [`macOS`] Raise the minimum supported macOS version to macOS 13.
+
+- Fix
+  - [`Quick Jump`] Make jumping to folders in macOS Open and Save dialogs more reliable by verifying the path before confirming and hardening dialog detection against crashes. [#4830](https://github.com/Wox-launcher/Wox/issues/4830) [#4844](https://github.com/Wox-launcher/Wox/issues/4844)
+  - [`Windows`] Remove unwanted Explorer borders around Windows shortcut icons, support `Ctrl+Esc` as a hotkey when Windows reserves it, stop background shell commands from flashing empty console windows, and fix opening and previewing local Markdown images in Notes on Windows. [#4836](https://github.com/Wox-launcher/Wox/issues/4836)
+  - [`Linux`] Re-authorize the GNOME clipboard portal automatically after disconnects or sleep, keep KDE Wayland shortcuts across restarts and remove stale entries, recognize native Hyprland shortcuts in Wox Doctor, deduplicate desktop apps for the active session, stop repeated app rescans, and clean up exited helper processes. [#4817](https://github.com/Wox-launcher/Wox/issues/4817) [#4819](https://github.com/Wox-launcher/Wox/issues/4819) [#4835](https://github.com/Wox-launcher/Wox/issues/4835) [#4841](https://github.com/Wox-launcher/Wox/issues/4841)
+  - [`Hotkey`] Verify that query shortcuts can be registered before saving them in Settings, and allow re-recording an existing shortcut without false conflicts.
+  - [`UI`] Remove visual seams in widget charts and gauges, limit holiday decorations to the main launcher window, and restore focus reliably after pressing `Esc` in interactive previews.
+  - [`Plugin`] Allow plugins to mark their attention items as read automatically, prevent local plugin installations from failing during startup, and cap saved result history so Cloud Sync stays within limits.
+
+- Store
+  - Plugin
+    - [Raindrop.io](https://github.com/YeeChak/wox-plugins) Instant local-first search, browse, star, and save bookmarks in Raindrop.io. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Window Walker](https://github.com/YeeChak/wox-plugins) Instant window switcher with pinyin search, UWP detection, slots, refinements, in-place window actions, DWM live preview, and optional virtual desktops. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Decision Router](https://github.com/YeeChak/wox-plugins) Route natural-language requests globally or with dr and ask, using SubQ and Liquid with optional launcher context. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Memos Local](https://github.com/YeeChak/wox-plugins) Instant local-first search, quick capture, and lightweight editing for Memos. [#4828](https://github.com/Wox-launcher/Wox/pull/4828) [@YeeChak](https://github.com/YeeChak)
+    - [Argus](https://github.com/dragonish/Wox.Plugin.Argus) Query the Argus task manager: overview, processes, history, services and startup items. [#4833](https://github.com/Wox-launcher/Wox/pull/4833) [@dragonish](https://github.com/dragonish)
+    - [Gofer](https://github.com/dragonish/Wox.Plugin.Gofer) Unread mail, search and new-mail attention items from your Gofer server. [#4838](https://github.com/Wox-launcher/Wox/pull/4838) [@dragonish](https://github.com/dragonish)
+
+## v2.5.2 - 2026-12-14
+
+Wox now supports sandboxed plugins, so you can review what a plugin needs to access before you install it. You can also save useful results to the launcher homepage, check which plugins are using memory or CPU, and enjoy seasonal holiday decorations. Learn more about sandboxed plugins in [Why Wox Is Adding WebAssembly Plugins](https://www.woxlauncher.com/blog/wasm-plugins.html).
+
+![Wox v2.5.2 Sandboxed Plugins and Plugin Processes cover](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.2-sandboxed-plugins.png)
+
+- Add
+  - [`Sandboxed Plugins`] Install WebAssembly plugins that start with no direct access to your files or network. Review required permissions, choose which optional permissions to grant, and manage file and website access in Settings.
+  - [`Plugin Processes`] Existing Node.js and Python plugins can now start on demand and stop when idle. Turn on **Background running** in a plugin’s settings to keep it running. In **Plugin Processes**, see which plugins are running, check their memory and CPU use, and stop or restart them individually.
+    ![Plugin Processes](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/plugin_processes.png)
+  - [`Homepage`] Use **Add to homepage** to keep supported results alongside frequently used items. Open them from the empty search box, and see updated information for results that support live refresh.
+  - [`Action Panel`] Use actions from installed plugins directly on matching results from other plugins. For example, run a saved Shell command from a file result.
+  - [`Holiday Decorations`] Show seasonal decorations along the top of the launcher during holidays, starting with Winter Snowfall featuring falling snow and growing icicles that occasionally fall and regrow when Wox opens. Enabled by default; you can turn it off in **Settings > UI > Holiday decorations**.
+
+- Improve
+  - [`Launcher`] Choose your own keys for navigating results and actions, clearing the search box, and showing or hiding the preview pane. [#4804](https://github.com/Wox-launcher/Wox/issues/4804) [#4812](https://github.com/Wox-launcher/Wox/pull/4812) [@Tyarel8](https://github.com/Tyarel8)
+  - [`Plugin`] Turn on automatic updates for sandboxed plugins when an update needs no new permissions, and reinstall local `.wox` plugins directly when permissions do not change. Search stays more responsive when you type quickly, and plugin-defined trigger keywords keep working after a plugin goes idle.
+  - [`Language`] Support Arabic as a downloadable language in Settings. [#4783](https://github.com/Wox-launcher/Wox/pull/4783) [@moamen-ui](https://github.com/moamen-ui)
+  - [`AI`] Use the Antigravity CLI (`agy`) as an AI provider in Wox. [#4789](https://github.com/Wox-launcher/Wox/pull/4789) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+  - [`Clipboard`] Fetch website details only when a copied link is visible in the preview pane. Turn off **Website previews** to see only the copied text.
+  - [`Converter`] Use common currency names in conversions, such as `10k yen to eur` and `10 cad to yuan`. [#4805](https://github.com/Wox-launcher/Wox/issues/4805)
+  - [`Media Player`] Control audio from supported plugins through Media Player, and choose whether the now-playing icon appears in global search.
+  - [`Notes`] Notes moves to a separate plugin. Wox carries over existing note attachments for use with it.
+  - [`Performance`] Reduce memory use during screenshot capture, clipboard image handling, and text recognition on macOS.
+  - [`Hotkey`] Use a standalone Delete hold shortcut on KDE Wayland while keeping a normal tap for Delete.
+
+- Fix
+  - [`Plugin`] Roll back failed sandboxed plugin updates to the previous working version, keep scheduled plugin alarms reliable across restarts, and fix Node.js plugins that lost state after starting.
+  - [`File Search`] Show the correct Windows icons for common file types, preserve icons embedded in individual files, and rebuild the Windows fast index if it can no longer read file changes. [#4766](https://github.com/Wox-launcher/Wox/pull/4766) [#4803](https://github.com/Wox-launcher/Wox/pull/4803) [#4802](https://github.com/Wox-launcher/Wox/pull/4802) [@THUzxj](https://github.com/THUzxj) [@qianlifeng](https://github.com/qianlifeng) [@yiumanlenong](https://github.com/yiumanlenong)
+  - [`Paste`] Deliver pasted text to the previously active window more reliably from Clipboard and AI commands.
+  - [`Screenshot`] Prevent the recording countdown from appearing in recorded videos, and show the reason a screenshot failed when the system provides an error.
+  - [`Privacy`] Keep the running Wox session working when you open Wox again in Privacy Mode.
+  - [`macOS`] Open `wox://` links in the running app when launched from macOS.
+  - [`Linux`] Run the AppImage on distributions without `libfuse2` installed, keep GNOME clipboard and screenshot history working reliably, remember the last monitor selected for GNOME screenshots, and match the Glass toolbar backdrop when GNOME background blur is available. [#4735](https://github.com/Wox-launcher/Wox/issues/4735)
+
+- Store
+  - Plugin
+    - [Desearch](https://github.com/Desearch-ai/desearch-wox) Search the web and open ranked sources with matching passages. [#4786](https://github.com/Wox-launcher/Wox/pull/4786) [@Desearch-ai](https://github.com/Desearch-ai) [@Chkhikvadze](https://github.com/Chkhikvadze)
+    - [1Password](https://github.com/Autumn-Whisper/Wox.Plugin.1Password) Search 1Password vaults and securely copy passwords, usernames, and 2FA codes via 1Password CLI. [#4791](https://github.com/Wox-launcher/Wox/pull/4791) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+    - [Antigravity](https://github.com/Autumn-Whisper/Wox.Plugin.Antigravity) Search Antigravity conversations, monitor active agents, and open workspaces, artifacts, skills, and plugins. [#4792](https://github.com/Wox-launcher/Wox/pull/4792) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+    - [Giky Quote Planner](https://github.com/shisan12323/giky-quote-planner-wox) Estimate complete media outputs from a recorded USD quote and a budget reserve. [#4795](https://github.com/Wox-launcher/Wox/pull/4795) [@shisan12323](https://github.com/shisan12323)
+    - [ZCode](https://github.com/Autumn-Whisper/Wox.Plugin.ZCode) Search ZCode projects, tasks, unread and handoff items, scheduled automations, and remote hosts. [#4796](https://github.com/Wox-launcher/Wox/pull/4796) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+    - [Notes](https://github.com/qianlifeng/Wox.Plugin.Note) Fast floating notes with rich text and Cloud Sync. [@qianlifeng](https://github.com/qianlifeng)
+    - [Obsidian Quick Capture](https://github.com/Archetype444/Obsidian-Quick-Capture) Capture logs, text and tasks into daily notes; search note titles and contents. Optional TaskNotes integration adds native tasks and natural-language parsing. [#4809](https://github.com/Wox-launcher/Wox/pull/4809) [@Archetype444](https://github.com/Archetype444) [@qianlifeng](https://github.com/qianlifeng)
+    - [Raindrop.io](https://github.com/Tyarel8/Wox.Plugin.Raindrop) Search, save and manage your Raindrop.io bookmarks. [#4811](https://github.com/Wox-launcher/Wox/pull/4811) [@Tyarel8](https://github.com/Tyarel8)
+    - [WordReference](https://github.com/tomsquest/Wox.Plugin.WordReference) Translate words with the WordReference dictionaries. [#4816](https://github.com/Wox-launcher/Wox/pull/4816) [@tomsquest](https://github.com/tomsquest)
+    - [Lua Scripts](https://github.com/Tyarel8/Wox.Plugin.LuaScripts) Custom commands written in Lua, with full access to the Wox API. [#4824](https://github.com/Wox-launcher/Wox/pull/4824) [@Tyarel8](https://github.com/Tyarel8)
+    - [Todoist](https://github.com/Tyarel8/Wox.Plugin.Todoist) Search, add and manage your Todoist tasks. [#4825](https://github.com/Wox-launcher/Wox/pull/4825) [@Tyarel8](https://github.com/Tyarel8)
+  - Theme
+    - [Brightest Star in the Night Sky](https://github.com/dragonish/Wox.Theme.BrightestStar) Deep-blue night with a star-shaped tab, sea below, and a golden door for the action menu. [#4782](https://github.com/Wox-launcher/Wox/pull/4782) [@dragonish](https://github.com/dragonish)
+    - [Rainy Day](https://github.com/dragonish/Wox.Theme.RainyDay) A gray sky with raindrops and puddle ripples, a yellow umbrella for the selected row, and a rainy window for the action menu. [#4784](https://github.com/Wox-launcher/Wox/pull/4784) [@dragonish](https://github.com/dragonish)
+    - [Gruvbox Dark](https://github.com/aroum/wox-theme-gruvbox) Warm charcoal, cream text, and gold selection accents. An unofficial Gruvbox port. [#4788](https://github.com/Wox-launcher/Wox/pull/4788) [@aroum](https://github.com/aroum)
+    - [Gruvbox Light](https://github.com/aroum/wox-theme-gruvbox) Warm parchment, charcoal text, and burnt-orange selection accents. An unofficial Gruvbox port. [#4788](https://github.com/Wox-launcher/Wox/pull/4788) [@aroum](https://github.com/aroum)
+    - [3D Box](https://github.com/dragonish/Wox.Theme.3DBox) The launcher sits on the desktop as a 3D box with a dark front, a pale top, and a deep-blue side. [#4797](https://github.com/Wox-launcher/Wox/pull/4797) [@dragonish](https://github.com/dragonish)
+    - [Alien Spaceship](https://github.com/dragonish/Wox.Theme.AlienSpaceship) A deep-violet space scene with a UFO above the launcher and a small alien in the action menu. [#4800](https://github.com/Wox-launcher/Wox/pull/4800) [@dragonish](https://github.com/dragonish)
+
+## v2.5.2-beta.2 - 2026-12-09
+
+This beta fixes a crash on macOS when running sandboxed plugins.
+
+![Wox v2.5.2-beta.2 macOS Stability cover](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.2-beta.2-macos-fix.png)
+
+- Fix
+  - [`macOS`] Fix Wox crashing when running sandboxed plugins on macOS.
+
+## v2.5.2-beta.1 - 2026-12-09
+
+Wox now supports sandboxed plugins, so you can review what a plugin needs to access before you install it. You can also save useful results to the launcher homepage and see which plugins are using memory or CPU.
+
+![Wox v2.5.2-beta.1 Sandboxed Plugins cover with an illustrated permission prompt](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.2-beta.1-sandboxed-plugins.png)
+
+- Add
+  - [`Sandboxed Plugins`] Install WebAssembly plugins that start with no direct access to your files or network. Review required permissions, choose which optional permissions to grant, and manage file and website access in Settings.
+  - [`Plugin Processes`] Existing Node.js and Python plugins can now start on demand and stop when idle. Turn on **Background running** in a plugin’s settings to keep it running. In **Plugin Processes**, see which plugins are running, check their memory and CPU use, and stop or restart them individually.
+  - [`Homepage`] Use **Add to homepage** to keep supported results alongside frequently used items. Open them from the empty search box, and see updated information for results that support live refresh.
+  - [`Action Panel`] Use actions from installed plugins directly on matching results from other plugins. For example, run a saved Shell command from a file result.
+  - [`Holiday Decorations`] Show seasonal decorations along the top of the launcher during holidays, starting with Winter Snowfall featuring falling snow and growing icicles. Enabled by default; you can turn it off in **Settings > UI > Holiday decorations**.
+
+- Improve
+  - [`Launcher`] Choose your own keys for navigating results and actions, and customize or clear the shortcut that shows and hides the preview pane. [#4804](https://github.com/Wox-launcher/Wox/issues/4804)
+  - [`Plugin`] Turn on automatic updates for sandboxed plugins when an update needs no new permissions. Search stays more responsive when you type quickly, and plugin-defined trigger keywords keep working after a plugin goes idle.
+  - [`Language`] Support Arabic as a downloadable language in Settings. [#4783](https://github.com/Wox-launcher/Wox/pull/4783) [@moamen-ui](https://github.com/moamen-ui)
+  - [`AI`] Use the Antigravity CLI (`agy`) as an AI provider in Wox. [#4789](https://github.com/Wox-launcher/Wox/pull/4789) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+  - [`Clipboard`] Fetch website details only when a copied link is visible in the preview pane. Turn off **Website previews** to see only the copied text.
+  - [`Converter`] Use common currency names in conversions, such as `10k yen to eur` and `10 cad to yuan`. [#4805](https://github.com/Wox-launcher/Wox/issues/4805)
+  - [`Media Player`] Control audio from supported plugins through Media Player, and choose whether the now-playing icon appears in global search.
+  - [`Notes`] Notes moves to a separate plugin. Wox carries over existing note attachments for use with it.
+  - [`Performance`] Reduce memory use during screenshot capture, clipboard image handling, and text recognition on macOS.
+  - [`Hotkey`] Use a standalone Delete hold shortcut on KDE Wayland while keeping a normal tap for Delete.
+
+- Fix
+  - [`File Search`] Show the correct Windows icons for common file types, preserve icons embedded in individual files, and rebuild the Windows fast index if it can no longer read file changes. [#4766](https://github.com/Wox-launcher/Wox/pull/4766) [#4803](https://github.com/Wox-launcher/Wox/pull/4803) [#4802](https://github.com/Wox-launcher/Wox/pull/4802) [@THUzxj](https://github.com/THUzxj) [@qianlifeng](https://github.com/qianlifeng) [@yiumanlenong](https://github.com/yiumanlenong)
+  - [`Paste`] Deliver pasted text to the previously active window more reliably from Clipboard and AI commands.
+  - [`Screenshot`] Show the reason a screenshot failed when the system provides an error.
+  - [`Privacy`] Keep the running Wox session working when you open Wox again in Privacy Mode.
+  - [`macOS`] Open `wox://` links in the running app when launched from macOS.
+  - [`Linux`] Run the AppImage on distributions without `libfuse2` installed. [#4735](https://github.com/Wox-launcher/Wox/issues/4735)
+
+- Store
+  - Plugin
+    - [Desearch](https://github.com/Desearch-ai/desearch-wox) Search the web and open ranked sources with matching passages. [#4786](https://github.com/Wox-launcher/Wox/pull/4786) [@Desearch-ai](https://github.com/Desearch-ai) [@Chkhikvadze](https://github.com/Chkhikvadze)
+    - [1Password](https://github.com/Autumn-Whisper/Wox.Plugin.1Password) Search 1Password vaults and securely copy passwords, usernames, and 2FA codes via 1Password CLI. [#4791](https://github.com/Wox-launcher/Wox/pull/4791) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+    - [Antigravity](https://github.com/Autumn-Whisper/Wox.Plugin.Antigravity) Search Antigravity conversations, monitor active agents, and open workspaces, artifacts, skills, and plugins. [#4792](https://github.com/Wox-launcher/Wox/pull/4792) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+    - [Giky Quote Planner](https://github.com/shisan12323/giky-quote-planner-wox) Estimate complete media outputs from a recorded USD quote and a budget reserve. [#4795](https://github.com/Wox-launcher/Wox/pull/4795) [@shisan12323](https://github.com/shisan12323)
+    - [ZCode](https://github.com/Autumn-Whisper/Wox.Plugin.ZCode) Search ZCode projects, tasks, unread and handoff items, scheduled automations, and remote hosts. [#4796](https://github.com/Wox-launcher/Wox/pull/4796) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+  - Theme
+    - [Brightest Star in the Night Sky](https://github.com/dragonish/Wox.Theme.BrightestStar) Deep-blue night with a star-shaped tab, sea below, and a golden door for the action menu. [#4782](https://github.com/Wox-launcher/Wox/pull/4782) [@dragonish](https://github.com/dragonish)
+    - [Rainy Day](https://github.com/dragonish/Wox.Theme.RainyDay) A gray sky with raindrops and puddle ripples, a yellow umbrella for the selected row, and a rainy window for the action menu. [#4784](https://github.com/Wox-launcher/Wox/pull/4784) [@dragonish](https://github.com/dragonish)
+    - [Gruvbox Dark](https://github.com/aroum/wox-theme-gruvbox) Warm charcoal, cream text, and gold selection accents. An unofficial Gruvbox port. [#4788](https://github.com/Wox-launcher/Wox/pull/4788) [@aroum](https://github.com/aroum)
+    - [Gruvbox Light](https://github.com/aroum/wox-theme-gruvbox) Warm parchment, charcoal text, and burnt-orange selection accents. An unofficial Gruvbox port. [#4788](https://github.com/Wox-launcher/Wox/pull/4788) [@aroum](https://github.com/aroum)
+    - [3D Box](https://github.com/dragonish/Wox.Theme.3DBox) The launcher sits on the desktop as a 3D box with a dark front, a pale top, and a deep-blue side. [#4797](https://github.com/Wox-launcher/Wox/pull/4797) [@dragonish](https://github.com/dragonish)
+    - [Alien Spaceship](https://github.com/dragonish/Wox.Theme.AlienSpaceship) A deep-violet space scene with a UFO above the launcher and a small alien in the action menu. [#4800](https://github.com/Wox-launcher/Wox/pull/4800) [@dragonish](https://github.com/dragonish)
+
+## v2.5.1 - 2026-12-03
+
+Wox feels faster, uses less memory, and comes as a smaller download. You can also paste images right into the search box, download languages including Spanish on demand, run saved Shell commands on selected files, and check live speed and health in Wox Doctor.
+
+![Wox v2.5.1 Faster & Lighter cover with a Wox Doctor performance preview](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.1-performance.png)
+
+- Improve
+  - [`Performance`] Open Wox faster on Windows, use less memory while typing, taking screenshots, and capturing clipboard images, and download a significantly smaller app.
+  - [`Reliability`] Keep searches responsive when a plugin is slow or stuck, with a warning that links straight to Wox Doctor if a plugin is paused. Backups, data recovery, plugin updates, and recovery after waking from sleep are also more reliable.
+  - [`Wox Doctor`] Combine memory tracking into Wox Doctor, check live launcher and plugin speed with `doctor perf`, show toolbar reminders for unresolved health checks with per-check mute controls, clarify macOS permission steps, and export shareable diagnostic reports.
+  - [`Privacy`] Keep personal queries, file paths, and clipboard content out of logs and public feedback bundles, tighten local log retention and file permissions, and keep raw crash dumps separate from public reports. [#4769](https://github.com/Wox-launcher/Wox/issues/4769)
+  - [`Cloud Sync`] Keep conflicting edits safe instead of silently overwriting them, and optionally sync hotkeys across Windows, macOS, and Linux.
+  - [`Language`] Add Spanish support and download languages other than English and Simplified Chinese on demand, with offline caching and manual refresh in Settings. [#4720](https://github.com/Wox-launcher/Wox/issues/4720)
+  - [`Launcher`] Paste copied images or image files directly into the search box to act on them with supported plugins, shorten long file paths in the middle so trailing folders stay visible, show a path tag in file and folder previews, and reveal truncated titles or subtitles on hover. [#4756](https://github.com/Wox-launcher/Wox/issues/4756) [#4775](https://github.com/Wox-launcher/Wox/issues/4775)
+  - [`Query`] Clear all active filters with one button, and easily update or remove saved default filters.
+  - [`File Search`] Speed up indexed searches and recent files on Windows, stop idle background CPU usage in the Windows file index service, and offer a "Search more" option when global file results are capped.
+  - [`Shell`] Run saved Shell commands directly on selected files or text and in the active file manager folder, with newly added commands enabled by default. [#4772](https://github.com/Wox-launcher/Wox/issues/4772)
+  - [`Clipboard`] Send text and images from clipboard history directly with LocalSend when the LocalSend plugin is installed.
+  - [`Browser Bookmark`] Search Safari bookmarks on macOS.
+  - [`Settings`] Add a Large (120%) interface size, close Settings with Escape when no dialog or field is active, and open localized guides from built-in plugin settings. [#4715](https://github.com/Wox-launcher/Wox/issues/4715) [#4736](https://github.com/Wox-launcher/Wox/issues/4736) [#4737](https://github.com/Wox-launcher/Wox/issues/4737)
+  - [`AI Chat`] Configure how many tool calls a message can run, and notify you when the limit is reached while keeping your conversation ready to continue. [#4729](https://github.com/Wox-launcher/Wox/issues/4729)
+  - [`Folder`] Press Ctrl+Enter (Cmd+Enter on macOS) to open a file's containing folder directly. [#4749](https://github.com/Wox-launcher/Wox/issues/4749)
+  - [`Plugin`] Sort `wpm install` and `wpm update` results by downloads, stars, name, or recent updates with a shortcut, keep your place in the list after installing or removing a plugin, and copy a ready-to-use AI prompt with `wpm create`.
+  - [`Hotkey`] Use numpad number keys in shortcuts separately from top-row numbers across Windows, macOS, and Linux. [#4716](https://github.com/Wox-launcher/Wox/issues/4716)
+  - [`Linux`] Support selection queries on KDE Wayland, and recognize Homebrew-installed AppImages so updates stay managed by Homebrew. [#4735](https://github.com/Wox-launcher/Wox/issues/4735)
+  - [`Install`] Install Wox with a single command on Windows, macOS, and Linux. [#4734](https://github.com/Wox-launcher/Wox/issues/4734)
+
+- Fix
+  - [`File Search`] Honor ignore rules in Windows Fast Index without rescanning the disk when rules change. [#4759](https://github.com/Wox-launcher/Wox/issues/4759)
+  - [`Quick Jump`] Fix macOS file dialogs stalling and keep focus intact when clicking the Quick Jump hint. [#4761](https://github.com/Wox-launcher/Wox/issues/4761)
+  - [`Launcher`] Stop triggering background selection capture when opening Wox normally, keep keyboard focus working on macOS when a password field is active, prevent Escape from closing Wox while composing with an IME, align search text selection and cursor cleanly, and prevent stray scrollbars or result jitter. [#4710](https://github.com/Wox-launcher/Wox/issues/4710) [#4743](https://github.com/Wox-launcher/Wox/issues/4743)
+  - [`Hotkey`] Retry registering your main shortcut when re-recording it after clearing a conflict, and clarify shortcut conflict guidance during first-run setup. [#4764](https://github.com/Wox-launcher/Wox/issues/4764)
+  - [`Clipboard`] Stop repeated permission prompts on KDE Wayland, wait for the target window to regain focus before pasting, and prevent copied images on Linux X11 from being read as text. [#4714](https://github.com/Wox-launcher/Wox/issues/4714) [#4745](https://github.com/Wox-launcher/Wox/issues/4745)
+  - [`Screenshot`] Prevent crashes when capturing closed or restricted windows on Windows, reduce frame drops in Windows recordings, keep recording controls visible in fullscreen captures, and quiet unnecessary capture-success notifications. [#4771](https://github.com/Wox-launcher/Wox/issues/4771)
+  - [`OCR`] Run Windows system OCR directly without invoking PowerShell, so security policies that block PowerShell no longer break OCR. [#4721](https://github.com/Wox-launcher/Wox/issues/4721)
+  - [`Browser Bookmark`] Restore Linux bookmark indexing for Flatpak and Firefox profiles, and keep Chromium bookmark titles from being replaced by folder names. [#4712](https://github.com/Wox-launcher/Wox/issues/4712) [#4754](https://github.com/Wox-launcher/Wox/issues/4754)
+  - [`App`] Prevent unrelated matches for Windows Settings pages and UWP apps. [#4728](https://github.com/Wox-launcher/Wox/issues/4728)
+  - [`AI Chat`] Fix streaming replies stalling on keep-alive connections. [#4709](https://github.com/Wox-launcher/Wox/pull/4709) [@dragonish](https://github.com/dragonish)
+  - [`Notes`] Restore typing after minimizing Notes on Windows, and keep the sidebar toggle clear of macOS window buttons. [#4746](https://github.com/Wox-launcher/Wox/issues/4746)
+  - [`Settings`] Fix clipped text in Settings, dropdowns, plugin or theme lists, and long theme names in theme details. [#4715](https://github.com/Wox-launcher/Wox/issues/4715) [#4751](https://github.com/Wox-launcher/Wox/issues/4751)
+  - [`Linux`] Render sharper text on Linux, fix KDE multi-monitor placement and screenshots, preserve toolbar height during window resizes, and stop Wox Doctor from showing a false Wayland shortcut warning after updates when shortcuts are already active. [#4711](https://github.com/Wox-launcher/Wox/issues/4711) [#4713](https://github.com/Wox-launcher/Wox/issues/4713)
+  - [`Windows`] Pick up Windows `PATH` changes without restarting Wox, and prevent locked window hook files from blocking startup. [#4741](https://github.com/Wox-launcher/Wox/issues/4741) [#4774](https://github.com/Wox-launcher/Wox/issues/4774)
+
+- Store
+  - Plugin
+    - [Weather (China)](https://gist.github.com/nanhaiya/7c624486991cdc91954c37e8af2c20d0) Current weather and a 7-day forecast for Chinese cities from the itab weather API. [#4708](https://github.com/Wox-launcher/Wox/pull/4708) [@nanhaiya](https://github.com/nanhaiya)
+    - [Dictionary](https://github.com/skulltrail/Wox.Plugin.Dictionary) Look up word definitions directly in Wox. [#4724](https://github.com/Wox-launcher/Wox/pull/4724) [@skulltrail](https://github.com/skulltrail)
+    - [Stickies](https://github.com/dragonish/Wox.Plugin.Stickies) Create, browse, search and manage Stickies notes from Wox. [#4730](https://github.com/Wox-launcher/Wox/pull/4730) [@dragonish](https://github.com/dragonish)
+    - [portkill](https://gist.github.com/raphaelabl/38f5c43e8ebb4ea108c3bac3b142f1eb) Find processes listening on TCP/UDP ports and kill them after confirmation [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Docker](https://gist.github.com/raphaelabl/37ee78251e9505523f1065235e2f0edd) Manage Docker containers, images, compose projects, volumes and networks, and start common dev services (Postgres, Keycloak, Redis, …) in one step [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Projects](https://gist.github.com/raphaelabl/95d1871d1f5a147f99ea9651ccbecb06) Keep code projects in one folder: open them in the right IDE, start/end work sessions, archive and restore them, or store them on GitHub and clone them back [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Docs](https://gist.github.com/raphaelabl/2327085e7fd421bbef328d1f34e35b55) Personal Markdown docs: create, search, quick-edit in Wox, open in Obsidian or VS Code, and hand them to Claude Code [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Zen Browser](https://github.com/Autumn-Whisper/Wox.Plugin.Zen) Search Zen Browser Spaces, Essentials, Pinned Tabs, Folders, Open Tabs, Bookmarks, and History [#4780](https://github.com/Wox-launcher/Wox/pull/4780) [@Autumn-Whisper](https://github.com/Autumn-Whisper)
+  - Theme
+    - [8-Bit Night](https://github.com/Wox-launcher/Wox.Theme.8bit) A navy pixel-art launcher with stepped frames and ice-blue, mint, and gold accents. [@Wox-launcher](https://github.com/Wox-launcher)
+    - [Pink Romance](https://github.com/dragonish/Wox.Theme.PinkRomance) A dreamy pink romance of rose petals and soft light, around a blush workspace with a rose toolbar and deep rose selection. [#4719](https://github.com/Wox-launcher/Wox/pull/4719) [@dragonish](https://github.com/dragonish)
+    - [Retro Terminal](https://github.com/dragonish/Wox.Theme.RetroTerminal) Retro terminal green on black: monospace type, cyan links, and a stepped pixel frame with a >█ tab. [#4726](https://github.com/Wox-launcher/Wox/pull/4726) [@dragonish](https://github.com/dragonish)
+    - [Tokyo Night](https://gist.github.com/dragonish/f097c25e33c793b0fe10d923025436fb) A clean Wox port of the Tokyo Night palette: deep blue-black background, soft blue-white text, blue-gray selection with a purple indicator. Unofficial port, not affiliated with the original authors. [#4731](https://github.com/Wox-launcher/Wox/pull/4731) [@dragonish](https://github.com/dragonish)
+    - [Tokyo Night Light](https://gist.github.com/dragonish/8724090b5bbbdad6383644afb8e44305) A clean Wox port of the Tokyo Night Light palette: soft gray background, dark blue-gray text, light gray selection with a purple indicator. Unofficial port, not affiliated with the original authors. [#4731](https://github.com/Wox-launcher/Wox/pull/4731) [@dragonish](https://github.com/dragonish)
+    - [Joy-Con](https://github.com/dragonish/Wox.Theme.SwitchJoyCon) Charcoal tablet frame with neon blue on the left and neon red on the right: white text, yellow-green links and selection. [#4768](https://github.com/Wox-launcher/Wox/pull/4768) [@dragonish](https://github.com/dragonish)
+    - [DualSense](https://github.com/dragonish/Wox.Theme.DualSense) DualSense in white: the four coloured face symbols inside the thin blue line, white shell, black selected row. [#4773](https://github.com/Wox-launcher/Wox/pull/4773) [@dragonish](https://github.com/dragonish)
+    - [Xbox](https://github.com/dragonish/Wox.Theme.Xbox) Xbox Series style: black background, white text, Xbox green accents, and a near-square frame with a green top bar. [#4779](https://github.com/Wox-launcher/Wox/pull/4779) [@dragonish](https://github.com/dragonish)
+
+## v2.5.1-beta.1 - 2026-11-28
+
+Wox feels faster, uses less memory, and comes as a smaller download. You can also paste images right into the search box, download languages including Spanish on demand, and check live speed and health in Wox Doctor.
+
+![Wox v2.5.1-beta.1 Faster & Lighter cover with a Wox Doctor performance preview](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.1-beta.1-performance.png)
+
+- Improve
+  - [`Performance`] Open Wox faster on Windows, use less memory while typing and taking screenshots, and download a significantly smaller app.
+  - [`Reliability`] Keep searches responsive when a plugin is slow or stuck, with a warning that links straight to Wox Doctor if a plugin is paused. Backups, data recovery, plugin updates, and recovery after waking from sleep are also more reliable.
+  - [`Wox Doctor`] Combine memory tracking into Wox Doctor, check live launcher and plugin speed with `doctor perf`, and export shareable diagnostic reports.
+  - [`Cloud Sync`] Keep conflicting edits safe instead of silently overwriting them, and optionally sync hotkeys across Windows, macOS, and Linux.
+  - [`Language`] Add Spanish support and download languages other than English and Simplified Chinese on demand, with offline caching and manual refresh in Settings. [#4720](https://github.com/Wox-launcher/Wox/issues/4720)
+  - [`Launcher`] Paste copied images or image files directly into the search box to act on them with supported plugins. [#4756](https://github.com/Wox-launcher/Wox/issues/4756)
+  - [`Query`] Clear all active filters with one button, and easily update or remove saved default filters.
+  - [`File Search`] Speed up indexed searches and recent files on Windows, stop idle background CPU usage in the Windows file index service, and offer a "Search more" option when global file results are capped.
+  - [`Clipboard`] Send text and images from clipboard history directly with LocalSend when the LocalSend plugin is installed.
+  - [`Browser Bookmark`] Search Safari bookmarks on macOS.
+  - [`Settings`] Add a Large (120%) interface size, close Settings with Escape when no dialog or field is active, and open localized guides from built-in plugin settings. [#4715](https://github.com/Wox-launcher/Wox/issues/4715) [#4736](https://github.com/Wox-launcher/Wox/issues/4736) [#4737](https://github.com/Wox-launcher/Wox/issues/4737)
+  - [`AI Chat`] Configure how many tool calls a message can run, and notify you when the limit is reached while keeping your conversation ready to continue. [#4729](https://github.com/Wox-launcher/Wox/issues/4729)
+  - [`Folder`] Press Ctrl+Enter (Cmd+Enter on macOS) to open a file's containing folder directly. [#4749](https://github.com/Wox-launcher/Wox/issues/4749)
+  - [`Plugin`] Sort `wpm install` and `wpm update` results by downloads, stars, name, or recent updates with a shortcut, keep your place in the list after installing or removing a plugin, and copy a ready-to-use AI prompt with `wpm create`.
+  - [`Hotkey`] Use numpad number keys in shortcuts separately from top-row numbers across Windows, macOS, and Linux. [#4716](https://github.com/Wox-launcher/Wox/issues/4716)
+  - [`Linux`] Support selection queries on KDE Wayland, and recognize Homebrew-installed AppImages so updates stay managed by Homebrew. [#4735](https://github.com/Wox-launcher/Wox/issues/4735)
+  - [`Install`] Install Wox with a single command on Windows, macOS, and Linux. [#4734](https://github.com/Wox-launcher/Wox/issues/4734)
+
+- Fix
+  - [`File Search`] Honor ignore rules in Windows Fast Index without rescanning the disk when rules change. [#4759](https://github.com/Wox-launcher/Wox/issues/4759)
+  - [`Quick Jump`] Fix macOS file dialogs stalling and keep focus intact when clicking the Quick Jump hint. [#4761](https://github.com/Wox-launcher/Wox/issues/4761)
+  - [`Launcher`] Keep keyboard focus working on macOS when a password field is active, prevent Escape from closing Wox while composing with an IME, align search text selection and cursor cleanly, and prevent stray scrollbars or result jitter. [#4710](https://github.com/Wox-launcher/Wox/issues/4710) [#4743](https://github.com/Wox-launcher/Wox/issues/4743)
+  - [`Clipboard`] Stop repeated permission prompts on KDE Wayland and wait for the target window to regain focus before pasting. [#4714](https://github.com/Wox-launcher/Wox/issues/4714) [#4745](https://github.com/Wox-launcher/Wox/issues/4745)
+  - [`Screenshot`] Reduce frame drops in Windows recordings, keep recording controls visible in fullscreen captures, and quiet unnecessary capture-success notifications.
+  - [`OCR`] Run Windows system OCR directly without invoking PowerShell, so security policies that block PowerShell no longer break OCR. [#4721](https://github.com/Wox-launcher/Wox/issues/4721)
+  - [`Browser Bookmark`] Restore Linux bookmark indexing for Flatpak and Firefox profiles, and keep Chromium bookmark titles from being replaced by folder names. [#4712](https://github.com/Wox-launcher/Wox/issues/4712) [#4754](https://github.com/Wox-launcher/Wox/issues/4754)
+  - [`App`] Prevent unrelated matches for Windows Settings pages and UWP apps. [#4728](https://github.com/Wox-launcher/Wox/issues/4728)
+  - [`AI Chat`] Fix streaming replies stalling on keep-alive connections. [#4709](https://github.com/Wox-launcher/Wox/pull/4709) [@dragonish](https://github.com/dragonish)
+  - [`Notes`] Restore typing after minimizing Notes on Windows, and keep the sidebar toggle clear of macOS window buttons. [#4746](https://github.com/Wox-launcher/Wox/issues/4746)
+  - [`Settings`] Fix clipped text in Settings, dropdowns, and plugin or theme lists. [#4715](https://github.com/Wox-launcher/Wox/issues/4715) [#4751](https://github.com/Wox-launcher/Wox/issues/4751)
+  - [`Linux`] Render sharper text on Linux, fix KDE multi-monitor placement and screenshots, and preserve toolbar height during window resizes. [#4711](https://github.com/Wox-launcher/Wox/issues/4711) [#4713](https://github.com/Wox-launcher/Wox/issues/4713)
+  - [`Windows`] Prevent locked window hook files from blocking Wox startup. [#4741](https://github.com/Wox-launcher/Wox/issues/4741)
+
+- Store
+  - Plugin
+    - [Weather (China)](https://gist.github.com/nanhaiya/7c624486991cdc91954c37e8af2c20d0) Current weather and a 7-day forecast for Chinese cities from the itab weather API. [#4708](https://github.com/Wox-launcher/Wox/pull/4708) [@nanhaiya](https://github.com/nanhaiya)
+    - [Dictionary](https://github.com/skulltrail/Wox.Plugin.Dictionary) Look up word definitions directly in Wox. [#4724](https://github.com/Wox-launcher/Wox/pull/4724) [@skulltrail](https://github.com/skulltrail)
+    - [Stickies](https://github.com/dragonish/Wox.Plugin.Stickies) Create, browse, search and manage Stickies notes from Wox. [#4730](https://github.com/Wox-launcher/Wox/pull/4730) [@dragonish](https://github.com/dragonish)
+    - [portkill](https://gist.github.com/raphaelabl/38f5c43e8ebb4ea108c3bac3b142f1eb) Find processes listening on TCP/UDP ports and kill them after confirmation [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Docker](https://gist.github.com/raphaelabl/37ee78251e9505523f1065235e2f0edd) Manage Docker containers, images, compose projects, volumes and networks, and start common dev services (Postgres, Keycloak, Redis, …) in one step [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Projects](https://gist.github.com/raphaelabl/95d1871d1f5a147f99ea9651ccbecb06) Keep code projects in one folder: open them in the right IDE, start/end work sessions, archive and restore them, or store them on GitHub and clone them back [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+    - [Docs](https://gist.github.com/raphaelabl/2327085e7fd421bbef328d1f34e35b55) Personal Markdown docs: create, search, quick-edit in Wox, open in Obsidian or VS Code, and hand them to Claude Code [#4760](https://github.com/Wox-launcher/Wox/pull/4760) [@raphaelabl](https://github.com/raphaelabl)
+  - Theme
+    - [8-Bit Night](https://github.com/Wox-launcher/Wox.Theme.8bit) A navy pixel-art launcher with stepped frames and ice-blue, mint, and gold accents. [@Wox-launcher](https://github.com/Wox-launcher)
+    - [Pink Romance](https://github.com/dragonish/Wox.Theme.PinkRomance) A dreamy pink romance of rose petals and soft light, around a blush workspace with a rose toolbar and deep rose selection. [#4719](https://github.com/Wox-launcher/Wox/pull/4719) [@dragonish](https://github.com/dragonish)
+    - [Retro Terminal](https://github.com/dragonish/Wox.Theme.RetroTerminal) Retro terminal green on black: monospace type, cyan links, and a stepped pixel frame with a >█ tab. [#4726](https://github.com/Wox-launcher/Wox/pull/4726) [@dragonish](https://github.com/dragonish)
+    - [Tokyo Night](https://gist.github.com/dragonish/f097c25e33c793b0fe10d923025436fb) A clean Wox port of the Tokyo Night palette: deep blue-black background, soft blue-white text, blue-gray selection with a purple indicator. Unofficial port, not affiliated with the original authors. [#4731](https://github.com/Wox-launcher/Wox/pull/4731) [@dragonish](https://github.com/dragonish)
+    - [Tokyo Night Light](https://gist.github.com/dragonish/8724090b5bbbdad6383644afb8e44305) A clean Wox port of the Tokyo Night Light palette: soft gray background, dark blue-gray text, light gray selection with a purple indicator. Unofficial port, not affiliated with the original authors. [#4731](https://github.com/Wox-launcher/Wox/pull/4731) [@dragonish](https://github.com/dragonish)
+
+## v2.5.0 - 2026-11-09
+
+Plugins can now open native windows and let you interact directly with search previews. Timer and Dictation are now standalone plugins you can install from the Wox Store as needed. We explain the move in [Keeping Wox Simple](https://www.woxlauncher.com/blog/a-smaller-core-with-plugins.html).
+
+![Wox v2.5.0 Native UI for Plugins cover with an illustrated chart preview](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.5.0-woxview.png)
+
+- Add
+  - [`WoxView`] Fill out forms, change options, and explore live charts in plugins that use WoxView, either in a separate window or right from a search result.
+  - [`Snippets`] Save and search text you use often. Copy a snippet from Wox or set it to expand when you type a keyword. Snippets can insert values such as today's date or the current clipboard text. [#4702](https://github.com/Wox-launcher/Wox/issues/4702)
+
+- Improve
+  - [`Timer` and `Dictation`] Install either plugin from the Wox Store when you need it. Wox carries over your existing plugin settings when you upgrade.
+  - [`Screenshot`] Highlight parts of a screenshot and edit the strokes later. Choose a preset aspect ratio and keep it locked as you resize the capture area. [#4704](https://github.com/Wox-launcher/Wox/issues/4704)
+  - [`AI Chat`] Connect to local models through LM Studio and see an indicator while waiting for a reply. [#4692](https://github.com/Wox-launcher/Wox/issues/4692)
+  - [`Quick Jump`] Type to search in Directory Opus, with the search box appearing next to the active pane. [#4688](https://github.com/Wox-launcher/Wox/pull/4688) [@momadacoding](https://github.com/momadacoding)
+  - [`Converter`] Convert Unix timestamps to your local date and time with `to datetime` or `to dt`. [#4685](https://github.com/Wox-launcher/Wox/issues/4685)
+  - [`Hotkey`] Use Insert or Delete as a shortcut on its own, and trigger shortcuts by holding supported keys on Windows, macOS, and Hyprland.
+  - [`Query`] Search within filter options and save default selections for each plugin command.
+  - [`Plugin`] See installation and update progress in the toolbar, and take action directly from plugin notifications.
+  - [`Plugin Store`] See download and star counts, and sort by downloads, stars, name, or recent updates.
+
+- Fix
+  - [`Clipboard`] Read the latest clipboard contents on Wayland and preserve text without appending a newline.
+  - [`Notes`] Preserve blank lines when switching between Markdown and preview, and keep headings from being clipped.
+  - [`Settings`] Keep the active field focused and preserve its selection when plugin settings refresh after saving.
+  - [`Quick Jump`] Keep File Explorer context menu shortcuts working when type-to-search is enabled. [#4698](https://github.com/Wox-launcher/Wox/pull/4698) [@yiumanlenong](https://github.com/yiumanlenong)
+
+- Store
+  - Plugin
+    - [Timer](https://github.com/Wox-launcher/Wox.Plugin.Timer) Create and manage countdown timers [@Wox-launcher](https://github.com/Wox-launcher)
+    - [Dictation](https://github.com/Wox-launcher/Wox.Plugin.Dictation) Offline speech recognition with AI refinement and custom actions. [@Wox-launcher](https://github.com/Wox-launcher)
+    - [MultiTranslate for Wox](https://github.com/designstudio/MultiTranslate-for-Wox) Multi-provider translation for Wox. Google, Microsoft, DeepL and more. UI follows the Wox language automatically. [#4694](https://github.com/Wox-launcher/Wox/pull/4694) [@designstudio](https://github.com/designstudio)
+    - [SiYuan](https://gist.github.com/hsopex/64693eab1cf4e4e62fa200faae087976) Search SiYuan notes and quickly create flash notes [#4699](https://github.com/Wox-launcher/Wox/pull/4699) [@hsopex](https://github.com/hsopex)
+    - [JetBrains Projects](https://github.com/tomsquest/Wox.Plugin.JetBrainsProjects) Search the recent projects of your JetBrains IDEs and open them [#4701](https://github.com/Wox-launcher/Wox/pull/4701) [@tomsquest](https://github.com/tomsquest)
+    - [Radio](https://github.com/qianlifeng/Wox.Plugin.Radio) Play internet radio in Wox [@qianlifeng](https://github.com/qianlifeng)
+
+## v2.4.9 - 2026-10-31
+
+Import Raycast settings and plugins into Wox, and organize AI Chat conversations into projects. Wox also offers improved Omarchy support, including an Omarchy Auto theme that follows your desktop theme.
+
+
+![Wox v2.4.9: Raycast import and Omarchy support](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/changelog-v2.4.9.png)
+
+- Add
+  - [`Raycast`] Import a Raycast export during setup to bring over supported settings, shortcuts, notes, clipboard history, and other data. You can also import compatible locally installed extensions and use their commands in Wox.
+  - [`Omarchy`] Automatically follow the current desktop theme and search Omarchy menu commands in Wox. For details, see [the Omarchy guide](https://www.woxlauncher.com/blog/wox-launcher-loves-omarchy.html).
+
+- Improve
+  - [`Notes`] Organize and pin notes in the sidebar, search your notes, and find text within an open note.
+  - [`AI Chat`] Search conversation history, test provider connections in Settings, and organize conversations into projects.
+  - [`Linux`] On Hyprland, bring a running app's window forward, including on another workspace, and select windows for screenshots. App results can show CPU and memory usage. On Omarchy, use selected text in searches.
+  - [`Web Search`] Open saved websites and searches directly inside Wox, with the option to keep pages running in the background. **Existing WebView sites move to Web Search.** Query hotkeys can open a preview without the results list. [#4659](https://github.com/Wox-launcher/Wox/issues/4659)
+  - [`Hotkey`] Choose Emacs or Vim-style keys to navigate results and the Action Panel, and customize the filter shortcut. [#4682](https://github.com/Wox-launcher/Wox/issues/4682)
+  - [`Screenshot`] Compress MP4 recordings and show progress while they are saved.
+  - [`Quick Jump`] Use Directory Opus as a source when switching a file dialog to an open folder. [#4670](https://github.com/Wox-launcher/Wox/pull/4670) [@momadacoding](https://github.com/momadacoding)
+  - [`Plugin`] Update installed plugins with `wpm update`.
+
+- Fix
+  - [`Clipboard`] Keep searches responsive with large histories, including histories with many images or long text.
+  - [`Query`] Rank close matches above scattered letters and keep unrelated past searches from pushing results up.
+  - [`Launcher`] Keep the launcher on the intended display when monitors use different scaling, and restore its position more reliably. [#4680](https://github.com/Wox-launcher/Wox/issues/4680)
+  - [`Screenshot`] Keep the editing toolbar on the active display, and exclude the recording border from Linux captures.
+  - [`Windows`] Restore Snap support for resizable Wox windows and fix freezes when hiding Wox with software rendering enabled. [#4637](https://github.com/Wox-launcher/Wox/issues/4637)
+  - [`Browser`] Fix links from Wox opening in the wrong default browser on Windows. [#4674](https://github.com/Wox-launcher/Wox/issues/4674)
+
+- Store
+  - Plugin
+    - [Asyntai AI Chatbot](https://asyntai.com/documentation/integrations/wox/) Read your website chats, leads and tickets, and ask your Asyntai AI chatbot, right from Wox. [#4672](https://github.com/Wox-launcher/Wox/pull/4672) [@asyntai](https://github.com/asyntai)
+    - [TOTP Codes](https://github.com/sqlwwx/Wox.Plugin.Totp) Query and copy TOTP codes, local storage, supports otpauth:// URIs [#4676](https://github.com/Wox-launcher/Wox/pull/4676) [@sqlwwx](https://github.com/sqlwwx)
+    - [Window Pin](https://gist.github.com/qianlifeng/03c57db33077eda40b352dc6aa67c039) Keep Windows applications above other windows [@qianlifeng](https://github.com/qianlifeng)
+  - Theme
+    - [Western Oil Painting](https://github.com/dragonish/Wox.Theme.WesternOilPainting) A Western oil-painting frame in sage, ochre and sky blue, around a warm-paper workspace with a pink query box, gold toolbar and deep burnt-sienna selection. [#4678](https://github.com/Wox-launcher/Wox/pull/4678) [@dragonish](https://github.com/dragonish)
+
+## v2.4.8 - 2026-10-25
+
+File searches are faster and use less memory. You can open a new app window with Ctrl/Cmd+Enter and choose where screenshots are saved.
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/filesearch.png)
+
+- Improve
+  - [`File Search`] Speed up filename and path searches and use less memory when preparing the file list. Improve pinyin matching, prefer shorter names when matches are equally good, and put Recycle Bin files last. Choose how many files appear in searches without the `f` keyword.
+  - [`App`] Support requesting a new app window with Ctrl/Cmd+Enter [#4657](https://github.com/Wox-launcher/Wox/issues/4657). On Windows, search and open Control Panel items and tasks. Keep the app list up to date with less scanning.
+  - [`Folder`] Support browsing with `cd` or your chosen Folder keyword, including when using Shift+Enter from File Search. Keep the preview collapsed until you open it.
+  - [`Screenshot`] Support saving captures to a folder of your choice, including a OneDrive folder. Existing screenshots move automatically and remain searchable during the move. On Windows, support recording with FFmpeg installed through Scoop without opening a console window.
+  - [`Preview`] Support live plugin previews that keep your scroll position, selected text, and animations as they update. Refresh their content when Wox reopens.
+  - [`Settings`] Support software rendering to work around graphics driver problems, with a Restart Wox button to apply the change. You can also search for the Restart Wox command [#4637](https://github.com/Wox-launcher/Wox/issues/4637).
+  - [`Feedback`] Support restarting in debug mode to collect more detail about crashes and freezes. A visible label shows when debug mode is on.
+  - [`Linux`] Improve responsiveness when typing and scrolling in Settings.
+
+- Fix
+  - [`File Search`] Fix missing or outdated results after file changes. On macOS, show recently modified files when the system's recent-file list is empty or unavailable.
+  - [`Quick Jump`] Keep files from the current folder above matches elsewhere.
+  - [`Query`] Keep fallback searches below ordinary matches, even when used frequently.
+  - [`App`] Fix missing Windows app icons and shortcuts losing their custom icons [#4665](https://github.com/Wox-launcher/Wox/issues/4665). On Linux, fix newly installed apps taking too long to appear when other launchers cannot be used.
+  - [`Plugin`] Fix Node.js plugins failing to start because of unrelated files in a parent folder. Show the actual startup error promptly instead of a long connection timeout [#4651](https://github.com/Wox-launcher/Wox/issues/4651).
+  - [`Settings`] Fix multi-select plugin settings losing earlier selections, plugin-provided settings not appearing, and live settings updates discarding edits or leaving buttons unresponsive. [#4644](https://github.com/Wox-launcher/Wox/pull/4644) [@stmluyuer](https://github.com/stmluyuer) [#4647](https://github.com/Wox-launcher/Wox/pull/4647) [@dragonish](https://github.com/dragonish)
+  - [`AI Chat`] Fix answers sometimes disappearing from the chat window on Windows while the launcher is hidden [#4646](https://github.com/Wox-launcher/Wox/issues/4646).
+  - [`Windows`] Fix freezes when hiding Wox with software rendering enabled [#4637](https://github.com/Wox-launcher/Wox/issues/4637). Fix blank windows, missing icons, and file pickers failing after prolonged use [#4639](https://github.com/Wox-launcher/Wox/issues/4639).
+
+- Store
+  - Plugin
+    - [PortGenerator](https://github.com/dragonish/Wox.Plugin.PortGenerator) Check port usage / Generate random ports. [#4635](https://github.com/Wox-launcher/Wox/pull/4635) [@dragonish](https://github.com/dragonish)
+    - [ASCII Art Generator](https://github.com/dragonish/Wox.Plugin.ASCIIArtGenerator) Generate ASCII art strings. [#4655](https://github.com/Wox-launcher/Wox/pull/4655) [@dragonish](https://github.com/dragonish)
+    - [Kaomoji](https://github.com/dragonish/Wox.Plugin.Kaomoji) Search and copy kaomoji. [#4662](https://github.com/Wox-launcher/Wox/pull/4662) [@dragonish](https://github.com/dragonish)
+  - Theme
+    - [Dracula](https://gist.github.com/dragonish/c6118868fc93e7519ef1d11b2a5b0248) A dark theme inspired by the Dracula palette: near-black background, soft-white text, purple selection and cyan accents. Unofficial, not affiliated with Dracula Theme. [#4640](https://github.com/Wox-launcher/Wox/pull/4640) [@dragonish](https://github.com/dragonish)
+    - [Five Shades of Ink](https://gist.github.com/dragonish/2cf9d018af5fd48991be9de497128d81) Rice-paper background with five grades of ink — scorched, dense, heavy, pale and clear — and a cinnabar seal accent. [#4641](https://github.com/Wox-launcher/Wox/pull/4641) [@dragonish](https://github.com/dragonish)
+    - [Dai](https://gist.github.com/dragonish/9278791e2a2e09ee4281f97a45545730) Deep blue-black Dai ink, moon-white text, mineral blue-green accents, and a cinnabar seal stroke. [#4642](https://github.com/Wox-launcher/Wox/pull/4642) [@dragonish](https://github.com/dragonish)
+
+## v2.4.7 - 2026-10-15
+
+This release brings offline mode, portable settings, and a way to import shortcuts, themes, and plugins from Flow Launcher on Windows.
+
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/import_from_flow_launcher.png)
+
+- Add
+  - [`Privacy`] Use offline mode to pause Wox's network features and all third-party plugins while keeping local search available.
+  - [`Portable Mode`] Create a `wox-user` folder beside the Wox executable. Wox will use it for your settings the next time it starts, so you can copy Wox and its settings to another location and keep your configuration.
+  - [`Flow Launcher`] On Windows, import hotkeys, query aliases, general settings, the current theme, and installed plugins during setup. Keep using familiar shortcuts and plugins.
+
+- Improve
+  - [`Screenshot`] Select a button or other part of a window under the pointer, and scroll to select a larger enclosing area. Drag the editing toolbar out of the way, paste captures sooner, and keep saved captures in your chosen user data folder.
+  - [`App`] Support uninstalling macOS apps by moving them to the Trash. Use less CPU when updating the app list, and show a cleaner app grid with better icons on Windows.
+  - [`File Search`] Include files in searches without requiring the `f` keyword.
+  - [`Converter`] Choose a default display currency, or use your system region, so currency calculations no longer need an explicit target currency. [#4619](https://github.com/Wox-launcher/Wox/pull/4619) [@mtsgsr](https://github.com/mtsgsr)
+  - [`Notes`] Preview a note, including its images, beside the results and see when it was last updated.
+  - [`Hotkey`] Open Settings with Ctrl/Cmd+, and close the current window or embedded web page with Ctrl/Cmd+W. From Notes or AI Chat, the settings shortcut opens that plugin's settings.
+  - [`Query`] Restore the selected result when undoing or redoing a query.
+  - [`Data`] Create a `wox-user` folder beside the executable to keep settings, plugins, themes, and other user data with that copy of Wox.
+  - [`Backup`] When automatic backups are enabled, back up once a day while Wox is running. Delete old backups from Settings, see backup progress, and avoid starting a second backup while one is running.
+  - [`Cloud Sync`] Reduce disk usage by cleaning up old sync history overnight.
+
+- Fix
+  - [`Query`] Keep pinned results above result groups and limit each pin to the query where it was saved. Keep results visible during a refresh, and show fallback searches without waiting for slow plugins.
+  - [`Clipboard`] Fix text and images copied from Wox missing from clipboard history [#4620](https://github.com/Wox-launcher/Wox/issues/4620).
+  - [`Plugin`] Fix Python plugins interfering with each other when they use the same entry file name [#4628](https://github.com/Wox-launcher/Wox/issues/4628).
+  - [`Backup`] Fix restoring backups while files are still in use, and keep restored data from being overwritten by older cloud data. Skip unreadable plugin files so they do not stop the entire backup.
+  - [`Notes`] Fix typing `- [ ] ` not creating a task. [#4618](https://github.com/Wox-launcher/Wox/pull/4618) [@lmgarret](https://github.com/lmgarret)
+  - [`Settings`] Save text fields when focus moves away, apply proxy changes when the proxy is turned off, and restore settings-window dragging on macOS.
+  - [`Theme`] Fix themes failing to load when they contain options from a different Wox version.
+  - [`Windows`] Fix memory staying in use after closing a web preview and hiding Wox.
+
+- Store
+  - Plugin
+    - [Wox.Plugin.Manasikāra](https://github.com/Archetype444/Wox.Plugin.Manasikara) Continuous focus and deep focus, three Pomodoro variants, meditation and countdown timers with configurable singing-bowl chimes and activity prompts. [#4621](https://github.com/Wox-launcher/Wox/pull/4621) [@Archetype444](https://github.com/Archetype444)
+    - [Nbnhhsh](https://github.com/dragonish/Wox.Plugin.Nbnhhsh) Look up the meanings of Chinese pinyin abbreviations. [#4624](https://github.com/Wox-launcher/Wox/pull/4624) [@dragonish](https://github.com/dragonish)
+    - [PowerToys](https://github.com/dragonish/Wox.Plugin.PowerToys) Allows the user to launch some PowerToys from Wox. [#4626](https://github.com/Wox-launcher/Wox/pull/4626) [@dragonish](https://github.com/dragonish)
+    - [QRCode](https://github.com/dragonish/Wox.Plugin.QRCode) Generate a QR Code / Screenshot to scan and recognize the QR Code. [#4630](https://github.com/Wox-launcher/Wox/pull/4630) [@dragonish](https://github.com/dragonish)
+
+## v2.4.6 - 2026-10-06
+
+This version mainly enhances the screenshot plugin, Folder plugin, and other bug fixes. We also fine-tuned the built-in theme styles of Wox. You can now also use `Ctrl/Cmd + P` to temporarily hide/show the preview panel.
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/guide/plugin_screenshot_show_background.png)
+
+- Improve
+  - [`Screenshot`] Capture a window or a free region, draw and write on it, and save a PNG or a short GIF, WebP, or MP4. Press Space to put the wallpaper behind the selection, and edit the capture again from history or the clipboard.
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/screenshot_window_capture.png)
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/screenshot_edit.png)
+  - [`Folder`] A folder listing starts with `..`, and Enter goes up. Shift+Enter browses a folder, or the folder that contains a file, inside Wox.
+  - [`Clipboard`] Show a copied link's title and image after you copy it again. On Hyprland, X11, and Plasma, copied text can show which app it came from. Favorites stay out of the normal list unless Show favorite by default is on, and `cb fav` ranks them by use [#4592](https://github.com/Wox-launcher/Wox/issues/4592).
+  - [`Converter`] Support 156 currencies, and tell Mbps apart from MBps.
+  - [`Calculator`] Accept digit separators in numbers, such as `1,000` or `1_000`.
+  - [`Preview`] Open a closed preview with Ctrl/Cmd+P, and show source files as colored code.
+  - [`Launcher`] Apply the interface size to chat, settings, and other windows [#4586](https://github.com/Wox-launcher/Wox/issues/4586). Choose which screen the launcher opens on [#4597](https://github.com/Wox-launcher/Wox/issues/4597). The toolbar keeps the main action.
+  - [`Hotkey`] Use the Windows key by itself as the launcher hotkey, and keep the Start menu closed [#4595](https://github.com/Wox-launcher/Wox/issues/4595).
+  - [`Theme`] Blur the launcher background where the desktop supports it, and adjust how frosted the toolbar looks.
+  - [`Cloud Sync`] Show Free or Pro on the sync status, how many changes are waiting, and the size of past syncs.
+  - [`AI Chat`] Select and copy an answer across paragraphs, lists, and code.
+  - [`Plugin`] Mask password fields, and let you keep a plugin's cache when uninstalling it.
+  - [`Feedback`] Restart with only built-in plugins to troubleshoot. A warning stays up until you start normally and bring the others back.
+
+- Fix
+  - [`Query`] Fix a search with no results keeping the spinner when a disabled plugin was still included [#4615](https://github.com/Wox-launcher/Wox/issues/4615). Trim blank lines from the start and end of a pasted query.
+  - [`AI Chat`] Fix a custom chat keyword being ignored when opening chat from a selection, a file, or history [#4611](https://github.com/Wox-launcher/Wox/issues/4611).
+  - [`App`] Fix the same Windows program appearing more than once as a shortcut and an executable [#4599](https://github.com/Wox-launcher/Wox/issues/4599).
+  - [`Screenshot`] Fix a pinned capture dropping behind other windows.
+  - [`Launcher`] Fix the start page closing after you remove an item, and recent results not returning after you clear a query opened from a hotkey or a link.
+  - [`Notes`] Fix a heading changing type when lines are inserted in preview, and a note image changing height after it scrolls away.
+  - [`Color`] Fix a searched color not being saved to history.
+  - [`Hotkey`] Fix Windows key shortcuts that Wox could not take over, while Win+L still locks the PC [#4604](https://github.com/Wox-launcher/Wox/issues/4604). On GNOME, leftover shortcuts no longer swallow keys after Wox registers them.
+  - [`Onboarding`] Fix first-run setup on macOS skipping the permission steps [#4603](https://github.com/Wox-launcher/Wox/issues/4603).
+  - [`Plugin`] Fix plugin actions that did nothing after a plugin reconnected [#4588](https://github.com/Wox-launcher/Wox/issues/4588). Fix plugin files extracting into the wrong folders on Windows, and the start page opening a plugin with `*` instead of its keyword.
+  - [`Icon`] Fix some app icons, such as Code - OSS, showing as solid black.
+
+- Store
+  - Plugin
+    - [Stock](https://gist.github.com/qianlifeng/a99f529ece21561ff7b73d872e72998c) Look up A-share, Hong Kong, and US quotes. [@qianlifeng](https://github.com/qianlifeng)
+    - [Stopwatch](https://github.com/lmgarret/wox-stopwatch-plugin) Stopwatch with laps, live in the launcher [@lmgarret](https://github.com/lmgarret)
+    - [Weather](https://gist.github.com/qianlifeng/25d66a91de168cb7e210f2cf756960c2) Current weather and the next few days from wttr.in. [@qianlifeng](https://github.com/qianlifeng)
+    - [Word Count](https://gist.github.com/qianlifeng/bf1b14e74b6cbecd6fcc8fc6ede94f7f) Count words and text statistics from a query or selection [@qianlifeng](https://github.com/qianlifeng)
+    - [Games](https://github.com/Wox-launcher/Wox.Plugin.Games) Search installed games from Steam, Epic, GOG, Ubisoft Connect, EA, Battle.net, Xbox, and itch.io. [@Wox-launcher](https://github.com/Wox-launcher)
+    - [IMDB](https://gist.github.com/qianlifeng/dc6511115bdde92b3976369c4b675ebe) Search TMDB movies and TV, with posters and ratings [@qianlifeng](https://github.com/qianlifeng)
+    - [Clash Verge](https://gist.github.com/qianlifeng/db55c71d2bef5359af515f309be4d23d) Show the local Clash Verge core and switch proxy nodes. [@qianlifeng](https://github.com/qianlifeng)
+
+## v2.4.5 - 2026-09-23
+
+This release lets you set a global hotkey or a search alias on any result.
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/result_hotkey_alias.png)
+
+
+- Improve
+  - [`Theme`] Add the `.wox-theme` theme format.
+  - [`Web Search`] Open a search result inside the launcher with Ctrl/Cmd+Enter [#4574](https://github.com/Wox-launcher/Wox/issues/4574).
+  - [`Launcher`] Open the About menu from the toolbar or Ctrl/Cmd+Shift+K.
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/about_panel.png)
+  - [`AI Chat`] Mention a plugin in the conversation with @.
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/ai_chat_ask_plugin.png)
+  - [`Shell`] Open the current command in the system terminal with Ctrl/Cmd+T.
+  - [`Hotkey`] Ignore launcher hotkeys in fullscreen [#4573](https://github.com/Wox-launcher/Wox/issues/4573), and register global shortcuts on COSMIC [#4576](https://github.com/Wox-launcher/Wox/issues/4576).
+  - [`Folder`] Preview a folder's contents, and copy its path or name.
+  - [`Screenshot`] Send a capture to AI Chat so you can quickly ask about or summarize the image.
+  - [`Clipboard`] Filter favorites with `cb fav`.
+  - [`Settings`] Give hotkeys their own settings page. Show a plugin's description, settings, and keywords on one page.
+  - [`App`] Copy an app's name. Use less memory after Wox hides.
+  - [`Preview`] Make HTML previews follow the launcher colors.
+  - [`Confetti`] Play confetti from another app with `wox://confetti`.
+
+- Fix
+  - [`Shell`] Fix command output that could not be selected or copied [#4581](https://github.com/Wox-launcher/Wox/issues/4581).
+  - [`App`] Fix an `.exe` ignore rule hiding shortcuts [#4580](https://github.com/Wox-launcher/Wox/issues/4580).
+  - [`Launcher`] Fix a dropped file being replaced by the recent list, and wrong placement with mixed display scaling [#4572](https://github.com/Wox-launcher/Wox/issues/4572).
+  - [`Query`] Fix `wox://` links opening an empty launcher.
+  - [`Clipboard`] Fix favorites missing from the start page.
+  - [`Settings`] Fix misplaced errors, clipped dropdown labels, and blank plugin paths.
+  - [`Hotkey`] Fix held shortcuts, Caps Lock query hotkeys, and accidental keys while recording.
+  - [`Selection`] Fix reading the selection while the shortcut is still held.
+  - [`Screenshot`] Fix Chinese, Japanese, and Korean text in saved screenshots turning into boxes.
+  - [`Cloud Sync`] Fix payment links opening the wrong page.
+  - [`Preview`] Fix icons whose links have no `.svg` ending.
+  - [`Attention`] Fix the unread count missing its icon.
+  - [`Linux`] Fix the first-run theme list stuck loading.
+
+- Store
+  - Plugin
+    - [Stremio Search](https://github.com/NubPlayz/Stremio.Search.Wox.Plugin) Fast local library search & catalog lookup for Stremio [@NubPlayz](https://github.com/NubPlayz)
+    - [JSON Formatter](https://gist.github.com/qianlifeng/0a8440a902dad5308dd3465e634a4428) Format, minify, and validate JSON from the query, selection, or a file [@qianlifeng](https://github.com/qianlifeng)
+    - [Random Data Generator](https://gist.github.com/qianlifeng/8299ba9cd0478ef75a22537b9ffd5353) Generate random numbers, UUIDs, passwords, emails, names, colors, and more. Add a count, e.g. random number 10 [@qianlifeng](https://github.com/qianlifeng)
+    - [YouTube](https://gist.github.com/qianlifeng/04a9609de66eaa582a473f5852450ede) Search YouTube videos and open them in the browser [@qianlifeng](https://github.com/qianlifeng)
+  - Theme
+    - [Knit](https://github.com/qianlifeng/Wox.Theme.Knit) A cozy blue-grey and cream knit frame for a quieter workspace. [@qianlifeng](https://github.com/qianlifeng)
+      ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/theme_knit.png)
+
+## v2.4.4 - 2026-09-16
+
+This release brings a new Jade system theme, and uses Liquid Glass on macOS 26. Settings keep their own look, so themes no longer change the Settings window.
+
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/theme_jade.png)
+
+
+- Improve
+  - [`Theme`] Support the Jade theme, use Liquid Glass on macOS 26+, and make theme previews match the live launcher. Themes can also customize window corners, toolbar colors, and frosted panels.
+  - [`Settings`] Keep Settings and first-run setup on their own look so your launcher theme does not change them, and let plugin catalog filters use one dropdown at a time
+  - [`Query`] Suggest command completions you can accept with Tab, undo a query change with Ctrl/Cmd+Z, and hide extra command hints in File Search, Clipboard, and Feedback
+  - [`Clipboard`] Paste history one item at a time with `cb paste`, favorite and rename images, show website icons on copied links, and open the folder that contains a copied file [See video](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/sequential_paste.mp4)
+  - [`Converter`] Understand more everyday calculator phrases, decode pasted Base64 or encode text, answer `now` / `now in` time questions, and handle playback speed, rounding, and lap times more reliably
+  ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/converter_now_in_JP.jpg)
+  - [`AI`] Support SiliconFlow as a chat provider
+  - [`AI Chat`] Paste or drop files and images into a conversation [#4566](https://github.com/Wox-launcher/Wox/issues/4566), open model and skill lists faster, close a popped-out chat window with Escape, and make streaming replies feel smoother
+  - [`File Search`] Match filenames that contain every word you type [#4560](https://github.com/Wox-launcher/Wox/issues/4560), and read text inside PDFs more reliably [#4564](https://github.com/Wox-launcher/Wox/issues/4564)
+  - [`App`] Find Windows Store and Apps Folder apps, and pick up newly installed apps [#4565](https://github.com/Wox-launcher/Wox/issues/4565)
+  - [`Web Search`] Open a search in a private or incognito window
+  - [`Plugin`] Install a plugin by opening a `.wox` file, find Node.js and Python installed by mise without restarting Wox [#4569](https://github.com/Wox-launcher/Wox/issues/4569), keep the launcher open after dragging a file out of a result, and show Attention unread counts again with a shortcut to that plugin's settings
+  - [`Notes`] Keep your place when switching between preview and Markdown, paste images and text more reliably, and show a character count
+  - [`Launcher`] Jump between result groups with Ctrl (Option on macOS) plus Up/Down, keep the toolbar visible over the list, use a star for Favorites and a pin only for ranking, and show the best action-list matches first
+  - [`Hotkey`] Let Windows record Win+Space as a Wox hotkey
+  - [`Browser Bookmark`] Search bookmarks with `b`, and match titles and URLs more loosely in that command
+  - [`Folder`] Open the parent folder from a folder result
+  - [`Selection`] Read selected text and files more reliably, including from Wox's own windows [#4561](https://github.com/Wox-launcher/Wox/issues/4561) [#4558](https://github.com/Wox-launcher/Wox/issues/4558)
+  - [`Font`] Show installed Windows fonts in font pickers [#4554](https://github.com/Wox-launcher/Wox/issues/4554)
+  - [`Updater`] Show Chinese release notes in the update preview, and play confetti after a successful update
+
+- Fix
+  - [`File Search`] Fix newly added folders not showing up in search
+  - [`IME`] Fix English input on Windows when using Chinese IMEs such as WeChat IME
+  - [`UI`] Fix the cursor not blinking on transparent Windows windows, and blurred panels hiding the result list
+  - [`Clipboard`] Fix paste actions showing a long window title instead of the app name
+  - [`AI`] Fix being unable to select AI answers
+  - [`Media Player`] Fix a long wait when opening Media Player on Windows
+  - [`Attention`] Fix the unread badge disappearing while you type
+  - [`Screenshot`] Fix recording shortcuts showing as separate keys instead of one shortcut
+
+- Store
+  - Plugin
+    - [Lock Keybord](https://gist.github.com/qianlifeng/a46c95ef4bd0e5f782e873260ed72491) Lock the keyboard so you can wipe it without triggering shortcuts [@qianlifeng](https://github.com/qianlifeng)
+    - [Droppy](https://gist.github.com/qianlifeng/b27ea5c3cc3f78d2f526c9b481ad9c24) A stash box for files. Drop files in, then drag them out later. [@qianlifeng](https://github.com/qianlifeng)
+  - Theme
+    - [Omarchy](https://github.com/basecamp/omarchy) Omarchy's default Walker menu: charcoal card, cream outline, full-width gray selection, and muted teal active icons. [@qianlifeng](https://github.com/qianlifeng)
+    - Ocean Glass Blue-gray content panel, native-material rim, and warm yellow accents inspired by the supplied launcher screenshot. [@qianlifeng](https://github.com/qianlifeng)
+    - [Wox Saffron](https://github.com/Wox-launcher/Wox) Warm ivory surfaces, teal text, and a saffron query underline. A light theme showcasing the query bottom border. [@qianlifeng](https://github.com/qianlifeng)
+
+## v2.4.3 - 2026-09-09
+
+This release adds query hints so Web Search and other commands can collect multiple named inputs with Tab instead of a single free-text box.
+
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/query_hint.jpg)
+
+
+- Add
+  - [`Query`] Add query hints for command templates so users can fill multi-part commands with argument chips, ghost placeholders, and Tab completion. Web Search templates can collect multiple named inputs, including selected text and clipboard text captured before the launcher takes focus.
+  - [`Feedback`] Add a built-in Feedback plugin to export diagnostics, review crash reports, clear logs before a reproduction, and open GitHub issues or feature requests.  
+  ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/feedback.jpg)
+
+- Improve
+  - [`AI`] Group the provider dropdown into API and Installed CLI, use brand icons for local CLI providers, and allow searching the list
+  - [`AI Chat`] Support popping a conversation into a dedicated window that keeps the unsent draft after the launcher hides, attach selected text, files, and images without mixing them into instructions, edit `{wox:...}` placeholders as tokens [#4543](https://github.com/Wox-launcher/Wox/issues/4543), and grow the composer from one to five wrapped lines
+  - [`File Search`] Show OS recent files for an empty File Search query, using Windows Jump Lists, macOS Spotlight last-used dates, and Linux recently-used.xbel
+  - [`Quick Jump`] Rename File Explorer Search to Quick Jump (`jump`), keep saved paths per OS, skip ignored applications, navigate Wox's own Windows pickers, and inject 32-bit window hooks so 32-bit hosts such as Foxmail and Office work [#4511](https://github.com/Wox-launcher/Wox/issues/4511)
+  - [`App`] Support hide-from-search with live wildcard or selected-app ignore rules and a match preview [#4537](https://github.com/Wox-launcher/Wox/issues/4537), and support Japanese (ja_JP)
+  - [`Clipboard`] Support pasting clipboard images and emoji into the active window [#4538](https://github.com/Wox-launcher/Wox/issues/4538)
+  - [`Plugin`] Support query refinements and static HTML previews, runtime trigger-keyword registration, and a WPM action that copies an AI prompt for creating a plugin
+  - [`Launcher`] Support resetting a result's usage-based ranking from the action panel, group system actions, and validate required fields in query-requirement forms
+  - [`Hotkey`] Improve macOS hotkey recording with an Accessibility permission prompt and a local fallback when global recording is unavailable [#4548](https://github.com/Wox-launcher/Wox/issues/4548)
+  - [`Preview`] Defer large text, Office, and PDF previews behind a details-first gate so rapid selection does not start heavy reads
+  - [`Browser`] Improve browser window identification so tab results stay scoped to the active browser [#4542](https://github.com/Wox-launcher/Wox/issues/4542)
+  - [`Converter`] Expand unit, currency, date, and percentage queries into typed expressions so nested conversions, tips, workdays, and timezone sentences compose in one query, with copy actions for formatted, raw, and question-answer results
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/converter_time.jpg)
+  - [`Query`] Support saving the current query as a shortcut from the action panel, and add a Query Test button in settings for query hotkeys, shortcuts, and tray queries
+  - [`Folder`] Support Windows environment variables such as `%LOCALAPPDATA%` in folder paths
+  - [`Notes`] Support reordering checklist tasks by dragging the trailing handle
+
+- Fix
+  - [`App`] Fix Linux apps whose icons sit directly in XDG data icon dirs showing the default icon
+  - [`Quick Jump`] Fix Windows Move Items folder choosers and cut hung window-hook waits that delayed dialog navigation [#4511](https://github.com/Wox-launcher/Wox/issues/4511)
+  - [`UI`] Fix hidden WebView renderers being destroyed on Windows memory trim, and clip native file previews under overlays so they match rounded corners
+  - [`Launcher`] Fix caret placement on long query text
+  - [`AI Chat`] Fix conversations resetting about every 30 seconds when App directory scans refreshed the query [#4551](https://github.com/Wox-launcher/Wox/issues/4551), and keep fullscreen chat after hide/show
+
+- Store
+  - Plugin
+    - [Linkding](https://github.com/Myraxion/Wox.Plugin.Linkding) Search, save, and manage bookmarks from your Linkding instance [@Myraxion](https://github.com/Myraxion)
+    - [GitHub](https://github.com/Wox-launcher/Wox.Plugin.Github) Manage GitHub issues and notifications [@Wox-launcher](https://github.com/Wox-launcher)
+    - [Notion](https://github.com/lmgarret/wox-notion-plugin) Search Notion pages and databases, jump to recent pages, and quick-capture notes from the launcher [@lmgarret](https://github.com/lmgarret)
+
+## v2.4.2 - 2026-09-03
+
+This release speeds up File Search on Windows with optional Fast Indexing through an NTFS service, so large volumes stay current without a full crawl.
+
+![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/fast_file_index.jpg)
+
+- Improve
+  - [`File Search`] Support optional Fast Indexing on Windows by installing a service that indexes NTFS volumes through MFT and USN, let content-search directories be configured independently of filename-search roots, group file results in global queries, and filter results to content matches
+  - [`Confetti`] Show a fullscreen confetti overlay from the Confetti command, try `confetti` query
+    ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/confetti.png)
+  - [`AI Chat`] Support configuring MCP servers from settings with a server table, JSON import for full mcpServers documents, OAuth, and per-server tools [#4529](https://github.com/Wox-launcher/Wox/issues/4529)
+  - [`Wox Memory`] Add built-in memory diagnostics to inspect Wox process composition with Go heap, native, and per-process breakdowns plus a live Glance
+  - [`Clipboard`] Support searching clipboard images by their OCR text [#4525](https://github.com/Wox-launcher/Wox/issues/4525), and improve macOS handling for remote file URLs [#4532](https://github.com/Wox-launcher/Wox/issues/4532)
+  - [`Folder`] Support fuzzy matching for child names and complete parent-directory paths while typing
+  - [`Shell`] Show a running indicator on active commands in history
+  - [`Launcher`] Improve action-panel search with aliases so localized actions stay findable by English names and extra terms
+  - [`Explorer`] Prioritize matches in the current directory during type-to-search [#4527](https://github.com/Wox-launcher/Wox/issues/4527)
+  - [`Indicator`] Support matching plugins by description as well as name
+  - [`Settings`] Support opening links from plugin setting help text
+  - [`Screenshot`] Lower the default screenshot history retention from 30 to 15 days
+  - [`UI`] Support animated GIF images in results and previews without flattening animation
+  - [`App`] Support Korean (ko_KR) language and reconcile Windows app directories when indexed paths are missing
+  - [`Plugin`] Surface plugin initialization failures, add store plugin health checks, and let users refresh Python and Node.js runtimes from settings
+
+- Fix
+  - [`Notes`] Fix new notes not being pinned by default
+  - [`Explorer`] Fix the type-to-search dialog hint closing too early during focus handoff
+  - [`Launcher`] Constrain launcher height to the display work area [#4527](https://github.com/Wox-launcher/Wox/issues/4527)
+  - [`Clipboard`] Fix Wox's own clipboard writes being recorded as new history entries
+  - [`Linux`] Fix X11 clipboard reads hanging by timing out clipboard commands
+  - [`App`] Release GPU and database caches after Wox hides and improve native memory accounting in diagnostics
+  - [`UI`] Fix scrollbar overlay visibility in scroll views and incorrect list updates when result lists shrink
+
+- Store
+  - Plugin
+    - [need](https://github.com/zzedbot/wox-plugin-need) Store and quickly retrieve local key-value notes [@zzedbot](https://github.com/zzedbot)
+    - [Nextcloud Passwords](https://github.com/zzedbot/wox-plugin-nextcloud-password) Search, inspect, copy, and update passwords stored in Nextcloud Passwords [@zzedbot](https://github.com/zzedbot)
+    - [Timestamp](https://gist.github.com/qianlifeng/31363d95905325e9969d93d999e94b07) Convert between Unix timestamps and datetime strings [@qianlifeng](https://github.com/qianlifeng)
+    - [Scoop](https://gist.github.com/qianlifeng/75ee2660ab0bd347623a752b0f2d4cd9) Search and manage Windows apps with Scoop [@qianlifeng](https://github.com/qianlifeng)
+    - [Video Downloader](https://gist.github.com/qianlifeng/c6b0e26b0db6efa9e9e9cd6a9252e08b) Download videos and audio from 1000+ sites with yt-dlp [@qianlifeng](https://github.com/qianlifeng)
+    - [Hacker News](https://gist.github.com/qianlifeng/5505503cf2ab741e2073e8bc120fba77) Browse Hacker News stories and discussions [@qianlifeng](https://github.com/qianlifeng)
+    - [Speedtest](https://gist.github.com/qianlifeng/dd2735f0aedb12b99c0aa0e226771a8f) Test internet speed over HTTP download, upload, and ping [@qianlifeng](https://github.com/qianlifeng)
+    - [Sound Switch](https://gist.github.com/qianlifeng/bb270f4d9d36053d6750244445e5bfc9) Switch audio input and output devices quickly [@qianlifeng](https://github.com/qianlifeng)
+    - [Gif Search](https://gist.github.com/qianlifeng/ab5524eecdf36a9484265cd94b22f359) Search animated GIFs from GIPHY and The Finer Gifs Club [@qianlifeng](https://github.com/qianlifeng)
+
 ## v2.4.1 - 2026-08-28
 
 This release adds built-in floating Notes so you can capture text, tables, and images in dedicated windows, search and pin them from the launcher, and save selections from Clipboard, Screenshot, and other plugins.
@@ -375,7 +1120,7 @@ This version adds many new features and improvements. we hope you’ll like it, 
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/new_preview.png)
   - [`Query Refinement`] Add refinement controls so plugins can expose filters and sort options directly in the launcher. File Search can filter files or folders and sort by relevance, name, modified time, or size; Clipboard and WPM can expose their own type and install-status filters.
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/query_refinement.png)
-  - [`AI Command`] Add default actions and Run And Paste support for silent query hotkey workflows. Users can select text in any app, press a hotkey, let an AI command optimize or translate the selected text, and replace the original selection in place when the final answer is ready. You can refer [https://wox-launcher.github.io/Wox/blog/did-you-know-ai-command-silent-translation-query-hotkey.html](https://wox-launcher.github.io/Wox/blog/did-you-know-ai-command-silent-translation-query-hotkey.html) for more details.
+  - [`AI Command`] Add default actions and Run And Paste support for silent query hotkey workflows. Users can select text in any app, press a hotkey, let an AI command optimize or translate the selected text, and replace the original selection in place when the final answer is ready. You can refer [https://www.woxlauncher.com/blog/did-you-know-ai-command-silent-translation-query-hotkey](https://www.woxlauncher.com/blog/did-you-know-ai-command-silent-translation-query-hotkey) for more details.
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/ai_command_run_paste_query_hotkey.mp4)
   - [`WebView`] Add actions to open preview pages in the system browser and clear saved WebView state, making embedded website previews easier to inspect, reset, and recover when a site keeps stale session data.
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/webview_open_in_browser.png)
@@ -529,13 +1274,13 @@ It's time to release the official 2.0 version! There are no major issues in ever
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/emoji_ai_search.png)
   - Add auto theme which changes theme based on system light/dark mode
     ![](https://raw.githubusercontent.com/Wox-launcher/Wox/refs/heads/master/screenshots/auto_theme.png)
-  - [`Explorer`] Add Explorer plugin to quick switch paths in Open/Save dialog #3259, see [Explorer plugin guide](https://wox-launcher.github.io/Wox/guide/plugins/system/explorer.html) for more details
+  - [`Explorer`] Add Explorer plugin to quick switch paths in Open/Save dialog #3259, see [Explorer plugin guide](https://www.woxlauncher.com/guide/plugins/system/explorer) for more details
   - Add loading animation to query box during plugin metadata fetching to improve user experience
 
 - Improve
   - Improve markdown preview rendering performance and stability
   - Critical deletion actions have been implemented to recycle bin, this will prevent accidental data loss #3958
-  - Improve docs website [https://wox-launcher.github.io/Wox/guide/introduction.html](https://wox-launcher.github.io/Wox/guide/introduction.html)
+  - Improve docs website [https://www.woxlauncher.com/guide/introduction](https://www.woxlauncher.com/guide/introduction)
   - Support multiple-line text in query input box #3797
     ![](https://github.com/user-attachments/assets/64040d63-5d9b-46b4-93a8-449becf70762)
   - Improve database recovery mechanism to prevent database corruption on cloud disk sync (icloud, onedrive, dropbox, etc.)

@@ -1,32 +1,19 @@
-# 主题生成
+# AI 辅助主题编辑
 
-AI 主题生成会根据一段描述创建 Wox 主题。使用前先配置 [AI 设置](./settings.md)。
+先完成 [AI 设置](./settings.md)，然后打开 **设置 → 主题编辑器 → AI 辅助**。
 
-## 生成主题
+![AI 辅助主题编辑](/images/guide/theme_ai_generate.jpg)
 
-打开 Wox 并运行：
+选择模型，用自然语言描述希望对当前主题做的调整，例如：
 
-```text
-theme ai dark graphite with teal accents
-```
+- 背景改为深石墨色，强调色改为青绿色。
+- 保持配色，把窗口圆角调小一些。
+- 提高选中项和普通结果之间的对比度。
 
-建议在 prompt 里描述对比度、氛围和强调色：
+点击“发送”后，AI 会修改当前草稿，左侧预览随之更新。可以继续描述调整，也可以取消生成或撤销上一轮 AI 修改。输入无效时不会应用部分修改。
 
-```text
-theme ai light theme, warm background, blue accent, low contrast borders
-theme ai high contrast black theme with orange selection
-theme ai macOS style translucent gray with green accent
-```
+确认文本、选中项、快捷键和预览内容都清晰可读后，点击 **Save** 或 **Save as** 保存。系统主题只能另存为新主题。AI 不会自动安装或覆盖主题。
 
-![AI Theme](/images/ai_theme.jpg)
+原来的 `theme ai` 命令已移除；`theme` 仍用于浏览和应用主题。
 
-## 保留前先检查
-
-AI 生成的主题可能接近目标，但仍需要人工判断：
-
-- 普通和选中状态下的搜索文本都清楚可读。
-- 当前选中的结果足够明显。
-- 副标题、尾部信息和动作文字有足够对比度。
-- 在你平时使用的窗口大小下仍然正常。
-
-如果效果不理想，用更具体的颜色、对比度和选中态描述再生成一次。
+AI 辅助会在右侧编辑区域打开，左侧保留实时预览。通过右侧顶部的「属性 / AI 辅助」切换可返回属性面板，再次打开 AI 辅助会保留对话。Wox 内置 `wox-theme-creator` 技能，主题编辑器的每次 AI 请求都会自动包含其指导。

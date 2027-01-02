@@ -135,7 +135,8 @@ const char* simulateType(const char* text) {
             remaining = chunkSize;
         }
 
-        UniChar buffer[chunkSize];
+        // C requires a constant size; a const CFIndex is folded as a GNU VLA extension.
+        UniChar buffer[20];
         CFStringGetCharacters(cfStr, CFRangeMake(i, remaining), buffer);
 
         CGEventRef keyDown = CGEventCreateKeyboardEvent(NULL, 0, true);
@@ -220,6 +221,14 @@ func simulatePaste() error {
 	}
 
 	return nil
+}
+
+// SimulatePasteAfterFocus confirms the target immediately before posting Cmd+V.
+func SimulatePasteAfterFocus(focus func() error) error {
+	if err := focus(); err != nil {
+		return err
+	}
+	return simulatePaste()
 }
 
 // simulateBackspace is a no-op on macOS: the CGEventTap consumes CapsLock

@@ -7,8 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
 	"os/exec"
 	"time"
 )
@@ -51,12 +49,12 @@ func (waylandClipboard) readFilePaths() ([]string, error) {
 	return waylandPasteFilePaths()
 }
 
-func (waylandClipboard) readImage() (image.Image, error) {
-	img, err := dataControlReadImage()
+func (waylandClipboard) readImageSnapshot() (*ImageSnapshot, error) {
+	img, err := dataControlReadImageSnapshot()
 	if err == nil {
 		return img, nil
 	}
-	return waylandPasteImage()
+	return waylandPasteImageSnapshot()
 }
 
 func (waylandClipboard) writeText(text string) error {
@@ -80,6 +78,14 @@ func (waylandClipboard) isChanged() bool {
 		return true
 	}
 	return false
+}
+
+func (waylandClipboard) isSensitive() bool {
+	sensitive, err := isDataControlSelectionSensitive()
+	if err == nil {
+		return sensitive
+	}
+	return waylandPasteIsSensitive()
 }
 
 func (waylandClipboard) watchSnapshot() string {
@@ -118,16 +124,12 @@ func waylandPasteFilePaths() ([]string, error) {
 	return paths, nil
 }
 
-func waylandPasteImage() (image.Image, error) {
+func waylandPasteImageSnapshot() (*ImageSnapshot, error) {
 	data, err := waylandPaste(portalMimePNG)
 	if err != nil {
 		return nil, err
 	}
-	img, decodeErr := png.Decode(bytes.NewReader(data))
-	if decodeErr != nil {
-		return nil, fmt.Errorf("clipboard: failed to decode wl-paste PNG: %w", decodeErr)
-	}
-	return img, nil
+	return encodedImageSnapshot(data)
 }
 
 func waylandPasteContentType() Type {
@@ -142,6 +144,18 @@ func waylandPasteContentType() Type {
 	return portalMimeTypesContentType(splitClipboardLines(string(output)))
 }
 
+func waylandPasteIsSensitive() bool {
+	bin, err := exec.LookPath("wl-paste")
+	if err != nil {
+		return false
+	}
+	output, pasteErr := runWaylandClipboardCommand(bin, []string{"--list-types"}, nil)
+	if pasteErr != nil {
+		return false
+	}
+	return isLinuxSensitiveMimeTypes(splitClipboardLines(string(output)))
+}
+
 func waylandPaste(mimeTypes ...string) ([]byte, error) {
 	bin, err := exec.LookPath("wl-paste")
 	if err != nil {
@@ -149,7 +163,8 @@ func waylandPaste(mimeTypes ...string) ([]byte, error) {
 	}
 	var lastErr error
 	for _, mimeType := range mimeTypes {
-		output, pasteErr := runWaylandClipboardCommand(bin, []string{"--type", mimeType}, nil)
+		// wl-paste otherwise appends a newline to text, changing clipboard contents.
+		output, pasteErr := runWaylandClipboardCommand(bin, []string{"--no-newline", "--type", mimeType}, nil)
 		if pasteErr != nil {
 			lastErr = pasteErr
 			continue
@@ -184,6 +199,17 @@ func runWaylandClipboardCommand(bin string, args []string, stdin []byte) ([]byte
 }
 
 func runWaylandClipboardCommandErr(bin string, args []string, stdin []byte) error {
-	_, err := runWaylandClipboardCommand(bin, args, stdin)
+	ctx, cancel := context.WithTimeout(context.Background(), waylandClipboardCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	// wl-copy forks a selection owner that keeps stderr open until the next
+	// clipboard change. Do not capture it through a pipe that Run would wait on.
+	err := cmd.Run()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("clipboard: Wayland clipboard command timed out: %s", bin)
+	}
 	return err
 }

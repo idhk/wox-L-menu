@@ -6,10 +6,9 @@ import (
 	"sync"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/plugin"
-	"wox/plugin/system/explorer"
-	notesplugin "wox/plugin/system/notes"
-	shellplugin "wox/plugin/system/shell"
+	"wox/plugin/system/quickjump"
 	"wox/setting/definition"
 	"wox/util"
 	"wox/util/airdrop"
@@ -21,7 +20,7 @@ import (
 	"github.com/google/uuid"
 )
 
-var selectionIcon = common.PluginSelectionIcon
+var selectionIcon = icons.Get(icons.PluginSelection)
 
 // selectionCommandPreview is the command name that, when used in a selection file
 // query, causes the plugin to return only the file preview result instead of
@@ -30,7 +29,7 @@ const selectionCommandPreview = "preview"
 
 const (
 	enableSpaceQuickLookSettingKey = "enableSpaceQuickLook"
-	selectionPluginID              = "d9e557ed-89bd-4b8b-bd64-2a7632cf3483"
+	selectionPluginID              = common.SelectionPluginID
 	// quickLookInstanceName is the named secondary launcher session owned by the
 	// Space Quick Look preview. It stays distinct from the selection hotkey
 	// session so the two never replace each other's window.
@@ -51,8 +50,8 @@ type SelectionPlugin struct {
 // small key-state machine needed to avoid repeated or accidental Space previews.
 type selectionSpaceQuickLookState struct {
 	plugin        *SelectionPlugin
-	explorerSub   explorer.ExplorerRawKeySubscription
-	dialogSub     explorer.ExplorerRawKeySubscription
+	explorerSub   quickjump.ExplorerRawKeySubscription
+	dialogSub     quickjump.ExplorerRawKeySubscription
 	mu            sync.Mutex
 	spaceDown     bool
 	spaceConsumed bool
@@ -61,7 +60,7 @@ type selectionSpaceQuickLookState struct {
 
 func (i *SelectionPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "d9e557ed-89bd-4b8b-bd64-2a7632cf3483",
+		Id:            common.SelectionPluginID,
 		Name:          "i18n:plugin_selection_plugin_name",
 		Author:        "Wox Launcher",
 		Website:       "https://github.com/Wox-launcher/Wox",
@@ -146,14 +145,14 @@ func (i *SelectionPlugin) updateSpaceQuickLookListener(ctx context.Context, enab
 	}
 
 	state := &selectionSpaceQuickLookState{plugin: i}
-	explorerSub, explorerErr := explorer.AddExplorerRawKeyListener(state.handleRawKey)
+	explorerSub, explorerErr := quickjump.AddExplorerRawKeyListener(state.handleRawKey)
 	if explorerErr != nil {
 		i.quickLookMu.Unlock()
 		i.api.Log(ctx, plugin.LogLevelWarning, "Failed to enable Space Quick Look explorer listener: "+explorerErr.Error())
 		return
 	}
 
-	dialogSub, dialogErr := explorer.AddExplorerOpenSaveRawKeyListener(state.handleRawKey)
+	dialogSub, dialogErr := quickjump.AddExplorerOpenSaveRawKeyListener(state.handleRawKey)
 	if dialogErr != nil {
 		if explorerSub != nil {
 			_ = explorerSub.Close()
@@ -335,10 +334,11 @@ func (i *SelectionPlugin) queryForSelectionText(ctx context.Context, text string
 	var results []plugin.QueryResult
 	results = append(results, plugin.QueryResult{
 		Title: i.api.GetTranslation(ctx, "selection_copy"),
-		Icon:  common.CopyIcon,
+		Icon:  icons.Get(icons.ActionCopy),
 		Actions: []plugin.QueryResultAction{
 			{
 				Name: i.api.GetTranslation(ctx, "selection_copy_to_clipboard"),
+				Icon: icons.Get(icons.ActionCopy),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					clipboard.WriteText(text)
 				},
@@ -348,13 +348,6 @@ func (i *SelectionPlugin) queryForSelectionText(ctx context.Context, text string
 
 	if util.IsFileExists(strings.TrimSpace(text)) {
 		results = append(results, i.queryForFile(ctx, strings.TrimSpace(text))...)
-	} else {
-		noteAction := notesplugin.CreateNoteAction(i.api, "", text, "")
-		results = append(results, plugin.QueryResult{
-			Title:   noteAction.Name,
-			Icon:    noteAction.Icon,
-			Actions: []plugin.QueryResultAction{noteAction},
-		})
 	}
 
 	return results
@@ -374,11 +367,11 @@ func (i *SelectionPlugin) queryForSelectionFile(ctx context.Context, query plugi
 	var results []plugin.QueryResult
 	results = append(results, plugin.QueryResult{
 		Title: i.api.GetTranslation(ctx, "selection_copy_path"),
-		Icon:  common.CopyIcon,
+		Icon:  icons.Get(icons.ActionCopy),
 		Actions: []plugin.QueryResultAction{
 			{
 				Name: i.api.GetTranslation(ctx, "selection_copy"),
-				Icon: common.CopyIcon,
+				Icon: icons.Get(icons.ActionCopy),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					clipboard.WriteText(strings.Join(filePaths, "\n"))
 				},
@@ -393,11 +386,11 @@ func (i *SelectionPlugin) queryForSelectionFile(ctx context.Context, query plugi
 		// share with airdrop
 		results = append(results, plugin.QueryResult{
 			Title: i.api.GetTranslation(ctx, "selection_share_with_airdrop"),
-			Icon:  common.AirdropIcon,
+			Icon:  icons.Get(icons.ActionAirdrop),
 			Actions: []plugin.QueryResultAction{
 				{
 					Name: i.api.GetTranslation(ctx, "selection_share"),
-					Icon: common.AirdropIcon,
+					Icon: icons.Get(icons.ActionAirdrop),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						airdrop.Airdrop(filePaths)
 					},
@@ -416,11 +409,11 @@ func (i *SelectionPlugin) queryForFile(ctx context.Context, filePath string) (re
 
 	results = append(results, plugin.QueryResult{
 		Title: i.api.GetTranslation(ctx, "selection_open_containing_folder"),
-		Icon:  common.OpenContainingFolderIcon,
+		Icon:  icons.Get(icons.ActionOpenContainingFolder),
 		Actions: []plugin.QueryResultAction{
 			{
 				Name: i.api.GetTranslation(ctx, "selection_open_containing_folder"),
-				Icon: common.OpenContainingFolderIcon,
+				Icon: icons.Get(icons.ActionOpenContainingFolder),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					shell.OpenFileInFolder(filePath)
 				},
@@ -428,29 +421,14 @@ func (i *SelectionPlugin) queryForFile(ctx context.Context, filePath string) (re
 		},
 	})
 
-	isDir := util.IsDirExists(filePath)
-	executeAction := shellplugin.PrepareCommandAtDirectoryAction(i.api, filePath, isDir)
-	results = append(results, plugin.QueryResult{
-		Title:   executeAction.Name,
-		Icon:    executeAction.Icon,
-		Actions: []plugin.QueryResultAction{executeAction},
-	})
-
-	noteAction := notesplugin.CreateNoteAction(i.api, "", "", filePath)
-	results = append(results, plugin.QueryResult{
-		Title:   noteAction.Name,
-		Icon:    noteAction.Icon,
-		Actions: []plugin.QueryResultAction{noteAction},
-	})
-
 	results = append(results, plugin.QueryResult{
 		Title: i.api.GetTranslation(ctx, "selection_preview"),
 		Score: 1000,
-		Icon:  common.PreviewIcon,
+		Icon:  icons.Get(icons.ActionPreview),
 		Actions: []plugin.QueryResultAction{
 			{
 				Name: i.api.GetTranslation(ctx, "selection_preview"),
-				Icon: common.PreviewIcon,
+				Icon: icons.Get(icons.ActionPreview),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				},
 			},
@@ -480,11 +458,11 @@ func (i *SelectionPlugin) queryForFilePreviewOnly(ctx context.Context, filePath 
 		{
 			Title: i.api.GetTranslation(ctx, "selection_preview"),
 			Score: 1000,
-			Icon:  common.PreviewIcon,
+			Icon:  icons.Get(icons.ActionPreview),
 			Actions: []plugin.QueryResultAction{
 				{
 					Name: i.api.GetTranslation(ctx, "selection_preview"),
-					Icon: common.PreviewIcon,
+					Icon: icons.Get(icons.ActionPreview),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					},
 				},

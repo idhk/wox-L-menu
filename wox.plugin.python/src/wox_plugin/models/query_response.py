@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from .image import WoxImage
+from .preview import WoxPreview
 from .result import Result
 
 
@@ -24,6 +25,7 @@ class QueryRefinementType(str, Enum):
     MULTI_SELECT = "multiSelect"
     TOGGLE = "toggle"
     SORT = "sort"
+    """Deprecated: use `QueryRefinementType.SINGLE_SELECT` for sort controls."""
 
 
 @dataclass
@@ -51,7 +53,12 @@ class QueryRefinementOption:
 
 @dataclass
 class QueryRefinement:
-    """Query-scoped UI control returned alongside results."""
+    """Query-scoped UI control returned alongside results.
+
+    Supply a non-empty ``hotkey``. Prefer ``cmd+shift+<key>`` on macOS or
+    ``ctrl+shift+<key>`` on Windows and Linux to reduce conflicts with result
+    actions.
+    """
 
     id: str
     title: str
@@ -92,6 +99,7 @@ class QueryGridLayout:
     item_margin: int = 0
     aspect_ratio: float = 0.0
     commands: List[str] = field(default_factory=list)
+    show_title: bool = False
 
     def to_json(self) -> str:
         return json.dumps(
@@ -102,6 +110,7 @@ class QueryGridLayout:
                 "ItemPadding": self.item_padding,
                 "ItemMargin": self.item_margin,
                 "AspectRatio": self.aspect_ratio,
+                "ShowTitle": self.show_title,
                 "Commands": self.commands,
             }
         )
@@ -135,6 +144,20 @@ class QueryLayout:
 
 
 @dataclass
+class QueryEmptyState:
+    """Passive feedback for a finished, empty single-plugin query. Both strings accept i18n keys."""
+
+    title: str
+    sub_title: Optional[str] = None
+
+    def to_json(self) -> str:
+        data = {"Title": self.title}
+        if self.sub_title is not None:
+            data["SubTitle"] = self.sub_title
+        return json.dumps(data)
+
+
+@dataclass
 class QueryResponse:
     """
     Complete response from plugin.query().
@@ -150,12 +173,17 @@ class QueryResponse:
     results: List[Result] = field(default_factory=list)
     refinements: List[QueryRefinement] = field(default_factory=list)
     layout: QueryLayout = field(default_factory=QueryLayout)
+    plugin_preview: Optional[WoxPreview] = None
+    empty_state: Optional[QueryEmptyState] = None
 
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "Results": [json.loads(result.to_json()) for result in self.results],
-                "Refinements": [json.loads(refinement.to_json()) for refinement in self.refinements],
-                "Layout": json.loads(self.layout.to_json()),
-            }
-        )
+        data = {
+            "Results": [json.loads(result.to_json()) for result in self.results],
+            "Refinements": [json.loads(refinement.to_json()) for refinement in self.refinements],
+            "Layout": json.loads(self.layout.to_json()),
+        }
+        if self.empty_state is not None:
+            data["EmptyState"] = json.loads(self.empty_state.to_json())
+        if self.plugin_preview is not None:
+            data["PluginPreview"] = json.loads(self.plugin_preview.to_json())
+        return json.dumps(data)

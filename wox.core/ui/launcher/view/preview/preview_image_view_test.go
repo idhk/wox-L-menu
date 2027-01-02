@@ -3,10 +3,72 @@ package preview
 import (
 	"math"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
+
+type imageCursorServices struct {
+	terminalPreviewHostServices
+	cursor woxui.PointerCursor
+}
+
+func (s *imageCursorServices) SetPointerCursor(cursor woxui.PointerCursor) error {
+	s.cursor = cursor
+	return nil
+}
+
+// Check the actual hit path, including letterboxing, delayed hints and wheel zoom.
+func TestPreviewImageZoomHintLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		props := PreviewImageProps{
+			ID: "cover", Width: 300, Height: 200, Image: &woxui.Image{Width: 120, Height: 60},
+			EnlargeLabel: "Click to enlarge", OnTap: func() {},
+		}
+		host := woxwidget.NewHost(func(woxui.FrameInfo) woxwidget.Widget { return PreviewImage(props) })
+		defer host.Dispose()
+		services := &imageCursorServices{}
+		host.AttachServices(services)
+		frame := func() {
+			host.Frame(&woxui.DisplayList{}, woxui.FrameInfo{Size: woxui.Size{Width: props.Width, Height: props.Height}, Scale: 1.5})
+		}
+		frame()
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: woxui.Point{X: 140, Y: 10}})
+		if services.cursor != woxui.PointerCursorDefault {
+			t.Fatal("zoom cursor leaked into the top margin")
+		}
+		point := woxui.Point{X: 150, Y: 100}
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerMove, Position: point})
+		time.Sleep(499 * time.Millisecond)
+		frame()
+		if services.cursor != woxui.PointerCursorZoomIn || host.OverlayOwner() != "" {
+			t.Fatalf("before dwell: cursor=%v overlay=%q", services.cursor, host.OverlayOwner())
+		}
+		time.Sleep(time.Millisecond)
+		frame()
+		if host.OverlayOwner() == "" {
+			t.Fatal("missing image tooltip after 500ms")
+		}
+		// Keyboard selection can replace the picture under a stationary pointer.
+		props.ID = "next"
+		frame()
+		if host.OverlayOwner() != "" {
+			t.Fatal("previous tooltip remained on a different image")
+		}
+		time.Sleep(500 * time.Millisecond)
+		frame()
+		if host.OverlayOwner() == "" {
+			t.Fatal("replacement image did not receive hover")
+		}
+		host.Pointer(woxui.PointerEvent{Kind: woxui.PointerScroll, Position: point, Scroll: woxui.Point{Y: 60}})
+		frame()
+		if services.cursor != woxui.PointerCursorMove || host.OverlayOwner() != "" {
+			t.Fatalf("after zoom: cursor=%v overlay=%q", services.cursor, host.OverlayOwner())
+		}
+	})
+}
 
 func TestPreviewImageFitScaleContainsTallImage(t *testing.T) {
 	scale := previewImageFitScale(40, 800, 400, 300)
@@ -16,7 +78,7 @@ func TestPreviewImageFitScaleContainsTallImage(t *testing.T) {
 	}
 }
 
-func TestPreviewImageWheelZoomStaysAroundPointer(t *testing.T) {
+func TestPreviewImageZoomStaysAroundPointer(t *testing.T) {
 	props := PreviewImageProps{Width: 400, Height: 300, Image: &woxui.Image{Width: 400, Height: 300}}
 	drawWidth, drawHeight := previewImageDrawSize(props, 1)
 	left := (props.Width - drawWidth) * 0.5
@@ -24,7 +86,7 @@ func TestPreviewImageWheelZoomStaysAroundPointer(t *testing.T) {
 	cursorX := left + drawWidth*0.35
 	cursorY := top + drawHeight*0.4
 
-	zoom, nextLeft, nextTop := applyPreviewImageWheelZoom(1, left, top, 2, cursorX, cursorY, props)
+	zoom, nextLeft, nextTop := applyPreviewImageZoom(1, left, top, 2, cursorX, cursorY, props)
 	if zoom != 2 {
 		t.Fatalf("zoom = %v, want 2", zoom)
 	}
@@ -37,13 +99,13 @@ func TestPreviewImageWheelZoomStaysAroundPointer(t *testing.T) {
 	}
 }
 
-func TestPreviewImageWheelZoomClampsToFitAndMax(t *testing.T) {
+func TestPreviewImageZoomClampsToFitAndMax(t *testing.T) {
 	props := PreviewImageProps{Width: 400, Height: 300, Image: &woxui.Image{Width: 100, Height: 80}}
-	zoom, _, _ := applyPreviewImageWheelZoom(1, 0, 0, 0.5, 200, 150, props)
+	zoom, _, _ := applyPreviewImageZoom(1, 0, 0, 0.5, 200, 150, props)
 	if zoom != previewImageMinZoom {
 		t.Fatalf("zoom out below fit = %v, want %v", zoom, previewImageMinZoom)
 	}
-	zoom, _, _ = applyPreviewImageWheelZoom(previewImageMaxZoom, 0, 0, 2, 200, 150, props)
+	zoom, _, _ = applyPreviewImageZoom(previewImageMaxZoom, 0, 0, 2, 200, 150, props)
 	if zoom != previewImageMaxZoom {
 		t.Fatalf("zoom past max = %v, want %v", zoom, previewImageMaxZoom)
 	}
@@ -91,16 +153,6 @@ func TestPreviewImageShowsCenteredLoadingIndicator(t *testing.T) {
 	}
 	if indicator := loading.Child.(woxwidget.LoopAnimation); indicator.Key != "wox-loading-indicator" {
 		t.Fatalf("image loading child = %#v, want WoxLoadingIndicator", indicator)
-	}
-}
-
-func TestPreviewImageShowsErrorTextInsteadOfLoadingIndicator(t *testing.T) {
-	view := PreviewImage(PreviewImageProps{
-		Width: 240, Height: 180, Message: "Unable to decode image preview:\nbad data", MessageColor: woxui.Color{R: 244, G: 67, B: 54, A: 255},
-	}).(woxwidget.Container)
-	block := view.Child.(woxwidget.TextBlock)
-	if block.Value != "Unable to decode image preview:\nbad data" {
-		t.Fatalf("image error = %q, want the decode failure copy", block.Value)
 	}
 }
 

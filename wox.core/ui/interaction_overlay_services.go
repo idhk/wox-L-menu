@@ -4,17 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
+	"os"
 	"strings"
 
+	"wox/ai"
 	aitool "wox/ai/builtintool/wox"
 	"wox/common"
+	"wox/i18n"
 	"wox/plugin"
 	"wox/ui/contract"
 	"wox/util/emojiimage"
-	"wox/util/overlay"
-	"wox/util/overlay/imageoverlay"
 	"wox/util/tooltip"
+	"wox/util/websiteicon"
 
 	"github.com/disintegration/imaging"
 )
@@ -27,7 +28,8 @@ func (s *CoreServices) ShowTooltip(ctx context.Context, sessionID string, option
 		return errors.New("tooltip name and text are required")
 	}
 	tooltip.Show(uiServiceContext(ctx, sessionID), tooltip.Options{
-		Name: options.Name, Text: options.Text, Side: options.Side,
+		PopupParentID: options.PopupParentID,
+		Name:          options.Name, Text: options.Text, Side: options.Side, HotkeyLabels: options.HotkeyLabels,
 		AnchorX: options.AnchorX, AnchorY: options.AnchorY, AnchorWidth: options.AnchorWidth, AnchorHeight: options.AnchorHeight,
 		OwnerX: options.OwnerX, OwnerY: options.OwnerY, OwnerWidth: options.OwnerWidth, OwnerHeight: options.OwnerHeight,
 		IgnoreOwnerLeave: options.IgnoreOwnerLeave,
@@ -43,6 +45,19 @@ func (s *CoreServices) HideTooltip(_ context.Context, _ string, name string) err
 	}
 	tooltip.Close(name)
 	return nil
+}
+
+// MediaPlaybackIndicator supplies the Media Player's current entry point only while it is playing.
+func (s *CoreServices) MediaPlaybackIndicator(ctx context.Context) (string, bool) {
+	instance := plugin.GetPluginManager().GetPluginInstanceById(common.MediaPlayerPluginID)
+	if instance == nil || instance.Setting == nil || instance.Setting.Disabled.Get() {
+		return "", false
+	}
+	player, ok := instance.Implementation().(interface{ PlaybackIndicatorVisible(context.Context) bool })
+	if !ok || !player.PlaybackIndicatorVisible(ctx) {
+		return "", false
+	}
+	return instance.PrimaryTriggerKeyword(), true
 }
 
 // GlanceItems refreshes selected plugin glance items.
@@ -67,11 +82,15 @@ func (s *CoreServices) LoadLazyResultImage(ctx context.Context, sessionID string
 	return plugin.GetPluginManager().LoadLazyResultIcon(uiServiceContext(ctx, sessionID), token)
 }
 
-// ResolveImage converts core-owned URL, emoji, and file-icon sources into raster payloads.
+// ResolveImage keeps downloads and cache writes in Core. The requesting window
+// decodes URL images locally so its temporary pixel buffers die with the helper.
 func (s *CoreServices) ResolveImage(ctx context.Context, sessionID string, source common.WoxImage, size int) (common.WoxImage, error) {
 	ctx = uiServiceContext(ctx, sessionID)
 	if source.IsEmpty() {
 		return common.WoxImage{}, errors.New("image is empty")
+	}
+	if source.ImageType == common.WoxImageTypeUrl {
+		return source.MaterializeURLImage(ctx)
 	}
 	if size <= 0 {
 		size = 128
@@ -84,15 +103,21 @@ func (s *CoreServices) ResolveImage(ctx context.Context, sessionID string, sourc
 		}
 		return resolved, nil
 	}
-	if source.ImageType != common.WoxImageTypeUrl && source.ImageType != common.WoxImageTypeEmoji {
+	if source.ImageType == common.WoxImageTypeAbsolutePath {
+		materializedPath, ok, err := plugin.EnsurePluginDataFileByAbsolutePath(ctx, source.ImageData)
+		if err != nil {
+			return common.WoxImage{}, err
+		}
+		if !ok {
+			return common.WoxImage{}, os.ErrNotExist
+		}
+		return common.WoxImage{ImageType: common.WoxImageTypeAbsolutePath, ImageData: materializedPath}, nil
+	}
+	if source.ImageType != common.WoxImageTypeEmoji {
 		return common.WoxImage{}, fmt.Errorf("image type %s does not require core resolution", source.ImageType)
 	}
-	var decoded image.Image
-	var err error
-	if source.ImageType == common.WoxImageTypeEmoji {
-		// Flutter renders emoji with the platform color font. Reuse that font here so glyph coverage and visual metrics match without a network fetch.
-		decoded, err = emojiimage.Render(source.ImageData, size)
-	}
+	// Prefer the platform color font before trying the remote emoji fallback.
+	decoded, err := emojiimage.Render(source.ImageData, size)
 	if decoded == nil {
 		decoded, err = source.ToImageWithContext(ctx)
 	}
@@ -113,14 +138,16 @@ func (s *CoreServices) ResultPreview(ctx context.Context, sessionID string, quer
 	return plugin.GetPluginManager().GetResultPreview(uiServiceContext(ctx, sessionID), querySessionID, queryID, resultID)
 }
 
-// ShowPreviewImage opens one full-size image in the native overlay.
-func (s *CoreServices) ShowPreviewImage(ctx context.Context, sessionID string, image common.WoxImage) error {
-	if image.IsEmpty() {
-		return errors.New("preview image is empty")
-	}
-	return imageoverlay.Show(uiServiceContext(ctx, sessionID), imageoverlay.Options{
-		Image: image, FitToScreen: true, Topmost: true, Movable: true, CloseOnEscape: true, Anchor: overlay.AnchorCenter,
+// CompactChat asks the chat owner to summarize the saved history without sending the composer draft.
+func (s *CoreServices) CompactChat(ctx context.Context, sessionID, id string, model common.Model) (common.AIChatData, error) {
+	ctx = uiServiceContext(ctx, sessionID)
+	chater, ok := plugin.GetPluginManager().GetAIChatPluginChater(ctx).(interface {
+		CompactChat(context.Context, string, common.Model) (common.AIChatData, error)
 	})
+	if !ok {
+		return common.AIChatData{}, errors.New(i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_chat_compact_failed"))
+	}
+	return chater.CompactChat(ctx, id, model)
 }
 
 // Chat starts or continues one AI chat using the active chat plugin.
@@ -129,6 +156,9 @@ func (s *CoreServices) Chat(ctx context.Context, sessionID string, chat common.A
 	chater := plugin.GetPluginManager().GetAIChatPluginChater(ctx)
 	if chater == nil {
 		return errors.New("ai chat plugin not found")
+	}
+	if problem := ai.ChatCompatibility(chat); problem != "" {
+		return errors.New(i18n.GetI18nManager().TranslateWox(ctx, problem))
 	}
 	chater.Chat(ctx, chat, 0)
 	return nil
@@ -169,16 +199,14 @@ func (s *CoreServices) SetDefaultChatModel(ctx context.Context, sessionID string
 	return nil
 }
 
-// DeleteChat removes one persisted chat.
+// DeleteChat removes one persisted chat; an already absent chat is also deleted.
 func (s *CoreServices) DeleteChat(ctx context.Context, sessionID string, chatID string) error {
 	ctx = uiServiceContext(ctx, sessionID)
 	chater := plugin.GetPluginManager().GetAIChatPluginChater(ctx)
 	if chater == nil {
 		return errors.New("ai chat plugin not found")
 	}
-	if !chater.DeleteChat(ctx, chatID) {
-		return errors.New("chat not found")
-	}
+	chater.DeleteChat(ctx, chatID)
 	return nil
 }
 
@@ -201,4 +229,9 @@ func (s *CoreServices) AnswerAIQuestion(ctx context.Context, sessionID string, q
 	logger.Info(ctx, fmt.Sprintf("AI: resolving question answer for questionId=%s", questionID))
 	aitool.ResolveAIQuestionAnswer(questionID, answer)
 	return nil
+}
+
+// FetchWebsiteIcon embeds a direct image URL or website favicon so saved settings survive cache cleanup and sync.
+func (s *CoreServices) FetchWebsiteIcon(ctx context.Context, sessionID string, websiteURL string) (common.WoxImage, error) {
+	return websiteicon.FetchEmbedded(uiServiceContext(ctx, sessionID), websiteURL)
 }

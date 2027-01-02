@@ -3,12 +3,15 @@ package launcher
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
 	"wox/common"
+	"wox/setting"
 	"wox/ui/automation"
 	"wox/ui/contract"
+	"wox/ui/pluginwindow"
 	woxui "wox/ui/runtime"
 	woxscreenshot "wox/ui/screenshot"
 	woxwidget "wox/ui/widget"
@@ -26,14 +29,19 @@ const (
 	automationSurfaceSettings
 	automationSurfaceOnboarding
 	automationSurfaceOverlay
-	automationSurfaceNotes
 )
 
 const automationOverlayInstancePrefix = "overlay."
+const automationSettingsSource = "automation"
 
 func (a *App) automationSurface() (*woxwidget.Host, *woxui.Window, automationSurfaceKind) {
-	if host, window, found := a.notesAutomationSurface(); found {
-		return host, window, automationSurfaceNotes
+	var pluginFocus bool
+	_ = a.runOnUI("read plugin window automation focus", func() { pluginFocus = a.automationFocusInstance == "plugin-window" })
+	if pluginFocus {
+		host, window, _, ok := pluginwindow.AutomationSurface()
+		if ok {
+			return host, window, automationSurfaceOverlay
+		}
 	}
 	if overlayID, ok := a.automationOverlayID(); ok {
 		host, window, _, found := overlay.AutomationSurface(overlayID)
@@ -47,15 +55,15 @@ func (a *App) automationSurface() (*woxwidget.Host, *woxui.Window, automationSur
 	kind := automationSurfaceLauncher
 	_ = target.runOnUI("resolve automation surface", func() {
 		if target == a {
-			if a.onboardingOpen && a.onboardingHost != nil && a.onboardingView != nil {
-				host = a.onboardingHost
-				window = a.onboardingView.Window()
+			if a.onboarding.isOpen() && a.onboarding.host != nil && a.onboarding.view != nil {
+				host = a.onboarding.host
+				window = a.onboarding.view.Window()
 				kind = automationSurfaceOnboarding
 				return
 			}
-			if a.settingsOpen && a.settingsHost != nil && a.settingsView != nil {
-				host = a.settingsHost
-				window = a.settingsView.Window()
+			if a.settingsWindow.open && a.settingsWindow.host != nil && a.settingsWindow.view != nil {
+				host = a.settingsWindow.host
+				window = a.settingsWindow.view.Window()
 				kind = automationSurfaceSettings
 				return
 			}
@@ -64,27 +72,6 @@ func (a *App) automationSurface() (*woxwidget.Host, *woxui.Window, automationSur
 		window = target.window
 	})
 	return host, window, kind
-}
-
-// notesAutomationSurface resolves the Notes utility window selected by a smoke client.
-func (a *App) notesAutomationSurface() (*woxwidget.Host, *woxui.Window, bool) {
-	var host *woxwidget.Host
-	var window *woxui.Window
-	_ = a.runOnUI("read Notes automation focus", func() {
-		if strings.TrimSpace(a.automationFocusInstance) != "notes" {
-			return
-		}
-		controller := a.activeNotesController()
-		if controller == nil || controller.managed == nil {
-			return
-		}
-		switch controller.managed.Lifecycle() {
-		case woxui.WindowLifecycleClosing, woxui.WindowLifecycleClosed:
-			return
-		}
-		host, window = controller.host, controller.managed.Window()
-	})
-	return host, window, host != nil && window != nil
 }
 
 // automationOverlayID resolves the focused runtime overlay without changing its native lifecycle.
@@ -196,6 +183,18 @@ func (a *App) ToggleRepaintDebugMode(_ context.Context) (string, error) {
 	return string(mode), nil
 }
 
+// SetAutomationCaretBlinkInterval changes the caret phase length on the active widget host.
+// Zero restores the product default. Smoke uses a short phase so blink checks are not bound to 500ms.
+func (a *App) SetAutomationCaretBlinkInterval(interval time.Duration) error {
+	host, _, _ := a.automationSurface()
+	if host == nil {
+		return errors.New("active widget host is not initialized")
+	}
+	return woxui.Call(func() {
+		host.SetCaretBlinkInterval(interval)
+	})
+}
+
 // SetAutomationRepaintDebugMode changes incremental-rendering diagnostics on the active widget host.
 func (a *App) SetAutomationRepaintDebugMode(mode woxwidget.RepaintDebugMode) error {
 	host, _, _ := a.automationSurface()
@@ -238,53 +237,53 @@ func (a *App) DispatchAutomationPointer(event woxui.PointerEvent) error {
 	if host == nil {
 		return errors.New("active widget host is not initialized")
 	}
-	if kind == automationSurfaceOverlay || kind == automationSurfaceNotes {
+	if kind == automationSurfaceOverlay {
 		return window.DispatchPointer(event)
 	}
 	return woxui.Call(func() {
 		host.Pointer(event)
+		if host == a.settingsWindow.host {
+			a.settingsWindow.finishSettingsPointer(event)
+		}
 	})
 }
 
 // PressAutomationKey sends a complete key press through the normal widget and launcher handlers.
 func (a *App) PressAutomationKey(key woxui.Key, modifiers woxui.KeyModifiers) (bool, error) {
-	downHandled, err := a.DispatchAutomationKey(woxui.KeyEvent{Key: key, Modifiers: modifiers, Down: true})
-	if err != nil {
-		return false, err
+	window := a.automationKeyWindow()
+	if window == nil {
+		return false, errors.New("active widget host is not initialized")
 	}
-	upHandled, err := a.DispatchAutomationKey(woxui.KeyEvent{Key: key, Modifiers: modifiers})
+	downHandled, err := window.DispatchKey(woxui.KeyEvent{Key: key, Modifiers: modifiers, Down: true})
+	// Escape can destroy a secondary window on key-down. Its release must
+	// neither fail the completed press nor reach the newly focused window.
+	if err != nil || a.automationKeyWindow() != window {
+		return downHandled, err
+	}
+	upHandled, err := window.DispatchKey(woxui.KeyEvent{Key: key, Modifiers: modifiers})
 	return downHandled || upHandled, err
 }
 
 // DispatchAutomationKey sends one key-down or key-up through the normal widget and launcher handlers.
 func (a *App) DispatchAutomationKey(event woxui.KeyEvent) (bool, error) {
-	if window := a.independentAutomationWindow(); window != nil {
-		return window.DispatchKey(event)
-	}
-	target := a.resolveAutomationTarget()
-	host, window, kind := a.automationSurface()
-	if host == nil {
+	window := a.automationKeyWindow()
+	if window == nil {
 		return false, errors.New("active widget host is not initialized")
 	}
-	if kind == automationSurfaceOverlay || kind == automationSurfaceNotes {
-		return window.DispatchKey(event)
+	// Native and automation input must share recording and reserved shortcut precedence.
+	return window.DispatchKey(event)
+}
+
+// automationKeyWindow resolves raw windows and hosted surfaces for both forms of key input.
+func (a *App) automationKeyWindow() *woxui.Window {
+	if window := a.independentAutomationWindow(); window != nil {
+		return window
 	}
-	handled := false
-	err := woxui.Call(func() {
-		handled = host.Key(event)
-		if handled {
-			return
-		}
-		switch kind {
-		case automationSurfaceOnboarding:
-			handled = a.onOnboardingWindowKey(event)
-		case automationSurfaceSettings:
-			handled = a.onSettingsWindowKey(event)
-		default:
-			handled = target.onKey(event)
-		}
-	})
-	return handled, err
+	host, window, _ := a.automationSurface()
+	if host == nil {
+		return nil
+	}
+	return window
 }
 
 // EnterAutomationText commits UTF-8 text through the active text-input owner.
@@ -311,6 +310,18 @@ func (a *App) ResetAutomationState() error {
 	if a.window == nil || a.windows == nil {
 		return errors.New("launcher automation state is not initialized")
 	}
+	// The local window manager cannot close a helper. Let it flush pending saves
+	// and release focus before the next case can send input to the launcher.
+	if _, peer := a.managementPeer(); peer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := peer.Call(ctx, "close", true, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+			return err
+		}
+		if err := a.management.process.WaitForExit(ctx, peer); err != nil {
+			return err
+		}
+	}
 	var resetErr error
 	if err := woxui.Call(func() {
 		a.automationFocusInstance = ""
@@ -318,11 +329,12 @@ func (a *App) ResetAutomationState() error {
 			resetErr = err
 			return
 		}
-		a.setQuery(plainQuery{})
-		a.queryHistories = nil
-		a.toolbarMsg = nil
-		a.toolbarFallbackMsg = nil
-		a.toolbarRevision++
+		a.resetQuery(plainQuery{})
+		a.querySession.queryHistories = nil
+		a.toolbar.toolbarMsg = nil
+		a.toolbar.systemMessages = nil
+		a.toolbar.systemMessageRevision++
+		a.toolbar.toolbarRevision++
 		a.resetAutomationPerfCatalog()
 		resetErr = a.hideWindow(true)
 	}); err != nil {
@@ -386,20 +398,62 @@ func (a *App) OpenAutomationSelectionQuery(text string) error {
 	return provider.AutomationOpenSelectionQuery(ctx, a.sessionID, text)
 }
 
-// OpenAutomationExplorerQuery opens the File Explorer Search secondary with bottom-anchored chrome.
-func (a *App) OpenAutomationExplorerQuery(query string) error {
+// OpenAutomationFileSelectionQuery enters the production selection flow with captured file paths.
+func (a *App) OpenAutomationFileSelectionQuery(paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("selection paths are required")
+	}
 	provider, ok := a.services.(interface {
-		AutomationOpenExplorerQuery(context.Context, string, string) error
+		AutomationOpenFileSelectionQuery(context.Context, string, []string) error
 	})
 	if !ok {
-		return errors.New("explorer query automation is unavailable")
+		return errors.New("file selection query automation is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := provider.AutomationOpenExplorerQuery(ctx, a.sessionID, query); err != nil {
+	return provider.AutomationOpenFileSelectionQuery(ctx, a.sessionID, paths)
+}
+
+// OpenAutomationQuickJumpQuery opens the Quick Jump secondary with bottom-anchored chrome.
+func (a *App) OpenAutomationQuickJumpQuery(query string) error {
+	provider, ok := a.services.(interface {
+		AutomationOpenQuickJumpQuery(context.Context, string, string) error
+	})
+	if !ok {
+		return errors.New("quick jump query automation is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := provider.AutomationOpenQuickJumpQuery(ctx, a.sessionID, query); err != nil {
 		return err
 	}
-	return a.SetAutomationFocusInstance(string(common.ShowSourceExplorer))
+	return a.SetAutomationFocusInstance(string(common.ShowSourceQuickJump))
+}
+
+// UpsertAutomationQueryHotkey seeds a persisted query hotkey after the OS recording permission boundary.
+func (a *App) UpsertAutomationQueryHotkey(entry setting.QueryHotkey) error {
+	provider, ok := a.services.(interface {
+		AutomationUpsertQueryHotkey(context.Context, string, setting.QueryHotkey) error
+	})
+	if !ok {
+		return errors.New("query hotkey upsert automation is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return provider.AutomationUpsertQueryHotkey(ctx, a.sessionID, entry)
+}
+
+// TriggerAutomationQueryHotkey runs a saved query hotkey through the production trigger path.
+func (a *App) TriggerAutomationQueryHotkey(hotkey string) error {
+	provider, ok := a.services.(interface {
+		AutomationTriggerQueryHotkey(context.Context, string, string) error
+	})
+	if !ok {
+		return errors.New("query hotkey trigger automation is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return provider.AutomationTriggerQueryHotkey(ctx, a.sessionID, hotkey)
 }
 
 // SetAutomationFocusInstance routes later smoke Snapshot/Bounds/Perform calls to one launcher instance.
@@ -429,18 +483,13 @@ func (a *App) SetAutomationFocusInstance(instanceName string) error {
 // AutomationWindowState returns the real managed lifecycle for the primary or a named secondary launcher.
 func (a *App) AutomationWindowState(instanceName string) (automation.WindowState, error) {
 	instanceName = strings.TrimSpace(instanceName)
-	if instanceName == "notes" {
-		controller := a.activeNotesController()
-		if controller == nil || controller.managed == nil {
+	if instanceName == "plugin-window" {
+		_, _, w, ok := pluginwindow.AutomationSurface()
+		if !ok {
 			return automation.WindowState{}, nil
 		}
-		lifecycle := controller.managed.Lifecycle()
-		return automation.WindowState{
-			Exists:    lifecycle != woxui.WindowLifecycleClosed,
-			Visible:   lifecycle == woxui.WindowLifecycleVisible,
-			Lifecycle: automationWindowLifecycle(lifecycle),
-			BlurReady: controller.managed.Window().FocusReadyForBlur(),
-		}, nil
+		lifecycle := w.Lifecycle()
+		return automation.WindowState{Exists: true, Visible: lifecycle == woxui.WindowLifecycleVisible, Lifecycle: automationWindowLifecycle(lifecycle)}, nil
 	}
 	if strings.HasPrefix(instanceName, automationOverlayInstancePrefix) {
 		overlayID := strings.TrimSpace(strings.TrimPrefix(instanceName, automationOverlayInstancePrefix))
@@ -506,14 +555,8 @@ func (a *App) OpenAutomationSettings(path string) error {
 	if a.window == nil {
 		return errors.New("launcher window is not initialized")
 	}
-	var actionErr error
-	err := woxui.Call(func() {
-		actionErr = a.openSettings(settingWindowContext{Path: path, Source: "automation"})
-	})
-	if err != nil {
-		return err
-	}
-	return actionErr
+	// The helper calls back into Core while opening. Keep the parent UI thread free.
+	return a.openSettings(settingWindowContext{Path: path, Source: automationSettingsSource})
 }
 
 // HideAutomationWindow closes the launcher through its normal product path.
@@ -522,17 +565,14 @@ func (a *App) HideAutomationWindow() error {
 	if window == nil {
 		return errors.New("active window is not initialized")
 	}
+	if kind == automationSurfaceSettings {
+		return a.closeSettings()
+	}
 	var actionErr error
 	err := woxui.Call(func() {
 		switch kind {
 		case automationSurfaceOnboarding:
-			a.finishOnboarding()
-		case automationSurfaceSettings:
-			actionErr = a.closeSettings()
-		case automationSurfaceNotes:
-			if controller := a.activeNotesController(); controller != nil {
-				controller.hide()
-			}
+			a.onboarding.finishOnboarding()
 		default:
 			actionErr = a.hideWindow(true)
 		}

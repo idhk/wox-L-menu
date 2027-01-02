@@ -133,6 +133,40 @@ func TestTokenize(t *testing.T) {
 			},
 			hasError: false,
 		},
+		{
+			input:        "1_000_000 * 2",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.NewFromInt(1000000)},
+				{kind: reservedToken, str: "*"},
+				{kind: numberToken, val: decimal.NewFromInt(2)},
+				{kind: eosToken},
+			},
+			hasError: false,
+		},
+		{
+			input:        "3.141_592",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("3.141592")},
+				{kind: eosToken},
+			},
+			hasError: false,
+		},
+		{
+			input:        "1__000",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			hasError:     true,
+		},
+		{
+			input:        "1_000_",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			hasError:     true,
+		},
 		// Test Argument Separation Conflict: max(1, 2) with Comma Decimal (Space separates)
 		// Should parse as 1, separator, 2. But wait, token logic consumes comma as decimal if followed by digit.
 		// Space breaks the "followed by digit" check? No, space is after comma.
@@ -152,6 +186,208 @@ func TestTokenize(t *testing.T) {
 				{kind: eosToken},
 			},
 			hasError: false,
+		},
+		// Scientific notation
+		{
+			input:        "2.7e4",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("27000")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "2.3E-2",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("0.023")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e+5",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("100000")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        ".5e3",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("500")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "5.e3",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("5000")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e0",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e-0",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e04",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("10000")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1,000.5e2",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("100050")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1.000,5e2",
+			thousandsSep: ".",
+			decimalSep:   ",",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("100050")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1_000e3",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1000000")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "2.7e4 / 15",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("27000")},
+				{kind: reservedToken, str: "/"},
+				{kind: numberToken, val: decimal.RequireFromString("15")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e3 + e",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1000")},
+				{kind: reservedToken, str: "+"},
+				{kind: identToken, str: "e"},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "max(5,e)",
+			thousandsSep: ".",
+			decimalSep:   ",",
+			expected: []token{
+				{kind: identToken, str: "max"},
+				{kind: reservedToken, str: "("},
+				{kind: numberToken, val: decimal.RequireFromString("5")},
+				{kind: reservedToken, str: ","},
+				{kind: identToken, str: "e"},
+				{kind: reservedToken, str: ")"},
+				{kind: eosToken},
+			},
+		},
+		// A separator followed by more than 3 digits is not a thousands
+		// separator, so the comma separates the arguments here.
+		{
+			input:        "pow(2,1000)",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: identToken, str: "pow"},
+				{kind: reservedToken, str: "("},
+				{kind: numberToken, val: decimal.RequireFromString("2")},
+				{kind: reservedToken, str: ","},
+				{kind: numberToken, val: decimal.RequireFromString("1000")},
+				{kind: reservedToken, str: ")"},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1")},
+				{kind: identToken, str: "e"},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e+",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1")},
+				{kind: identToken, str: "e"},
+				{kind: reservedToken, str: "+"},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e 4",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			expected: []token{
+				{kind: numberToken, val: decimal.RequireFromString("1")},
+				{kind: identToken, str: "e"},
+				{kind: numberToken, val: decimal.RequireFromString("4")},
+				{kind: eosToken},
+			},
+		},
+		{
+			input:        "1e1001",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			hasError:     true,
+		},
+		{
+			input:        "1e-1001",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			hasError:     true,
+		},
+		{
+			input:        "1e99999999999999999999",
+			thousandsSep: ",",
+			decimalSep:   ".",
+			hasError:     true,
 		},
 	}
 
@@ -176,5 +412,16 @@ func TestTokenize(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestInvalidTokenErrorMultilineMultibyte(t *testing.T) {
+	_, err := tokenize("1+\u3000\n1$", ",", ".")
+	if err == nil {
+		t.Fatal("expected invalid token error")
+	}
+	want := "1+\u3000\n1$\n ^ invalid token"
+	if got := err.Error(); got != want {
+		t.Fatalf("Error() = %q, want %q", got, want)
 	}
 }

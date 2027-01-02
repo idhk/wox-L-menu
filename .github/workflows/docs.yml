@@ -5,9 +5,17 @@ on:
     branches: [master]
     paths:
       - "www/**"
+      - "screenshots/readme-theme-*.webp"
       - ".github/workflows/docs.yml"
+      - CHANGELOG.md
+      - CHANGELOG.zh_CN.md
+      - README.md
       - store-plugin.json
       - store-theme.json
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -21,6 +29,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       # Keep GitHub-owned JavaScript actions on Node 24-compatible majors; this changes the action runtime, not the docs Node version.
@@ -30,7 +39,7 @@ jobs:
           fetch-depth: 0 # Not strictly necessary for vitepress unless using lastUpdated
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.9.0
 
@@ -38,17 +47,29 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: "pnpm"
-          cache-dependency-path: "www/pnpm-lock.yaml"
 
       - name: Install dependencies
         run: cd www && pnpm install --frozen-lockfile
 
+      - name: Install social card fonts
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+
+      - name: Test plugin catalog loading
+        run: cd www && pnpm test:plugin-catalog
+
       - name: Build docs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cd www && pnpm docs:build
 
+      - name: Test release pages
+        run: cd www && pnpm test:release-pages
+
+      - name: Test social cards
+        run: cd www && pnpm test:social-cards
+
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: www/docs/.vitepress/dist
 
@@ -61,4 +82,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

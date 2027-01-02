@@ -76,23 +76,29 @@ func (c *ScrollController) EnsureVisible(start, end float32) bool {
 	if c == nil {
 		return false
 	}
-	if end < start {
-		start, end = end, start
-	}
 	c.mu.RLock()
 	offset := c.offset
 	viewport := c.viewport
 	c.mu.RUnlock()
+	next := scrollOffsetForRange(offset, viewport, start, end)
+	return next != offset && c.setOffset(next)
+}
+
+// Compute the target before layout can measure the content and clamp the offset.
+func scrollOffsetForRange(offset, viewport, start, end float32) float32 {
+	if end < start {
+		start, end = end, start
+	}
 	if viewport > 0 && end-start > viewport && start < offset+viewport && end > offset {
-		return false
+		return offset
 	}
 	if start < offset {
-		return c.setOffset(start)
+		return start
 	}
 	if end > offset+viewport {
-		return c.setOffset(end - viewport)
+		return end - viewport
 	}
-	return false
+	return offset
 }
 
 func (c *ScrollController) attach(context StateContext, onChanged func(float32)) *ScrollAttachment {
@@ -184,6 +190,7 @@ type scrollViewState struct {
 	internalController *ScrollController
 	attachment         *ScrollAttachment
 	keepVisiblePending bool
+	stickToEndPending  bool
 	hasGeometry        bool
 	viewport           float32
 	content            float32
@@ -194,6 +201,7 @@ func (s *scrollViewState) InitState(context StateContext, widget any) {
 	props := widget.(ScrollView)
 	s.updateBindings(context, props)
 	s.keepVisiblePending = props.KeepVisible != nil || props.KeepVisibleKey != ""
+	s.stickToEndPending = props.StickToEnd
 }
 
 // DidUpdateWidget rebinds an externally replaced controller without resetting its offset.
@@ -201,6 +209,9 @@ func (s *scrollViewState) DidUpdateWidget(context StateContext, oldWidget, newWi
 	oldProps := oldWidget.(ScrollView)
 	newProps := newWidget.(ScrollView)
 	s.updateBindings(context, newProps)
+	if newProps.StickToEnd && !oldProps.StickToEnd {
+		s.stickToEndPending = true
+	}
 	if !sameScrollRange(oldProps.KeepVisible, newProps.KeepVisible) || oldProps.KeepVisibleKey != newProps.KeepVisibleKey {
 		s.keepVisiblePending = newProps.KeepVisible != nil || newProps.KeepVisibleKey != ""
 	}
@@ -214,19 +225,31 @@ func (s *scrollViewState) Build(context StateContext, widget any) Widget {
 	primitive.Key = ""
 	primitive.ID = ""
 	primitive.Controller = nil
-	primitive.KeepVisible = nil
+	// Reapplying an unchanged target on every frame would undo manual scrolling.
+	if !s.keepVisiblePending || props.KeepVisibleKey != "" {
+		primitive.KeepVisible = nil
+	}
 	primitive.InitialOffset = 0
 	primitive.OnOffsetChanged = nil
 	primitive.OnGeometryChanged = nil
+	primitive.StickToEnd = false
 	primitive.Offset = s.controller.Offset()
 	primitive.dynamicController = s.controller
 	primitive.onEnsureVisible = s.controller.EnsureVisible
 	primitive.onGeometry = func(viewport, content float32, measuredKeepVisible *ScrollRange) {
 		geometryChanged := !s.hasGeometry || s.viewport != viewport || s.content != content
+		// Decide against the previous range before setGeometry clamps the offset.
+		// Otherwise an append would make a reader at the old end appear detached.
+		wasAtEnd := !s.hasGeometry || s.controller.Offset() >= max(float32(0), s.content-s.viewport)-1
+		followEnd := props.StickToEnd && (s.stickToEndPending || (geometryChanged && wasAtEnd))
+		s.stickToEndPending = false
 		s.hasGeometry = true
 		s.viewport = viewport
 		s.content = content
 		s.controller.setGeometry(viewport, content)
+		if followEnd {
+			s.controller.JumpTo(max(float32(0), content-viewport))
+		}
 		keepVisible := props.KeepVisible
 		if props.KeepVisibleKey != "" {
 			keepVisible = measuredKeepVisible
@@ -244,18 +267,38 @@ func (s *scrollViewState) Build(context StateContext, widget any) Widget {
 		id = string(props.Key)
 	}
 	return Gesture{ID: id, OnScrollHandled: func(delta woxui.Point) bool {
-		scrollDelta := delta.Y
-		if props.Horizontal {
-			scrollDelta = delta.X
-			if scrollDelta == 0 && props.MapVerticalWheel {
-				scrollDelta = delta.Y
-			}
-			if scrollDelta == 0 {
-				return false
-			}
+		scrollDelta := scrollWheelDelta(props.Horizontal, props.MapVerticalWheel, delta)
+		if scrollDelta == 0 {
+			return false
 		}
 		return s.controller.ScrollBy(-scrollDelta)
 	}, Child: primitive}
+}
+
+func absFloat32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// scrollWheelDelta returns the dominant-axis delta for this scroller, or 0 so
+// orthogonal gestures bubble to an enclosing scroller.
+func scrollWheelDelta(horizontal, mapVerticalWheel bool, delta woxui.Point) float32 {
+	absX, absY := absFloat32(delta.X), absFloat32(delta.Y)
+	if !horizontal {
+		if absY == 0 || absX > absY {
+			return 0
+		}
+		return delta.Y
+	}
+	if absX > absY {
+		return delta.X
+	}
+	if mapVerticalWheel && absY > 0 {
+		return delta.Y
+	}
+	return 0
 }
 
 // sameScrollRange compares declarative visibility targets by value across immutable rebuilds.

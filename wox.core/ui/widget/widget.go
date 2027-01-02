@@ -3,6 +3,7 @@ package widget
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -15,7 +16,7 @@ type Widget interface {
 }
 
 // MeasureStateless returns the natural size of a widget tree that does not contain retained State.
-func MeasureStateless(window HostServices, widget Widget, width float32) woxui.Size {
+func MeasureStateless(window TextMeasurer, widget Widget, width float32) woxui.Size {
 	if widget == nil {
 		return woxui.Size{}
 	}
@@ -61,15 +62,27 @@ func (w frameWorkCounters) metrics(textDraws, imageDraws int) woxui.FrameWorkMet
 }
 
 type context struct {
-	window    textMeasurer
-	animation animationFrame
-	dynamic   *dynamicUse
-	damage    *frameDamageTracker
-	debug     *repaintDebugFrame
-	elements  *elementTree
-	element   *stateElement
-	work      *frameWorkCounters
-	scroll    *scrollLayoutEnv
+	window       textMeasurer
+	animation    animationFrame
+	dynamic      *dynamicUse
+	damage       *frameDamageTracker
+	debug        *repaintDebugFrame
+	elements     *elementTree
+	element      *stateElement
+	work         *frameWorkCounters
+	scroll       *scrollLayoutEnv
+	viewportPass *viewportPass
+	// incrementalOff is resolved once per Host frame because reading the kill-switch
+	// environment variable for every Boundary showed up in layout profiles.
+	incrementalOff bool
+}
+
+// incrementalDisabledFor uses the frame's resolved flag inside a Host and the environment elsewhere.
+func (c context) incrementalDisabledFor() bool {
+	if c.elements != nil {
+		return c.incrementalOff
+	}
+	return incrementalDisabled()
 }
 
 func (c context) withElement(element *stateElement) context {
@@ -129,22 +142,48 @@ func (c constraints) constrainNode(result *node) *node {
 }
 
 type node struct {
-	id         woxui.AccessibilityNodeID
-	key        Key
-	kind       string
-	parent     *node
-	bounds     woxui.Rect
-	paint      func(*woxui.DisplayList, woxui.Rect)
-	gesture    *gesture
-	focus      *focusBehavior
-	scope      *focusScopeBehavior
-	semantic   *semanticBehavior
-	scroll     *scrollBehavior
-	caret      bool
-	caretPaint func(*woxui.DisplayList, woxui.Rect, bool, bool)
-	clip       bool
-	children   []*node
-	boundary   *boundaryCache
+	paintScope          *PaintScope
+	dragRegion          *DragRegion
+	id                  woxui.AccessibilityNodeID
+	key                 Key
+	kind                string
+	identityIndex       int
+	identityDup         bool
+	parent              *node
+	bounds              woxui.Rect
+	paint               func(*woxui.DisplayList, woxui.Rect)
+	capturePaint        func(*woxui.PaintSnapshot)
+	snapshotScope       bool
+	snapshotPaint       func()
+	gesture             *gesture
+	focus               *focusBehavior
+	onFocusWithin       func(bool)
+	shortcuts           *shortcutBehavior
+	scope               *focusScopeBehavior
+	semantic            *semanticBehavior
+	scroll              *scrollBehavior
+	caret               bool
+	floating            bool
+	materialMargin      float32
+	caretPaint          func(*woxui.DisplayList, woxui.Rect, bool, bool)
+	fadeTop, fadeBottom float32
+	fadeRight           float32
+	fadeRightInset      float32
+	clip                bool
+	textTruncated       bool
+	opacity             *float32
+	transform           *woxui.AffineTransform
+	paintMatrix         woxui.AffineTransform
+	paintTransformed    bool
+	paintOutsets        Insets
+	paintBounds         woxui.Rect
+	hasPaintOverflow    bool
+	cullBounds          woxui.Rect
+	hasPaintSideEffect  bool
+	cullReady           bool
+	children            []*node
+	boundary            *boundaryCache
+	viewport            *viewportQuery
 }
 
 func (n *node) place(x, y float32) {
@@ -153,22 +192,27 @@ func (n *node) place(x, y float32) {
 }
 
 func (n *node) hitTest(point woxui.Point) *node {
-	return n.hitTestAt(point, woxui.Point{})
+	return n.hitTestAt(point, woxui.Point{}, false)
 }
 
-// hitTestAt hit-tests against window-space bounds accumulated from origin.
-func (n *node) hitTestAt(point woxui.Point, origin woxui.Point) *node {
+func (n *node) hitTestDrop(point woxui.Point) *node {
+	return n.hitTestAt(point, woxui.Point{}, true)
+}
+
+// Drop-only regions participate during a drag. Ordinary presses on their empty
+// space must still reach controls behind them, including the window title bar.
+func (n *node) hitTestAt(point woxui.Point, origin woxui.Point, includeDropRegions bool) *node {
 	bounds := offsetRect(n.bounds, origin)
 	if !containsPoint(bounds, point) {
 		return nil
 	}
 	childOrigin := woxui.Point{X: bounds.X, Y: bounds.Y}
 	for index := len(n.children) - 1; index >= 0; index-- {
-		if hit := n.children[index].hitTestAt(point, childOrigin); hit != nil {
+		if hit := n.children[index].hitTestAt(point, childOrigin, includeDropRegions); hit != nil {
 			return hit
 		}
 	}
-	if n.gesture != nil {
+	if n.gesture != nil || (n.dragRegion != nil && (includeDropRegions || n.dragRegion.SourceType != "")) {
 		return n
 	}
 	// Modal scopes are opaque pointer surfaces. Returning the scope for an otherwise
@@ -216,26 +260,41 @@ func UniformInsets(value float32) Insets {
 
 // Container paints an optional background and positions one child.
 type Container struct {
-	Width             float32
-	Height            float32
-	Padding           Insets
-	Color             woxui.Color
+	Surface *ImageSurface
+	Width   float32
+	Height  float32
+	Padding Insets
+	Color   woxui.Color
+	// Floating marks a surface that floats above other content in the same window
+	// (dialog, menu, tooltip, action panel). Color and BorderColor then describe the
+	// tint and edge of a platform floating material (see
+	// woxui.DisplayList.FloatingMaterial), which samples the content underneath where
+	// the platform supports it; elsewhere they are painted exactly as usual.
+	// BorderWidth controls the edge independently of the material; zero disables it.
+	Floating          bool
+	Material          *woxui.FloatingMaterialStyle
 	BorderColor       woxui.Color
 	BorderWidth       float32
+	TopBorderColor    woxui.Color
+	TopBorderWidth    float32
 	LeftBorderColor   woxui.Color
 	LeftBorderWidth   float32
 	RightBorderColor  woxui.Color
 	RightBorderWidth  float32
 	BottomBorderColor woxui.Color
 	BottomBorderWidth float32
-	Radius            float32
-	Child             Widget
+	// EdgeBordersOnTop keeps side borders visible when the child paints opaque chrome.
+	EdgeBordersOnTop bool
+	Radius           float32
+	Child            Widget
 }
 
-// Align positions one child inside a fixed box using normalized axis factors.
+// Align positions one child using normalized axis factors.
 type Align struct {
-	Width      float32
-	Height     float32
+	Width  float32
+	Height float32
+	// MinHeight without Height lets scroll content grow beyond a short viewport.
+	MinHeight  float32
 	Horizontal float32
 	Vertical   float32
 	Child      Widget
@@ -269,11 +328,19 @@ func (w Align) layout(ctx context, available constraints) *node {
 	}
 	width = available.constrainWidth(width)
 	height = available.constrainHeight(height)
+	var child *node
+	var childHeight float32
+	if w.Child != nil {
+		child = w.Child.layout(ctx, constraints{width: width, height: height})
+		childHeight = child.bounds.Height
+	}
+	if w.Height == 0 && w.MinHeight > 0 {
+		height = available.constrainHeight(max(w.MinHeight, childHeight))
+	}
 	result := &node{bounds: woxui.Rect{Width: width, Height: height}}
-	if w.Child == nil {
+	if child == nil {
 		return result
 	}
-	child := w.Child.layout(ctx, constraints{width: width, height: height})
 	horizontal := min(max(float32(0), w.Horizontal), float32(1))
 	vertical := min(max(float32(0), w.Vertical), float32(1))
 	child.place(max(float32(0), width-child.bounds.Width)*horizontal, max(float32(0), height-child.bounds.Height)*vertical)
@@ -316,6 +383,15 @@ func (w LayoutBuilder) layout(ctx context, available constraints) *node {
 	return child.layout(ctx, available)
 }
 
+// shiftScrollEnv translates the enclosing vertical scroll viewport into a
+// child's local Y coordinate space so nested LazyLists virtualize accurately.
+func shiftScrollEnv(env *scrollLayoutEnv, deltaY float32) *scrollLayoutEnv {
+	if env == nil || deltaY == 0 {
+		return env
+	}
+	return &scrollLayoutEnv{offset: env.offset - deltaY, viewport: env.viewport}
+}
+
 func (w Container) layout(ctx context, available constraints) *node {
 	contentWidth := available.width
 	if w.Width > 0 {
@@ -329,7 +405,9 @@ func (w Container) layout(ctx context, available constraints) *node {
 	contentHeight = max(0, contentHeight-w.Padding.Top-w.Padding.Bottom)
 	var child *node
 	if w.Child != nil {
-		child = w.Child.layout(ctx, constraints{width: contentWidth, height: contentHeight})
+		childCtx := ctx
+		childCtx.scroll = shiftScrollEnv(ctx.scroll, w.Padding.Top)
+		child = w.Child.layout(childCtx, constraints{width: contentWidth, height: contentHeight})
 		child.place(w.Padding.Left, w.Padding.Top)
 	}
 	width := w.Width
@@ -349,25 +427,25 @@ func (w Container) layout(ctx context, available constraints) *node {
 	width = available.constrainWidth(width)
 	height = available.constrainHeight(height)
 	result := &node{bounds: woxui.Rect{Width: width, Height: height}}
-	if w.Color.A != 0 || (w.BorderColor.A != 0 && w.BorderWidth > 0) || containerHasEdgeBorder(w) {
-		result.paint = func(displayList *woxui.DisplayList, bounds woxui.Rect) {
-			if w.Color.A != 0 {
-				displayList.FillRoundedRect(bounds, w.Radius, w.Color)
-			}
-			if w.BorderColor.A != 0 && w.BorderWidth > 0 {
-				displayList.StrokeRoundedRect(bounds, w.Radius, w.BorderWidth, w.BorderColor)
-			}
-			paintContainerEdgeBorders(displayList, bounds, w)
-		}
+	if w.Floating {
+		result.floating = true
+		result.materialMargin = 3 * w.Material.Resolved().Sigma
+		result.paint = w.PaintBackground
+	} else if w.Color.A != 0 || (w.BorderColor.A != 0 && w.BorderWidth > 0) || containerHasEdgeBorder(w) || w.Surface != nil {
+		result.paint = w.PaintBackground
 	}
 	if child != nil {
 		result.children = []*node{child}
+	}
+	if w.Surface != nil && (w.Surface.InnerShadow != nil || w.Surface.Overlay != nil) || w.EdgeBordersOnTop && containerHasEdgeBorder(w) {
+		result.children = append(result.children, &node{bounds: result.bounds, paint: w.PaintForeground})
 	}
 	return result
 }
 
 func containerHasEdgeBorder(w Container) bool {
-	return (w.LeftBorderColor.A != 0 && w.LeftBorderWidth > 0) ||
+	return (w.TopBorderColor.A != 0 && w.TopBorderWidth > 0) ||
+		(w.LeftBorderColor.A != 0 && w.LeftBorderWidth > 0) ||
 		(w.RightBorderColor.A != 0 && w.RightBorderWidth > 0) ||
 		(w.BottomBorderColor.A != 0 && w.BottomBorderWidth > 0)
 }
@@ -375,21 +453,35 @@ func containerHasEdgeBorder(w Container) bool {
 // paintContainerEdgeBorders draws per-side strokes inside the box. Horizontal
 // edges own shared corners so adjacent 1px sides do not darken the same pixel.
 func paintContainerEdgeBorders(displayList *woxui.DisplayList, bounds woxui.Rect, w Container) {
-	bottom := float32(0)
-	if w.BottomBorderColor.A != 0 && w.BottomBorderWidth > 0 {
-		bottom = min(w.BottomBorderWidth, bounds.Height)
-		displayList.FillRect(woxui.Rect{X: bounds.X, Y: bounds.Y + bounds.Height - bottom, Width: bounds.Width, Height: bottom}, w.BottomBorderColor)
+	// Intersect each edge strip with the rounded silhouette so it cannot cover the corners.
+	paintEdge := func(edge woxui.Rect, color woxui.Color) {
+		if w.Radius <= 0 {
+			displayList.FillRect(edge, color)
+			return
+		}
+		displayList.PushClipRect(edge)
+		displayList.FillRoundedRect(bounds, w.Radius, color)
+		displayList.PopClipRect()
 	}
-	innerHeight := max(float32(0), bounds.Height-bottom)
+	top, bottom := float32(0), float32(0)
+	if w.TopBorderColor.A != 0 && w.TopBorderWidth > 0 {
+		top = min(w.TopBorderWidth, bounds.Height)
+		paintEdge(woxui.Rect{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: top}, w.TopBorderColor)
+	}
+	if w.BottomBorderColor.A != 0 && w.BottomBorderWidth > 0 {
+		bottom = min(w.BottomBorderWidth, bounds.Height-top)
+		paintEdge(woxui.Rect{X: bounds.X, Y: bounds.Y + bounds.Height - bottom, Width: bounds.Width, Height: bottom}, w.BottomBorderColor)
+	}
+	innerHeight := max(float32(0), bounds.Height-top-bottom)
 	if innerHeight <= 0 {
 		return
 	}
 	if w.LeftBorderColor.A != 0 && w.LeftBorderWidth > 0 {
-		displayList.FillRect(woxui.Rect{X: bounds.X, Y: bounds.Y, Width: min(w.LeftBorderWidth, bounds.Width), Height: innerHeight}, w.LeftBorderColor)
+		paintEdge(woxui.Rect{X: bounds.X, Y: bounds.Y + top, Width: min(w.LeftBorderWidth, bounds.Width), Height: innerHeight}, w.LeftBorderColor)
 	}
 	if w.RightBorderColor.A != 0 && w.RightBorderWidth > 0 {
 		width := min(w.RightBorderWidth, bounds.Width)
-		displayList.FillRect(woxui.Rect{X: bounds.X + bounds.Width - width, Y: bounds.Y, Width: width, Height: innerHeight}, w.RightBorderColor)
+		paintEdge(woxui.Rect{X: bounds.X + bounds.Width - width, Y: bounds.Y + top, Width: width, Height: innerHeight}, w.RightBorderColor)
 	}
 }
 
@@ -430,6 +522,20 @@ type Flex struct {
 	Children           []Widget
 }
 
+// AlignSelf overrides the containing Flex's cross-axis alignment for one item.
+// It can wrap or be wrapped by Expanded/Flexible and is transparent outside Flex.
+type AlignSelf struct {
+	Alignment CrossAxisAlignment
+	Child     Widget
+}
+
+func (w AlignSelf) layout(ctx context, available constraints) *node {
+	if w.Child == nil {
+		return &node{}
+	}
+	return w.Child.layout(ctx, available)
+}
+
 // Expanded gives its child a weighted share of the remaining Flex main-axis extent.
 type Expanded struct {
 	Flex  float32
@@ -457,11 +563,16 @@ func (w Flexible) layout(ctx context, available constraints) *node {
 }
 
 // StackChild positions one child by insets; stretch fills between opposite insets and takes precedence over anchoring.
+// When AnchorKey is set, the child is positioned relative to a keyed descendant already laid out in an earlier
+// sibling, aligned left or right (AnchorRight), placed above by AnchorGap, and flipped below or pinned inside
+// the visible scroll band when clipped.
 type StackChild struct {
 	Left          float32
 	Top           float32
 	Right         float32
 	Bottom        float32
+	AnchorKey     Key
+	AnchorGap     float32
 	AnchorRight   bool
 	AnchorBottom  bool
 	StretchWidth  bool
@@ -471,9 +582,10 @@ type StackChild struct {
 
 // Stack overlays children in declaration order; later children receive pointer events first.
 type Stack struct {
-	Width    float32
-	Height   float32
-	Children []StackChild
+	Width            float32
+	Height           float32
+	SizeToFirstChild bool
+	Children         []StackChild
 }
 
 // ScrollRange identifies a content interval that a retained ScrollView should keep visible.
@@ -484,6 +596,8 @@ type ScrollRange struct {
 
 // ScrollView clips a larger child and optionally retains its own offset when Key is set.
 type ScrollView struct {
+	// EdgeFade is the optional logical fade length for edges with hidden content.
+	EdgeFade      float32
 	Key           Key
 	ID            string
 	Width         float32
@@ -495,7 +609,10 @@ type ScrollView struct {
 	// MapVerticalWheel lets a standalone horizontal strip consume an ordinary
 	// mouse wheel. Nested strips must leave this unset so vertical wheels still
 	// reach the outer list instead of sliding the inner content sideways.
-	MapVerticalWheel  bool
+	MapVerticalWheel bool
+	// StickToEnd starts at the trailing edge and follows geometry changes while
+	// the user remains there. Scrolling away suspends following until they return.
+	StickToEnd        bool
 	Offset            float32
 	InitialOffset     float32
 	Controller        *ScrollController
@@ -513,15 +630,38 @@ type ScrollView struct {
 type Clip struct {
 	Width  float32
 	Height float32
-	Child  Widget
+	// SizeToChild clips to the child's constrained layout bounds without imposing
+	// a new viewport size. Width/Height are ignored in this mode.
+	SizeToChild bool
+	// OverflowX lets children lay out wider than the clip bounds for side-by-side split previews.
+	OverflowX bool
+	// OverflowY preserves a full-height scene when a transform scales it into the clip.
+	OverflowY bool
+	Child     Widget
 }
 
 func (w Clip) layout(ctx context, available constraints) *node {
+	if w.SizeToChild {
+		result := &node{clip: true}
+		if w.Child != nil {
+			child := available.constrainNode(w.Child.layout(ctx, available))
+			result.bounds.Width, result.bounds.Height = child.bounds.Width, child.bounds.Height
+			result.children = []*node{child}
+		}
+		return available.constrainNode(result)
+	}
 	width := available.constrainWidth(min(w.Width, available.width))
 	height := available.constrainHeight(min(w.Height, available.height))
 	result := &node{bounds: woxui.Rect{Width: width, Height: height}, clip: true}
 	if w.Child != nil {
-		result.children = []*node{w.Child.layout(ctx, constraints{width: width, height: height})}
+		childWidth, childHeight := width, height
+		if w.OverflowY {
+			childHeight = math.MaxFloat32
+		}
+		if w.OverflowX {
+			childWidth = math.MaxFloat32
+		}
+		result.children = []*node{w.Child.layout(ctx, constraints{width: childWidth, height: childHeight})}
 	}
 	return result
 }
@@ -533,7 +673,12 @@ func (w ScrollView) layout(ctx context, available constraints) *node {
 			CreateState: func() State { return &scrollViewState{} },
 		}).layout(ctx, available)
 	}
-	ctx.useScroll(w.dynamicController, w.Offset)
+	// The outermost scroll owns the pass. Nested scrolls share it and only
+	// add their own axis, so a picture must be inside every ancestor viewport.
+	ownsViewport := ctx.viewportPass == nil
+	if ownsViewport {
+		ctx.viewportPass = &viewportPass{}
+	}
 	width := available.width
 	if w.Width > 0 {
 		width = available.constrainWidth(w.Width)
@@ -544,17 +689,32 @@ func (w ScrollView) layout(ctx context, available constraints) *node {
 	} else if w.MaxHeight > 0 {
 		height = available.constrainHeight(w.MaxHeight)
 	}
+	// Use the new range before lazy children choose their rows. Waiting for
+	// onGeometry would paint the new selection at the old offset for one frame.
+	if w.dynamicController != nil && w.KeepVisible != nil {
+		viewport := height
+		if w.Horizontal {
+			viewport = width
+		}
+		w.Offset = scrollOffsetForRange(w.Offset, viewport, w.KeepVisible.Start, w.KeepVisible.End)
+	}
+	ctx.useScroll(w.dynamicController, w.Offset)
 	if w.Horizontal {
 		contentWidth := max(width, w.ContentWidth)
-		scroll := &scrollLayoutEnv{offset: max(float32(0), w.Offset), viewport: width}
+		// ctx.scroll carries the vertical scroll viewport for LazyList/LazyGrid
+		// and anchored popovers, so horizontal scrollers must preserve it.
 		var child *node
 		if w.Child != nil {
-			childCtx := ctx
-			childCtx.scroll = scroll
-			child = w.Child.layout(childCtx, constraints{width: math.MaxFloat32, height: height})
+			child = w.Child.layout(ctx, constraints{width: math.MaxFloat32, height: height})
 			contentWidth = max(contentWidth, child.bounds.Width)
 		}
-		offset := min(max(float32(0), scroll.offset), max(float32(0), contentWidth-width))
+		offset := min(max(float32(0), w.Offset), max(float32(0), contentWidth-width))
+		if ctx.viewportPass.hasSlots {
+			publishScrollViewport(child, offset, width, true)
+			if ownsViewport {
+				flushScrollViewport(child)
+			}
+		}
 		if w.onGeometry != nil {
 			w.onGeometry(width, contentWidth, scrollChildRange(child, w.KeepVisibleKey, true))
 		} else if w.OnGeometryChanged != nil {
@@ -585,12 +745,22 @@ func (w ScrollView) layout(ctx context, available constraints) *node {
 		contentHeight = max(height, max(w.ContentHeight, child.bounds.Height))
 	}
 	offset := min(max(float32(0), scroll.offset), max(float32(0), contentHeight-height))
+	if ctx.viewportPass.hasSlots {
+		publishScrollViewport(child, offset, height, false)
+		if ownsViewport {
+			flushScrollViewport(child)
+		}
+	}
 	if w.onGeometry != nil {
 		w.onGeometry(height, contentHeight, scrollChildRange(child, w.KeepVisibleKey, false))
 	} else if w.OnGeometryChanged != nil {
 		w.OnGeometryChanged(height, contentHeight)
 	}
 	result := &node{bounds: woxui.Rect{Width: width, Height: height}, clip: true}
+	if w.EdgeFade > 0 && width > 0 && height > 0 {
+		result.fadeTop = min(w.EdgeFade, offset)
+		result.fadeBottom = min(w.EdgeFade, max(float32(0), contentHeight-height-offset))
+	}
 	if w.onEnsureVisible != nil {
 		result.scroll = &scrollBehavior{offset: offset, ensureVisible: w.onEnsureVisible}
 	}
@@ -653,24 +823,107 @@ func findNodeByKey(root *node, key Key) *node {
 	return nil
 }
 
+// findNodeBounds returns the keyed descendant's bounds relative to root's parent origin.
+func findNodeBounds(root *node, key Key, originX, originY float32) (woxui.Rect, bool) {
+	if root == nil {
+		return woxui.Rect{}, false
+	}
+	x := originX + root.bounds.X
+	y := originY + root.bounds.Y
+	if root.key == key {
+		return woxui.Rect{X: x, Y: y, Width: root.bounds.Width, Height: root.bounds.Height}, true
+	}
+	for _, child := range root.children {
+		if bounds, found := findNodeBounds(child, key, x, y); found {
+			return bounds, true
+		}
+	}
+	return woxui.Rect{}, false
+}
+
 func (w Stack) layout(ctx context, available constraints) *node {
-	width := w.Width
-	if width <= 0 {
-		width = available.width
+	var width, height float32
+	var result *node
+	startIndex := 0
+	if w.SizeToFirstChild && len(w.Children) > 0 && w.Children[0].Child != nil {
+		firstPos := w.Children[0]
+		first := firstPos.Child.layout(ctx, available)
+		if firstPos.Left != 0 || firstPos.Top != 0 {
+			first.place(firstPos.Left, firstPos.Top)
+		}
+		width = available.constrainWidth(first.bounds.Width)
+		height = available.constrainHeight(first.bounds.Height)
+		result = &node{bounds: woxui.Rect{Width: width, Height: height}, children: []*node{first}}
+		startIndex = 1
 	} else {
+		width = w.Width
+		if width <= 0 {
+			width = available.width
+		} else {
+			width = available.constrainWidth(width)
+		}
+		height = w.Height
+		if height <= 0 {
+			height = available.height
+		} else {
+			height = available.constrainHeight(height)
+		}
 		width = available.constrainWidth(width)
-	}
-	height := w.Height
-	if height <= 0 {
-		height = available.height
-	} else {
 		height = available.constrainHeight(height)
+		result = &node{bounds: woxui.Rect{Width: width, Height: height}}
 	}
-	width = available.constrainWidth(width)
-	height = available.constrainHeight(height)
-	result := &node{bounds: woxui.Rect{Width: width, Height: height}}
-	for _, positioned := range w.Children {
+	for _, positioned := range w.Children[startIndex:] {
 		if positioned.Child == nil {
+			continue
+		}
+		if positioned.AnchorKey != "" {
+			var anchor woxui.Rect
+			found := false
+			for _, sibling := range result.children {
+				if bounds, ok := findNodeBounds(sibling, positioned.AnchorKey, 0, 0); ok {
+					anchor = bounds
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			childConstraints := constraints{width: width, height: height}
+			child := childConstraints.constrainNode(positioned.Child.layout(ctx, childConstraints))
+			x := anchor.X + positioned.Left
+			if positioned.AnchorRight {
+				x = anchor.X + anchor.Width - child.bounds.Width - positioned.Right
+			}
+			x = min(max(float32(0), x), max(float32(0), width-child.bounds.Width))
+			gap := max(float32(0), positioned.AnchorGap)
+			minTop := float32(0)
+			maxBottom := height
+			inScrollViewport := false
+			if ctx.scroll != nil && ctx.scroll.viewport > 0 {
+				viewTop := ctx.scroll.offset
+				viewBottom := ctx.scroll.offset + ctx.scroll.viewport
+				if anchor.Y+anchor.Height > viewTop && anchor.Y < viewBottom {
+					inScrollViewport = true
+					minTop = max(float32(0), viewTop+4)
+					maxBottom = viewBottom - 4
+				}
+			}
+			y := anchor.Y - gap - child.bounds.Height
+			if y < minTop {
+				below := anchor.Y + anchor.Height + gap
+				if !inScrollViewport || below+child.bounds.Height <= maxBottom {
+					y = below
+				} else {
+					y = min(max(minTop, anchor.Y+gap), max(minTop, anchor.Y+anchor.Height-child.bounds.Height-gap))
+				}
+			}
+			y = max(float32(0), y)
+			if w.SizeToFirstChild && y+child.bounds.Height > result.bounds.Height {
+				result.bounds.Height = available.constrainHeight(y + child.bounds.Height)
+			}
+			child.place(x, y)
+			result.children = append(result.children, child)
 			continue
 		}
 		childWidth := max(float32(0), width-positioned.Left)
@@ -708,7 +961,7 @@ func (w Flex) layout(ctx context, available constraints) *node {
 	if !enhanced {
 		for _, child := range w.Children {
 			switch child.(type) {
-			case Expanded, Flexible:
+			case Expanded, Flexible, AlignSelf:
 				enhanced = true
 			}
 			if enhanced {
@@ -725,6 +978,7 @@ func (w Flex) layout(ctx context, available constraints) *node {
 		flex   float32
 		flexed bool
 		tight  bool
+		align  CrossAxisAlignment
 		node   *node
 	}
 
@@ -734,17 +988,21 @@ func (w Flex) layout(ctx context, available constraints) *node {
 		if childWidget == nil {
 			continue
 		}
-		child := flexChild{widget: childWidget}
-		if expanded, ok := childWidget.(Expanded); ok {
-			child.widget = expanded.Child
-			child.flex = expanded.Flex
-			child.flexed = true
-			child.tight = true
-		}
-		if flexible, ok := childWidget.(Flexible); ok {
-			child.widget = flexible.Child
-			child.flex = flexible.Flex
-			child.flexed = true
+		child := flexChild{widget: childWidget, align: w.CrossAxisAlignment}
+		// Layout metadata stays outside the actual widget, preserving its identity
+		// and avoiding an extra alignment box that would hide intrinsic dimensions.
+	unwrap:
+		for {
+			switch item := child.widget.(type) {
+			case AlignSelf:
+				child.align, child.widget = item.Alignment, item.Child
+			case Expanded:
+				child.flex, child.flexed, child.tight, child.widget = item.Flex, true, true, item.Child
+			case Flexible:
+				child.flex, child.flexed, child.tight, child.widget = item.Flex, true, false, item.Child
+			default:
+				break unwrap
+			}
 		}
 		if child.flexed {
 			if child.flex <= 0 {
@@ -770,19 +1028,25 @@ func (w Flex) layout(ctx context, available constraints) *node {
 	mainBounded := mainAvailable < math.MaxFloat32
 	totalGap := w.Gap * float32(len(children)-1)
 	fixedExtent := float32(0)
+	sawFlexed := false
 	for index := range children {
 		if children[index].flex > 0 && mainBounded {
+			sawFlexed = true
 			continue
 		}
 		childAvailable := available.loose()
-		if w.CrossAxisAlignment == CrossAxisStretch {
+		if children[index].align == CrossAxisStretch {
 			if w.Axis == Horizontal && available.height < math.MaxFloat32 {
 				childAvailable = childAvailable.tightHeight(available.height)
 			} else if w.Axis == Vertical && available.width < math.MaxFloat32 {
 				childAvailable = childAvailable.tightWidth(available.width)
 			}
 		}
-		children[index].node = childAvailable.constrainNode(children[index].widget.layout(ctx, childAvailable))
+		childCtx := ctx
+		if w.Axis == Vertical && w.MainAxisAlignment == MainAxisStart && !sawFlexed {
+			childCtx.scroll = shiftScrollEnv(ctx.scroll, fixedExtent+w.Gap*float32(index))
+		}
+		children[index].node = childAvailable.constrainNode(children[index].widget.layout(childCtx, childAvailable))
 		fixedExtent += flexMainExtent(children[index].node, w.Axis)
 	}
 	remaining := max(float32(0), mainAvailable-fixedExtent-totalGap)
@@ -803,7 +1067,7 @@ func (w Flex) layout(ctx context, available constraints) *node {
 				childAvailable = childAvailable.tightHeight(share)
 			}
 		}
-		if w.CrossAxisAlignment == CrossAxisStretch {
+		if children[index].align == CrossAxisStretch {
 			if w.Axis == Horizontal && available.height < math.MaxFloat32 {
 				childAvailable = childAvailable.tightHeight(available.height)
 			} else if w.Axis == Vertical && available.width < math.MaxFloat32 {
@@ -856,7 +1120,7 @@ func (w Flex) layout(ctx context, available constraints) *node {
 
 	cursor := startOffset
 	for _, child := range children {
-		crossX, crossY := flexChildOffset(child.node, w.Axis, crossExtent, w.CrossAxisAlignment)
+		crossX, crossY := flexChildOffset(child.node, w.Axis, crossExtent, child.align)
 		child.node.place(crossX, crossY)
 		if w.Axis == Horizontal {
 			child.node.place(cursor, 0)
@@ -884,7 +1148,11 @@ func (w Flex) layoutSequential(ctx context, available constraints) *node {
 			continue
 		}
 		childAvailable := available.loose()
-		child := childAvailable.constrainNode(childWidget.layout(ctx, childAvailable))
+		childCtx := ctx
+		if w.Axis == Vertical {
+			childCtx.scroll = shiftScrollEnv(ctx.scroll, cursor)
+		}
+		child := childAvailable.constrainNode(childWidget.layout(childCtx, childAvailable))
 		if w.Axis == Horizontal {
 			child.place(cursor, 0)
 			cursor += child.bounds.Width + w.Gap
@@ -924,6 +1192,10 @@ func (w Flex) layoutSequential(ctx context, available constraints) *node {
 	return available.constrainNode(result)
 }
 
+// overflowLocationDepth keeps an overflow location identifying but short. The
+// innermost ancestors name the control; the outer shell adds no information.
+const overflowLocationDepth = 6
+
 // recordLayoutOverflow exposes clipped content while repaint diagnostics are enabled.
 func recordLayoutOverflow(ctx context, layout string, axis Axis, contentExtent, availableExtent float32) {
 	if availableExtent >= math.MaxFloat32 || contentExtent <= availableExtent+0.5 || ctx.debug == nil || ctx.elements == nil {
@@ -933,7 +1205,40 @@ func recordLayoutOverflow(ctx context, layout string, axis Axis, contentExtent, 
 	if axis == Vertical {
 		axisLabel = "vertical"
 	}
-	ctx.elements.diagnostics = append(ctx.elements.diagnostics, fmt.Sprintf("%s %s overflowed by %.1f logical pixels", axisLabel, layout, contentExtent-availableExtent))
+	// Both extents are reported because the overflow amount alone hides the scale it
+	// came from. A window collapsed to zero during a hide or resize transition and a
+	// genuinely oversized child produce the same delta but need opposite fixes.
+	ctx.elements.diagnostics = append(ctx.elements.diagnostics, fmt.Sprintf("%s %s overflowed by %.1f logical pixels (content %.1f, available %.1f) in %s", axisLabel, layout, contentExtent-availableExtent, contentExtent, availableExtent, overflowLocation(ctx.element)))
+}
+
+// overflowLocation names the widget subtree that produced an overflow. Without it
+// a diagnostic reports only the layout kind, which cannot be traced to a control.
+func overflowLocation(element *stateElement) string {
+	segments := make([]string, 0, overflowLocationDepth)
+	for current := element; current != nil && len(segments) < overflowLocationDepth; current = current.parent {
+		if current.widgetType == nil {
+			continue
+		}
+		segment := current.widgetType.Name()
+		if segment == "" {
+			segment = current.widgetType.String()
+		}
+		if current.key != "" {
+			segment += "{" + string(current.key) + "}"
+		}
+		segments = append(segments, segment)
+	}
+	if len(segments) == 0 {
+		// The synthetic tree root carries no widget type, so a layout composed above
+		// every Stateful widget collects no segments. Naming it separates a top-level
+		// window layout from a detached tree, which used to report the same nothing.
+		if element != nil {
+			return "window root"
+		}
+		return "unknown widget"
+	}
+	slices.Reverse(segments)
+	return strings.Join(segments, "/")
 }
 
 func flexMainExtent(child *node, axis Axis) float32 {
@@ -966,9 +1271,11 @@ func flexChildOffset(child *node, axis Axis, crossExtent float32, alignment Cros
 
 // Wrap lays children horizontally and starts a new run when width is exhausted.
 type Wrap struct {
-	Gap      float32
-	RunGap   float32
-	Children []Widget
+	Gap    float32
+	RunGap float32
+	// CenterRuns centers each row within the widest row of the wrap.
+	CenterRuns bool
+	Children   []Widget
 }
 
 // Grid lays children into equal-width columns and rows measured from their tallest cells.
@@ -1081,6 +1388,20 @@ func (w Wrap) layout(ctx context, available constraints) *node {
 		result.children = append(result.children, child)
 	}
 	result.bounds.Height = y + runHeight
+	if w.CenterRuns && y > 0 {
+		for start := 0; start < len(result.children); {
+			end := start + 1
+			for end < len(result.children) && result.children[end].bounds.Y == result.children[start].bounds.Y {
+				end++
+			}
+			last := result.children[end-1].bounds
+			offset := (result.bounds.Width - last.X - last.Width) / 2
+			for _, child := range result.children[start:end] {
+				child.place(offset, 0)
+			}
+			start = end
+		}
+	}
 	recordLayoutOverflow(ctx, "wrap", Vertical, result.bounds.Height, available.height)
 	return available.constrainNode(result)
 }
@@ -1091,6 +1412,7 @@ type Text struct {
 	Style     woxui.TextStyle
 	Color     woxui.Color
 	Underline bool
+	Strike    bool
 }
 
 // TextBlock wraps and clips text in Go so every renderer receives the same shaped line boxes.
@@ -1101,15 +1423,20 @@ type TextBlock struct {
 	Width      float32
 	Height     float32
 	LineHeight float32
-	MaxLines   int
-	Centered   bool
+	// MinLineHeight lets the font's measured line height grow beyond this minimum.
+	// Leave Height unset for intrinsic height. LineHeight still specifies an exact slot.
+	MinLineHeight float32
+	MaxLines      int
+	Centered      bool
 	// AlignmentY optically places each measured line box inside the authored
 	// slot. 0 keeps the native top edge; 0.5 centers CJK metrics that are
 	// taller than the slot by clipping extra ascent and descent equally.
 	AlignmentY float32
-	// ShrinkWrap keeps short text at its measured width while preserving Width as the truncation limit.
+	// ShrinkWrap keeps short or hard-ellipsized text at its measured width while preserving Width as the truncation limit.
 	ShrinkWrap bool
-	Layout     *TextBlockLayout
+	// HardEllipsis truncates a single line at a grapheme boundary instead of a word boundary.
+	HardEllipsis bool
+	Layout       *TextBlockLayout
 }
 
 // TextBlockLayout is the portable line layout used by TextBlock and scroll containers.
@@ -1119,6 +1446,7 @@ type TextBlockLayout struct {
 	LineHeight         float32
 	ConstraintWidth    float32
 	HasConstraintWidth bool
+	Truncated          bool
 }
 
 // ImageFit controls how an image preserves its aspect ratio inside its bounds.
@@ -1132,25 +1460,58 @@ const (
 
 // Image paints a raster resource into a fixed logical rectangle.
 type Image struct {
-	Source *woxui.Image
-	Width  float32
-	Height float32
-	Fit    ImageFit
-	Radius float32
+	PaintRole  string
+	SourceRect woxui.Rect
+	Source     *woxui.Image
+	Width      float32
+	Height     float32
+	Fit        ImageFit
+	Radius     float32
 }
 
 func (w Image) layout(ctx context, available constraints) *node {
-	_ = ctx
+	if w.Source != nil && w.Source.IsAnimated() {
+		// FrameAnimation owns the timeline so a result-icon Boundary only
+		// rebuilds when the visible GIF frame actually changes.
+		return (FrameAnimation{
+			Key:    Key(fmt.Sprintf("image-gif-%d", w.Source.ID())),
+			Delays: w.Source.FrameDelays(),
+			Builder: func(index int) Widget {
+				frame := w
+				frame.Source = w.Source.Frame(index)
+				return frame
+			},
+		}).layout(ctx, available)
+	}
 	width := available.constrainWidth(min(w.Width, available.width))
 	height := available.constrainHeight(min(w.Height, available.height))
 	return &node{
 		bounds: woxui.Rect{Width: width, Height: height},
 		paint: func(displayList *woxui.DisplayList, bounds woxui.Rect) {
+			if w.PaintRole != "" {
+				old := displayList.SetPaintRole(w.PaintRole)
+				defer displayList.SetPaintRole(old)
+			}
+			if w.SourceRect.Width > 0 && w.SourceRect.Height > 0 {
+				displayList.DrawImageRegion(w.Source, w.SourceRect, bounds)
+				return
+			}
 			imageBounds := fittedImageBounds(w.Source, bounds, w.Fit)
 			if w.Radius > 0 {
-				// Corner radius belongs to the widget box. Cover's overflowing
-				// destination would round the hidden overflow corners and leave
-				// the visible window corners filled with wallpaper.
+				if w.Fit == ImageFitContain {
+					displayList.DrawRotatedRoundedImage(w.Source, imageBounds, 0, w.Radius)
+					return
+				}
+				// Clip the visible box, but sample only the centered source region
+				// that cover would show. Drawing the full source here stretches it.
+				if w.Fit == ImageFitCover && w.Source != nil && imageBounds.Width > 0 && imageBounds.Height > 0 {
+					width, height := float32(w.Source.Width), float32(w.Source.Height)
+					sw := width * min(1, bounds.Width/imageBounds.Width)
+					sh := height * min(1, bounds.Height/imageBounds.Height)
+					source := woxui.Rect{X: (width - sw) / 2, Y: (height - sh) / 2, Width: sw, Height: sh}
+					displayList.DrawRoundedImageRegion(w.Source, source, bounds, w.Radius)
+					return
+				}
 				displayList.DrawRotatedRoundedImage(w.Source, bounds, 0, w.Radius)
 				return
 			}
@@ -1188,6 +1549,9 @@ func (w Text) layout(ctx context, available constraints) *node {
 			if w.Underline && bounds.Width > 0 && bounds.Height > 0 {
 				displayList.FillRect(woxui.Rect{X: bounds.X, Y: bounds.Y + bounds.Height - 1, Width: bounds.Width, Height: 1}, w.Color)
 			}
+			if w.Strike && bounds.Width > 0 && bounds.Height > 0 {
+				displayList.FillRect(woxui.Rect{X: bounds.X, Y: bounds.Y + bounds.Height*0.52, Width: bounds.Width, Height: 1}, w.Color)
+			}
 		},
 	}
 }
@@ -1206,10 +1570,20 @@ func (w TextBlock) layout(ctx context, available constraints) *node {
 	if w.Height > 0 {
 		heightLimit = available.constrainHeight(w.Height)
 	}
-	metrics, _ := ctx.window.MeasureText("Mg", w.Style)
 	lineHeight := w.LineHeight
+	measureLineHeight := lineHeight <= 0 && w.MinLineHeight > 0
 	if lineHeight <= 0 {
+		metrics, _ := ctx.window.MeasureText("Mg", w.Style)
 		lineHeight = max(metrics.Size.Height, w.Style.Size*1.35)
+		if measureLineHeight {
+			lineHeight = max(metrics.Size.Height, w.MinLineHeight)
+			// Measure the content too, since fallback fonts can be taller than the Latin sample.
+			for paragraph := range strings.FieldsFuncSeq(w.Value, func(r rune) bool { return r == '\n' || r == '\r' }) {
+				if measured, err := ctx.window.MeasureText(paragraph, w.Style); err == nil {
+					lineHeight = max(lineHeight, measured.Size.Height)
+				}
+			}
+		}
 	}
 	maxLines := w.MaxLines
 	// Scroll content is measured with unbounded height (MaxFloat32). Converting
@@ -1221,17 +1595,30 @@ func (w TextBlock) layout(ctx context, available constraints) *node {
 			maxLines = visibleLines
 		}
 	}
+	buildLayout := func() TextBlockLayout {
+		if w.HardEllipsis && maxLines == 1 {
+			line, truncated := ellipsizeSingleLine(ctx.window, w.Value, w.Style, width)
+			return TextBlockLayout{Lines: []string{line}, Truncated: truncated, Size: woxui.Size{Width: width, Height: lineHeight}, LineHeight: lineHeight, ConstraintWidth: width, HasConstraintWidth: true}
+		}
+		return layoutTextBlock(ctx.window, w.Value, w.Style, width, maxLines, lineHeight)
+	}
 	textLayout := TextBlockLayout{}
-	if w.Layout != nil {
+	// Precomputed layouts do not record hard ellipsis or the current font's measured line height.
+	if w.Layout != nil && !measureLineHeight && !(w.HardEllipsis && maxLines == 1) {
 		textLayout = *w.Layout
 		if textLayout.HasConstraintWidth && float32(math.Abs(float64(textLayout.ConstraintWidth-width))) > 0.5 {
 			if ctx.debug != nil && ctx.elements != nil {
 				ctx.elements.diagnostics = append(ctx.elements.diagnostics, fmt.Sprintf("text layout measured at width %.1f was reflowed for width %.1f", textLayout.ConstraintWidth, width))
 			}
-			textLayout = layoutTextBlock(ctx.window, w.Value, w.Style, width, maxLines, lineHeight)
+			textLayout = buildLayout()
 		}
 	} else {
-		textLayout = layoutTextBlock(ctx.window, w.Value, w.Style, width, maxLines, lineHeight)
+		textLayout = buildLayout()
+	}
+	if w.ShrinkWrap && w.HardEllipsis && maxLines == 1 {
+		if metrics, err := ctx.window.MeasureText(textLayout.Lines[0], w.Style); err == nil {
+			width = available.constrainWidth(min(width, metrics.Size.Width))
+		}
 	}
 	height := min(heightLimit, textLayout.Size.Height)
 	if w.Height > 0 {
@@ -1240,7 +1627,8 @@ func (w TextBlock) layout(ctx context, available constraints) *node {
 	height = available.constrainHeight(height)
 	window := ctx.window
 	return &node{
-		bounds: woxui.Rect{Width: width, Height: height},
+		textTruncated: textLayout.Truncated,
+		bounds:        woxui.Rect{Width: width, Height: height},
 		paint: func(displayList *woxui.DisplayList, bounds woxui.Rect) {
 			start := 0
 			end := len(textLayout.Lines)
@@ -1286,6 +1674,36 @@ func (w TextBlock) layout(ctx context, available constraints) *node {
 	}
 }
 
+// ellipsizeSingleLine fills the available width without splitting a grapheme.
+func ellipsizeSingleLine(window textMeasurer, value string, style woxui.TextStyle, width float32) (string, bool) {
+	value = strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
+	line, _, hasNextLine := strings.Cut(value, "\n")
+	metrics, _ := window.MeasureText(line, style)
+	if !hasNextLine && metrics.Size.Width <= width {
+		return line, false
+	}
+	ellipsis, _ := window.MeasureText("…", style)
+	if ellipsis.Size.Width > width {
+		return "", true
+	}
+	runes := []rune(line)
+	spans := woxui.GraphemeSpans(line)
+	low, high := 0, len(spans)
+	for low < high {
+		mid := low + (high-low+1)/2
+		metrics, _ := window.MeasureText(string(runes[:spans[mid-1].End])+"…", style)
+		if metrics.Size.Width <= width {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	if low == 0 {
+		return "…", true
+	}
+	return strings.TrimRightFunc(string(runes[:spans[low-1].End]), unicode.IsSpace) + "…", true
+}
+
 // alignedTextLineBounds places a measured line box inside an authored slot.
 func alignedTextLineBounds(bounds woxui.Rect, measuredHeight, alignment float32) woxui.Rect {
 	alignment = min(max(float32(0), alignment), float32(1))
@@ -1307,11 +1725,11 @@ func layoutTextBlock(window textMeasurer, value string, style woxui.TextStyle, w
 		metrics, _ := window.MeasureText("Mg", style)
 		lineHeight = max(metrics.Size.Height, style.Size*1.35)
 	}
-	lines := wrapTextLines(window, value, style, width, maxLines)
-	return TextBlockLayout{Lines: lines, Size: woxui.Size{Width: width, Height: float32(len(lines)) * lineHeight}, LineHeight: lineHeight, ConstraintWidth: width, HasConstraintWidth: true}
+	lines, truncated := wrapTextLines(window, value, style, width, maxLines)
+	return TextBlockLayout{Lines: lines, Truncated: truncated, Size: woxui.Size{Width: width, Height: float32(len(lines)) * lineHeight}, LineHeight: lineHeight, ConstraintWidth: width, HasConstraintWidth: true}
 }
 
-func wrapTextLines(window textMeasurer, value string, style woxui.TextStyle, width float32, maxLines int) []string {
+func wrapTextLines(window textMeasurer, value string, style woxui.TextStyle, width float32, maxLines int) ([]string, bool) {
 	value = strings.ReplaceAll(value, "\r\n", "\n")
 	value = strings.ReplaceAll(value, "\r", "\n")
 	paragraphs := strings.Split(value, "\n")
@@ -1383,7 +1801,7 @@ func wrapTextLines(window textMeasurer, value string, style woxui.TextStyle, wid
 		}
 		lines[len(lines)-1] = string(last) + "…"
 	}
-	return lines
+	return lines, truncated
 }
 
 func fittingRunePrefix(window textMeasurer, runes []rune, style woxui.TextStyle, width float32) int {
@@ -1392,6 +1810,12 @@ func fittingRunePrefix(window textMeasurer, runes []rune, style woxui.TextStyle,
 	}
 	if width <= 0 {
 		return 1
+	}
+	const cheapFitLimit = 256
+	if len(runes) <= cheapFitLimit {
+		if metrics, _ := window.MeasureText(string(runes), style); metrics.Size.Width <= width {
+			return len(runes)
+		}
 	}
 	low, high := 1, len(runes)
 	for low < high {
@@ -1412,6 +1836,10 @@ type gesture struct {
 	id                 string
 	onHover            func(bool)
 	onHoverAt          func(bool, woxui.Rect)
+	coverHover         bool
+	coverHoverGroup    Key
+	deferPressToParent bool
+	observeDescendants bool
 	onPressChange      func(bool)
 	onTap              func()
 	onSecondaryTapDown func(position woxui.Point)
@@ -1426,9 +1854,10 @@ type gesture struct {
 	onPanEnd           func()
 	onScroll           func(woxui.Point)
 	onPointer          func(woxui.PointerEvent) bool
+	onPointerObserve   func(woxui.PointerEvent)
 	// onScrollHandled reports whether this gesture consumed the delta so an
 	// ancestor scroll view can continue at nested-scroll boundaries.
-	onScrollHandled func(woxui.Point) bool
+	onScrollHandled func(woxui.PointerEvent) bool
 	// onSelectionStart begins a drag-based text selection anchored at the given local point.
 	onSelectionStart func(position woxui.Point, modifiers woxui.KeyModifiers)
 	// onSelectionExtend updates the selection focus to the given local point while dragging.
@@ -1439,12 +1868,31 @@ type gesture struct {
 
 // Gesture adds pointer behavior without changing its child's layout or paint.
 type Gesture struct {
-	ID        string
-	Cursor    woxui.PointerCursor
-	CursorAt  func(position woxui.Point) woxui.PointerCursor
-	Child     Widget
-	OnHover   func(bool)
+	ID       string
+	Cursor   woxui.PointerCursor
+	CursorAt func(position woxui.Point) woxui.PointerCursor
+	Child    Widget
+	OnHover  func(bool)
+	// OnHoverAt receives empty bounds when a previously hovered trigger is removed or disposed.
 	OnHoverAt func(inside bool, bounds woxui.Rect)
+	// CoverHover also reports OnHover, and PointerMove through OnPointer, while a
+	// descendant owns hit-testing. Layout refresh under a still pointer still
+	// fires OnHover; only a real PointerMove reaches OnPointer, so a scroll
+	// surface can reveal its thumb after motion instead of appearing under a
+	// popup that just opened beneath the cursor.
+	CoverHover bool
+	// CoverHoverGroup gives the deepest active member of a group exclusive
+	// hover callbacks while unrelated ancestors still observe the pointer.
+	CoverHoverGroup Key
+	// DeferPressToParent lets a hover-sensitive region use its enclosing gesture
+	// for button presses and releases after OnPointer declines the event.
+	DeferPressToParent bool
+	// HoverOnlyWhenTextTruncated gates hover callbacks on the ellipsis decision of a laid-out descendant.
+	HoverOnlyWhenTextTruncated bool
+	// ObserveDescendants also receives primary press state, double and secondary taps
+	// handled by descendants, without replacing their normal activation. Observed
+	// presses cancel on pointer leave, window blur, drag handoff, or target removal.
+	ObserveDescendants bool
 	// OnPressChange reports primary-button press and release without changing tap activation.
 	OnPressChange func(pressed bool)
 	OnTap         func()
@@ -1462,9 +1910,17 @@ type Gesture struct {
 	OnScroll           func(delta woxui.Point)
 	// OnPointer handles the complete pointer stream in local coordinates.
 	OnPointer func(event woxui.PointerEvent) bool
+	// OnPointerObserve reports hit-tested events in local logical coordinates,
+	// including events consumed by descendants. It cannot consume input or capture
+	// the pointer. Layout refresh reports PointerMove at the stationary pointer;
+	// combine CoverHover and OnPressChange for subtree exit and press cancellation.
+	OnPointerObserve func(event woxui.PointerEvent)
 	// OnScrollHandled returns false to pass an unconsumed delta to the nearest
 	// ancestor scroll gesture.
 	OnScrollHandled func(delta woxui.Point) bool
+	// OnScrollEvent takes precedence over OnScrollHandled when a gesture also
+	// needs the device's scroll phase. Its position is local to this gesture.
+	OnScrollEvent func(event woxui.PointerEvent) bool
 	// OnSelectionStart begins a drag-based selection (e.g. text drag-select) anchored at the local point.
 	// When set, pointer-down on this gesture starts a selection drag instead of a tap, so OnTap/OnTapAt
 	// are skipped until the pointer is released without significant movement.
@@ -1476,8 +1932,24 @@ type Gesture struct {
 	OnSelectionEnd func()
 }
 
+// hasTruncatedText reads the final line layouts, including labels inside nested rows.
+func (n *node) hasTruncatedText() bool {
+	if n.textTruncated {
+		return true
+	}
+	for _, child := range n.children {
+		if child.hasTruncatedText() {
+			return true
+		}
+	}
+	return false
+}
+
 func (w Gesture) layout(ctx context, available constraints) *node {
-	child := w.Child.layout(ctx, available)
+	child := layoutBehaviorChild(ctx, available, w.Child)
+	if w.HoverOnlyWhenTextTruncated && !child.hasTruncatedText() {
+		w.OnHover, w.OnHoverAt = nil, nil
+	}
 	target := child
 	if child.gesture != nil {
 		target = &node{
@@ -1489,11 +1961,18 @@ func (w Gesture) layout(ctx context, available constraints) *node {
 		target.key = Key(w.ID)
 	}
 	target.kind = "gesture"
+	scroll := w.OnScrollEvent
+	if handled := w.OnScrollHandled; scroll == nil && handled != nil {
+		scroll = func(event woxui.PointerEvent) bool { return handled(event.Scroll) }
+	}
 	target.gesture = &gesture{
-		id: w.ID, cursor: w.Cursor, cursorAt: w.CursorAt, onHover: w.OnHover, onHoverAt: w.OnHoverAt, onPressChange: w.OnPressChange, onTap: w.OnTap, onSecondaryTapDown: w.OnSecondaryTapDown, onDoubleTap: w.OnDoubleTap,
+		coverHoverGroup:    w.CoverHoverGroup,
+		deferPressToParent: w.DeferPressToParent,
+		observeDescendants: w.ObserveDescendants,
+		id:                 w.ID, cursor: w.Cursor, cursorAt: w.CursorAt, onHover: w.OnHover, onHoverAt: w.OnHoverAt, coverHover: w.CoverHover, onPressChange: w.OnPressChange, onTap: w.OnTap, onSecondaryTapDown: w.OnSecondaryTapDown, onDoubleTap: w.OnDoubleTap,
 		onDoubleTapAt: w.OnDoubleTapAt, onTripleTapAt: w.OnTripleTapAt, onTapAt: w.OnTapAt,
 		onTapBounds: w.OnTapBounds, onDragStart: w.OnDragStart, onPanStart: w.OnPanStart, onPanUpdate: w.OnPanUpdate, onPanEnd: w.OnPanEnd,
-		onScroll: w.OnScroll, onScrollHandled: w.OnScrollHandled, onPointer: w.OnPointer,
+		onScroll: w.OnScroll, onScrollHandled: scroll, onPointer: w.OnPointer, onPointerObserve: w.OnPointerObserve,
 		onSelectionStart: w.OnSelectionStart, onSelectionExtend: w.OnSelectionExtend, onSelectionEnd: w.OnSelectionEnd,
 	}
 	return target

@@ -2,21 +2,43 @@ package widget
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	woxui "wox/ui/runtime"
 )
 
+func TestFittingRunePrefixSkipsBinarySearchWhenShortLineFits(t *testing.T) {
+	measurer := &countingMeasurer{}
+	style := woxui.TextStyle{Size: 2}
+	if got := fittingRunePrefix(measurer, []rune("alpha"), style, 20); got != 5 {
+		t.Fatalf("fit = %d, want 5", got)
+	}
+	if measurer.calls != 1 {
+		t.Fatalf("MeasureText calls = %d, want one cheap full-line check", measurer.calls)
+	}
+}
+
+type countingMeasurer struct {
+	fakeHostServices
+	calls int
+}
+
+func (m *countingMeasurer) MeasureText(text string, style woxui.TextStyle) (woxui.TextMetrics, error) {
+	m.calls++
+	return m.fakeHostServices.MeasureText(text, style)
+}
+
 func TestWrapTextLinesUsesAvailableWidthForMixedCJKText(t *testing.T) {
 	measurer := &fakeHostServices{}
 	style := woxui.TextStyle{Size: 2}
 
-	mixed := wrapTextLines(measurer, "帮助我们了解 Wox 的整体使用情况", style, 16, 0)
+	mixed, _ := wrapTextLines(measurer, "帮助我们了解 Wox 的整体使用情况", style, 16, 0)
 	if mixed[0] != "帮助我们了解 Wox 的整体使用" {
 		t.Fatalf("mixed CJK first line = %q, want available width filled", mixed[0])
 	}
 
-	latin := wrapTextLines(measurer, "alpha beta gamma", style, 11, 0)
+	latin, _ := wrapTextLines(measurer, "alpha beta gamma", style, 11, 0)
 	if latin[0] != "alpha beta" {
 		t.Fatalf("Latin first line = %q, want whitespace boundary preserved", latin[0])
 	}
@@ -96,6 +118,34 @@ func TestTextBlockAlignmentYCentersTallCJKLineInSlot(t *testing.T) {
 	}
 }
 
+func TestTextBlockMinimumLineHeightFitsFallbackFont(t *testing.T) {
+	style := woxui.TextStyle{Size: 13}
+	color := woxui.Color{A: 255}
+	block := TextBlock{Value: "English\r\n漢字g", Style: style, Color: color, MinLineHeight: 18, AlignmentY: 0.5}
+	root := block.layout(context{window: fallbackLineMeasurer{}}, constraints{width: 120, height: 60})
+	if root.bounds.Height != 48 {
+		t.Fatalf("text height = %g, want two 24-unit lines", root.bounds.Height)
+	}
+	actual := &woxui.DisplayList{}
+	root.draw(actual, 0, 0, false, false, false, nil)
+	expected := &woxui.DisplayList{}
+	expected.DrawText("English", woxui.Rect{Y: 4, Width: 120, Height: 16}, style, color)
+	expected.DrawText("漢字g", woxui.Rect{Y: 24, Width: 120, Height: 24}, style, color)
+	if err := actual.Compare(expected); err != nil {
+		t.Fatalf("measured lines should draw without clipping: %v", err)
+	}
+}
+
+type fallbackLineMeasurer struct{}
+
+func (fallbackLineMeasurer) MeasureText(text string, style woxui.TextStyle) (woxui.TextMetrics, error) {
+	height := float32(16)
+	if strings.Contains(text, "漢") {
+		height = 24
+	}
+	return (tallLineMeasurer{height: height}).MeasureText(text, style)
+}
+
 func TestTextBlockSkipsLinesThatStartPastTheBox(t *testing.T) {
 	style := woxui.TextStyle{Size: 10}
 	color := woxui.Color{A: 255}
@@ -171,4 +221,67 @@ type tallLineMeasurer struct {
 
 func (m tallLineMeasurer) MeasureText(text string, style woxui.TextStyle) (woxui.TextMetrics, error) {
 	return woxui.TextMetrics{Size: woxui.Size{Width: float32(len([]rune(text))) * max(style.Size/2, 1), Height: m.height}}, nil
+}
+
+func TestSingleLineTextBlockAddsEllipsisOnlyWhenTruncated(t *testing.T) {
+	measurer := &fakeHostServices{}
+	style := woxui.TextStyle{Size: 10}
+	value := "A long message that needs truncation"
+	narrow := layoutTextBlock(measurer, value, style, 80, 1, 18)
+	if !narrow.Truncated || len(narrow.Lines) != 1 || !strings.HasSuffix(narrow.Lines[0], "…") {
+		t.Fatalf("narrow text = %v, want an ellipsis", narrow.Lines)
+	}
+	wide := layoutTextBlock(measurer, value, style, 400, 1, 18)
+	if wide.Truncated || len(wide.Lines) != 1 || wide.Lines[0] != value {
+		t.Fatalf("wide text = %v, want the complete message", wide.Lines)
+	}
+}
+
+// TestHardEllipsisUsesAvailableWidth keeps long paths visible without splitting graphemes.
+func TestHardEllipsisUsesAvailableWidth(t *testing.T) {
+	measurer := &fakeHostServices{}
+	style := woxui.TextStyle{Size: 2}
+	for _, test := range []struct {
+		name, value, want string
+		width             float32
+	}{
+		{"long path", `error: C:\LongFolder\missing`, `error: C:\LongF…`, 16},
+		{"exact fit", "short text", "short text", 10},
+		{"newline", "hello\nworld", "hello…", 10},
+		{"grapheme", "A👩‍💻BCDE", "A👩‍💻B…", 6},
+		{"ellipsis only", "too long", "…", 1},
+		{"no room", "too long", "", 0.5},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got, truncated := ellipsizeSingleLine(measurer, test.value, style, test.width); got != test.want || truncated != (test.want != test.value) {
+				t.Fatalf("ellipsized text = %q, want %q", got, test.want)
+			}
+		})
+	}
+
+	value := `error: C:\LongFolder\missing`
+	precomputed := layoutTextBlock(measurer, value, style, 16, 1, 10)
+	for _, layout := range []*TextBlockLayout{nil, &precomputed} {
+		root := (TextBlock{Value: value, Style: style, Width: 16, Height: 10, LineHeight: 10, MaxLines: 1, HardEllipsis: true, Layout: layout}).layout(
+			context{window: measurer}, constraints{width: 16, height: 10},
+		)
+		actual, expected := &woxui.DisplayList{}, &woxui.DisplayList{}
+		root.draw(actual, 0, 0, false, false, false, nil)
+		expected.DrawText(`error: C:\LongF…`, woxui.Rect{Width: 16, Height: 10}, style, woxui.Color{})
+		if err := actual.Compare(expected); err != nil {
+			t.Fatalf("hard-ellipsized text rendering with precomputed=%t: %v", layout != nil, err)
+		}
+	}
+	if normal, _ := wrapTextLines(measurer, value, style, 16, 1); len(normal) != 1 || normal[0] != "error:…" {
+		t.Fatalf("word-wrapped text changed: %v", normal)
+	}
+}
+
+func TestHardEllipsisShrinkWrapsToVisibleText(t *testing.T) {
+	measurer := &fakeHostServices{}
+	block := TextBlock{Value: "long name", Style: woxui.TextStyle{Size: 10}, Width: 22, MaxLines: 1, HardEllipsis: true, ShrinkWrap: true}
+	node := block.layout(context{window: measurer}, constraints{width: 50, height: 24})
+	if node.bounds.Width != 20 {
+		t.Fatalf("shrink-wrapped ellipsis width = %v, want 20", node.bounds.Width)
+	}
 }

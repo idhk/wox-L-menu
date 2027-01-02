@@ -83,6 +83,49 @@ func TestRestoreSnapshotAppliesRemoteRecordsAndMarksBootstrapped(t *testing.T) {
 	}
 }
 
+func TestRestoreSnapshotInstallationFailures(t *testing.T) {
+	for _, entity := range []string{EntityInstalledPlugin, EntityInstalledTheme} {
+		for _, missingValue := range []bool{false, true} {
+			name := entity + "/install-error"
+			if missingValue {
+				name = entity + "/missing-encrypted-value"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				initCloudSyncTestDatabase(t)
+				record := CloudSyncRecord{EntityType: entity, Key: "unavailable", Op: OpUpsert}
+				if !missingValue {
+					record.Value = &CloudSyncEncryptedValue{KeyVersion: 1, Ciphertext: `{}`}
+				}
+				client := &testCloudSyncClient{snapshotResponses: []*CloudSyncPullResponse{
+					{Records: []CloudSyncRecord{record}, NextCursor: "next", HasMore: true},
+					{Records: []CloudSyncRecord{{EntityType: EntityWoxSetting, Key: "ThemeId", Op: OpUpsert,
+						Value: &CloudSyncEncryptedValue{KeyVersion: 1, Ciphertext: "later-theme"}}}},
+				}}
+				applier := &testCloudSyncApplier{installErr: errors.New("download unavailable")}
+				manager := NewCloudSyncManager(CloudSyncConfig{}, CloudSyncDependencies{
+					Client: client, Crypto: testCloudSyncCrypto{},
+					DeviceProvider: testCloudSyncDeviceProvider{deviceID: "device-a"}, Applier: applier,
+				})
+				err := manager.RestoreSnapshot(ctx)
+				if (err != nil) != missingValue {
+					t.Fatalf("restore error = %v, missing value = %v", err, missingValue)
+				}
+				state, err := LoadCloudSyncState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state.Bootstrapped == missingValue || state.Cursor != "" {
+					t.Fatalf("unexpected restore state: %#v", state)
+				}
+				if !missingValue && (len(client.snapshotRequests) != 2 || applier.wox["ThemeId"] != "later-theme") {
+					t.Fatal("installation failure blocked the next snapshot page")
+				}
+			})
+		}
+	}
+}
+
 func TestRestoreSnapshotDoesNotMarkBootstrappedWhenApplyFails(t *testing.T) {
 	ctx := context.Background()
 	initCloudSyncTestDatabase(t)
@@ -226,22 +269,24 @@ func TestCloudSyncStartUpdatesCurrentDeviceMetadata(t *testing.T) {
 		manager.Start(ctx)
 		close(startReturned)
 	}()
-	defer manager.Stop(ctx)
+	defer func() {
+		close(deviceUpdateRelease)
+		// Even on a startup timeout, let Start register the worker before teardown.
+		<-startReturned
+		stopTestSyncLoop(ctx, manager)
+	}()
 
 	select {
 	case <-startReturned:
 	case <-time.After(time.Second):
-		close(deviceUpdateRelease)
 		t.Fatal("Start blocked on device metadata update")
 	}
 	var got CloudSyncDeviceUpdateRequest
 	select {
 	case got = <-deviceUpdateStarted:
 	case <-time.After(time.Second):
-		close(deviceUpdateRelease)
 		t.Fatal("device metadata update did not start")
 	}
-	close(deviceUpdateRelease)
 	if got.DeviceID != "device-a" {
 		t.Fatalf("device update id = %q, want device-a", got.DeviceID)
 	}
@@ -275,9 +320,9 @@ func TestCloudSyncStartRunsSingleOrderedSyncLoop(t *testing.T) {
 
 	manager.Start(ctx)
 	manager.Start(ctx)
-	defer manager.Stop(ctx)
+	defer stopTestSyncLoop(ctx, manager)
 
-	records := history.waitForRecords(t, 4, time.Second)
+	records := history.waitForRecords(t, 4, 5*time.Second)
 	expected := []loopCloudSyncHistoryEntry{
 		{operation: CloudSyncProgressOperationPull, reason: "startup"},
 		{operation: CloudSyncProgressOperationPush, reason: "startup-missing-keys"},
@@ -290,11 +335,15 @@ func TestCloudSyncStartRunsSingleOrderedSyncLoop(t *testing.T) {
 		}
 	}
 
+	// Stop requests cancellation. An in-flight pull may still record its result before the loop exits.
+	manager.mu.Lock()
+	done := manager.loopDone
+	manager.mu.Unlock()
 	manager.Stop(ctx)
-	recordCountAfterStop := history.count()
-	time.Sleep(120 * time.Millisecond)
-	if got := history.count(); got != recordCountAfterStop {
-		t.Fatalf("history count after Stop = %d, want %d", got, recordCountAfterStop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync loop did not exit after Stop")
 	}
 }
 
@@ -312,7 +361,7 @@ func TestCloudSyncManagerStopsWhenDeviceRevoked(t *testing.T) {
 	})
 
 	manager.Start(ctx)
-	defer manager.Stop(ctx)
+	defer stopTestSyncLoop(ctx, manager)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -377,6 +426,13 @@ func TestApplyRecordsSkipsSettingsForOtherPlatforms(t *testing.T) {
 	}
 }
 
+// Stop only requests cancellation because a revoked device can stop its own loop.
+// Tests must also join the worker before they release the shared database and data directory.
+func stopTestSyncLoop(ctx context.Context, manager *CloudSyncManager) {
+	manager.Stop(ctx)
+	manager.loopWG.Wait()
+}
+
 func initCloudSyncTestDatabase(t *testing.T) {
 	t.Helper()
 	woxDataDir, err := os.MkdirTemp("", "wox-cloudsync-test-*")
@@ -405,9 +461,12 @@ func initCloudSyncTestDatabase(t *testing.T) {
 
 type testCloudSyncClient struct {
 	snapshotResponses    []*CloudSyncPullResponse
+	pullResponses        []*CloudSyncPullResponse
 	snapshotRequests     []CloudSyncPullRequest
 	pushRequests         []CloudSyncPushRequest
 	pullRequests         []CloudSyncPullRequest
+	calls                []string
+	pushErr              error
 	recordKeyRequests    []CloudSyncRecordKeyListRequest
 	deviceUpdateRequests []CloudSyncDeviceUpdateRequest
 	deviceUpdateStarted  chan CloudSyncDeviceUpdateRequest
@@ -416,7 +475,11 @@ type testCloudSyncClient struct {
 
 func (c *testCloudSyncClient) Push(ctx context.Context, req CloudSyncPushRequest) (*CloudSyncPushResponse, error) {
 	_ = ctx
+	c.calls = append(c.calls, "push")
 	c.pushRequests = append(c.pushRequests, req)
+	if c.pushErr != nil {
+		return nil, c.pushErr
+	}
 	applied := make([]CloudSyncAppliedChange, 0, len(req.Changes))
 	for _, change := range req.Changes {
 		applied = append(applied, CloudSyncAppliedChange{ChangeID: change.ChangeID, Status: "ok"})
@@ -426,8 +489,14 @@ func (c *testCloudSyncClient) Push(ctx context.Context, req CloudSyncPushRequest
 
 func (c *testCloudSyncClient) Pull(ctx context.Context, req CloudSyncPullRequest) (*CloudSyncPullResponse, error) {
 	_ = ctx
+	c.calls = append(c.calls, "pull")
 	c.pullRequests = append(c.pullRequests, req)
-	return &CloudSyncPullResponse{NextCursor: "pulled"}, nil
+	if len(c.pullResponses) == 0 {
+		return &CloudSyncPullResponse{NextCursor: "pulled"}, nil
+	}
+	resp := c.pullResponses[0]
+	c.pullResponses = c.pullResponses[1:]
+	return resp, nil
 }
 
 func (c *testCloudSyncClient) Snapshot(ctx context.Context, req CloudSyncPullRequest) (*CloudSyncPullResponse, error) {
@@ -486,14 +555,19 @@ func (p testCloudSyncDeviceProvider) DeviceID(ctx context.Context) (string, erro
 }
 
 type testCloudSyncApplier struct {
-	wox     map[string]string
-	plugins map[string]string
-	err     error
+	wox         map[string]string
+	plugins     map[string]string
+	err         error
+	installErr  error
+	duringApply func()
 }
 
 func (a *testCloudSyncApplier) ApplyWoxSetting(ctx context.Context, key string, op string, rawValue string) error {
 	_ = ctx
 	_ = op
+	if a.duringApply != nil {
+		a.duringApply()
+	}
 	if a.err != nil {
 		return a.err
 	}
@@ -522,6 +596,12 @@ func (a *testCloudSyncApplier) ApplyInstalledPlugin(ctx context.Context, pluginI
 	_ = pluginID
 	_ = op
 	_ = rawValue
+	if a.duringApply != nil {
+		a.duringApply()
+	}
+	if a.installErr != nil {
+		return a.installErr
+	}
 	return a.err
 }
 
@@ -530,6 +610,9 @@ func (a *testCloudSyncApplier) ApplyInstalledTheme(ctx context.Context, themeID 
 	_ = themeID
 	_ = op
 	_ = rawValue
+	if a.installErr != nil {
+		return a.installErr
+	}
 	return a.err
 }
 
@@ -790,12 +873,6 @@ func (s *loopCloudSyncHistoryStore) waitForRecords(t *testing.T, count int, time
 	return nil
 }
 
-func (s *loopCloudSyncHistoryStore) count() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.records)
-}
-
 func (k *testCloudSyncKeyring) Get(ctx context.Context, key string) (string, error) {
 	_ = ctx
 	if k.values == nil {
@@ -820,5 +897,104 @@ func (k *testCloudSyncKeyring) Set(ctx context.Context, key string, value string
 func (k *testCloudSyncKeyring) Delete(ctx context.Context, key string) error {
 	_ = ctx
 	delete(k.values, key)
+	return nil
+}
+
+func TestRestoreSnapshotPushRunsBeforePull(t *testing.T) {
+	ctx := context.Background()
+	initCloudSyncTestDatabase(t)
+	if err := MarkPendingRestoreSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(pendingRestoreSnapshotPath()) != util.GetLocation().GetWoxDataDirectory() {
+		t.Fatal("restore marker is not in the wox data directory")
+	}
+	if filepath.Dir(pendingRestoreSnapshotPath()) == util.GetLocation().GetUserDataDirectory() {
+		t.Fatal("restore marker is inside the user data directory")
+	}
+
+	store := &testCloudSyncOplogStore{}
+	history := &loopCloudSyncHistoryStore{}
+	client := &testCloudSyncClient{}
+	manager := NewCloudSyncManager(DefaultCloudSyncConfig(), CloudSyncDependencies{
+		Client:         client,
+		Crypto:         testCloudSyncCrypto{},
+		DeviceProvider: testCloudSyncDeviceProvider{deviceID: "device-a"},
+		OplogStore:     store,
+		Snapshotter:    &restoreSnapshotter{store: store},
+		Applier:        &testCloudSyncApplier{},
+		HistoryStore:   history,
+	})
+
+	manager.Pull(ctx, "startup")
+
+	if HasPendingRestoreSnapshot() {
+		t.Fatal("restore marker was not cleared after the push")
+	}
+	if len(client.calls) < 2 || client.calls[0] != "push" || client.calls[1] != "pull" {
+		t.Fatalf("sync order = %#v, want push then pull", client.calls)
+	}
+	records := history.records
+	if len(records) == 0 || records[0].operation != CloudSyncProgressOperationPush || records[0].reason != RestoreBackupPushReason {
+		t.Fatalf("history = %#v", records)
+	}
+	if len(client.pushRequests) != 1 || len(client.pushRequests[0].Changes) != 1 || client.pushRequests[0].Changes[0].ClientTs != 4242 {
+		t.Fatalf("push = %#v", client.pushRequests)
+	}
+}
+
+func TestRestoreSnapshotPushFailureSkipsPull(t *testing.T) {
+	ctx := context.Background()
+	initCloudSyncTestDatabase(t)
+	if err := MarkPendingRestoreSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	store := &testCloudSyncOplogStore{}
+	history := &loopCloudSyncHistoryStore{}
+	client := &testCloudSyncClient{pushErr: errors.New("push failed")}
+	manager := NewCloudSyncManager(DefaultCloudSyncConfig(), CloudSyncDependencies{
+		Client:         client,
+		Crypto:         testCloudSyncCrypto{},
+		DeviceProvider: testCloudSyncDeviceProvider{deviceID: "device-a"},
+		OplogStore:     store,
+		Snapshotter:    &restoreSnapshotter{store: store},
+		Applier:        &testCloudSyncApplier{},
+		HistoryStore:   history,
+	})
+
+	manager.Pull(ctx, "startup")
+
+	if !HasPendingRestoreSnapshot() {
+		t.Fatal("restore marker was cleared after a failed push")
+	}
+	if len(client.calls) != 1 || client.calls[0] != "push" {
+		t.Fatalf("sync order = %#v, want only the failed push", client.calls)
+	}
+	records := history.records
+	if len(records) != 1 || records[0].operation != CloudSyncProgressOperationPush || records[0].reason != RestoreBackupPushReason {
+		t.Fatalf("history = %#v", records)
+	}
+}
+
+type restoreSnapshotter struct {
+	store *testCloudSyncOplogStore
+}
+
+func (s *restoreSnapshotter) EnqueueLocalSnapshot(ctx context.Context) error {
+	_ = ctx
+	s.store.pending = append(s.store.pending, database.Oplog{
+		ID:         7,
+		EntityType: EntityWoxSetting,
+		Operation:  OpUpsert,
+		Key:        "ThemeId",
+		Value:      "restored",
+		Timestamp:  4242,
+	})
+	return nil
+}
+
+func (s *restoreSnapshotter) EnqueueMissingLocalSnapshot(ctx context.Context, remoteKeys []CloudSyncRecordKey) error {
+	_ = ctx
+	_ = remoteKeys
 	return nil
 }

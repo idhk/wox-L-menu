@@ -5,48 +5,58 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/plugin"
 	"wox/plugin/system/file_search/indexpolicy"
-	notesplugin "wox/plugin/system/notes"
-	shellplugin "wox/plugin/system/shell"
 	"wox/setting"
 	"wox/setting/definition"
 	"wox/setting/validator"
 	"wox/util"
-	"wox/util/fileicon"
+	"wox/util/clipboard"
+	"wox/util/diagnostic"
 	"wox/util/filesearch"
 	"wox/util/filesearchservice"
+	filesearchservicemgr "wox/util/filesearchservice/manager"
 	"wox/util/nativecontextmenu"
+	"wox/util/pathquery"
 	"wox/util/permission"
+	"wox/util/recentfiles"
 	"wox/util/shell"
 	"wox/util/trash"
 )
 
-var fileIcon = common.PluginFileIcon
+var fileIcon = icons.Get(icons.PluginFile)
 
 const (
-	PluginID                       = "979d6363-025a-4f51-88d3-0b04e9dc56bf"
-	PluginCommandSearch            = "search"
-	PluginCommandDataQuery         = "query"
-	PluginCommandDataEntryType     = "entry_type"
-	PluginCommandEntryTypeFolder   = "folder"
-	PluginCommandResultDataResults = "results"
+	PluginID                  = common.FileSearchPluginID
+	ToolSearch                = "search"
+	ToolSearchEntryTypeFolder = "folder"
 )
+
+// FileSearchToolResult is the public search hit returned by the search tool.
+type FileSearchToolResult struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	IsDir bool   `json:"isDir"`
+	Score int64  `json:"score"`
+}
 
 const fileRootsSettingKey = "roots"
 const contentRootsSettingKey = "contentRoots"
 const fileIgnorePatternsSettingKey = "ignorePatterns"
 const fileSkipHiddenFilesSettingKey = "skipHiddenFiles"
 const fileShowPreviewSettingKey = "showPreview"
+const fileGlobalResultLimitSettingKey = "globalResultLimit"
 const fileSearchToolbarMsgID = "file-search-status"
 const fileSearchStatusCommand = "status"
 
@@ -59,18 +69,29 @@ const fileIndexServiceSettingKey = "indexService"
 const contentSearchToolbarMsgID = "file-search-content-status"
 
 const (
-	slowFileSearchQueryThresholdMs    int64 = 40
-	slowFileSearchStageThresholdMs    int64 = 15
-	incrementalToolbarMinimumShowMs   int64 = 1000
-	fullIndexCompletionToolbarHoldMs  int64 = 1000 * 5
-	contentCrawlDebounceWindow              = 1 * time.Second
-	toolbarActivityPathMaxChars             = 42
-	toolbarErrorReasonMaxChars              = 28
-	fileSearchResultLimit                   = 100
-	fileSearchContentResultLimit            = 20
-	fileSearchRefinedCandidateLimit         = 300
-	fileSearchRefinementSortScoreStep       = 1000000
+	slowFileSearchQueryThresholdMs   int64 = 40
+	slowFileSearchStageThresholdMs   int64 = 15
+	incrementalToolbarMinimumShowMs  int64 = 1000
+	fullIndexCompletionToolbarHoldMs int64 = 1000 * 5
+	contentCrawlDebounceWindow             = 1 * time.Second
+	toolbarActivityPathMaxChars            = 42
+	toolbarErrorReasonMaxChars             = 28
+	fileSearchResultLimit                  = 100
+	fileSearchGlobalResultLimit            = 5
+	fileSearchContentResultLimit           = 20
+	fileSearchRecentResultLimit            = 50
+	fileSearchRecentCandidateLimit         = 80
+	fileSearchRefinedCandidateLimit        = 300
+	fileSearchRecentCacheTTL               = 2 * time.Second
+	fileSearchRecentWarmDelay              = 1500 * time.Millisecond
 )
+
+// listRecentFilesFn is the OS recent-file lookup so tests can inject fixtures
+// without touching Spotlight, Windows Recent, or recently-used.xbel.
+var listRecentFilesFn = recentfiles.List
+
+// executeFileIndexServiceFn lets lifecycle tests avoid the machine-wide service.
+var executeFileIndexServiceFn = filesearchservicemgr.Execute
 
 const (
 	fileSearchTypeRefinementKey     = "file_type"
@@ -78,12 +99,6 @@ const (
 	fileSearchTypeRefinementFile    = "file"
 	fileSearchTypeRefinementFolder  = "folder"
 	fileSearchTypeRefinementContent = "content"
-
-	fileSearchSortRefinementKey       = "file_sort"
-	fileSearchSortRefinementRelevance = "relevance"
-	fileSearchSortRefinementName      = "name"
-	fileSearchSortRefinementModified  = "modified"
-	fileSearchSortRefinementSize      = "size"
 )
 
 type fileRootSetting struct {
@@ -105,6 +120,11 @@ type FileSearchPlugin struct {
 	unsubscribeStatusChange  func()
 	toolbarMsgStateMu        sync.Mutex
 	lastToolbarMsgSignature  string
+	toolbarQueryActive       bool
+	toolbarRevision          uint64
+	contentToolbarMsg        *plugin.ToolbarMsg
+	contentToolbarGeneration uint64
+	serviceUpdateStatus      filesearchservice.Status
 	completionHoldUntilMs    int64
 	completionHoldGeneration int64
 	contentSearchStateMu     sync.Mutex
@@ -116,6 +136,39 @@ type FileSearchPlugin struct {
 	contentCrawlRunning      bool
 	contentCrawlRunningGen   int64
 	contentCrawlStopped      chan struct{}
+	rootsSyncMu              sync.Mutex
+	serviceSyncMu            sync.Mutex
+	rootsSyncGeneration      atomic.Int64
+	recentCacheMu            sync.Mutex
+	recentCacheItems         []filesearch.SearchResult
+	recentCacheOSCount       int
+	recentCacheSkipHidden    bool
+	recentCacheExpiresAt     time.Time
+	recentWarmCancel         context.CancelFunc
+}
+
+func (c *FileSearchPlugin) invalidateRecentFilesCache() {
+	c.recentCacheMu.Lock()
+	c.recentCacheItems = nil
+	c.recentCacheOSCount = 0
+	c.recentCacheExpiresAt = time.Time{}
+	c.recentCacheMu.Unlock()
+}
+
+func (c *FileSearchPlugin) CheckAfterWake(ctx context.Context) {
+	if c.engine != nil {
+		c.engine.CheckAfterWake(ctx)
+	}
+}
+
+// ReleasePreparedSearchText returns clean index pages and drops derived search
+// data on long hides. The durable index stays mapped across searches.
+func (c *FileSearchPlugin) ReleasePreparedSearchText() {
+	if c.engine != nil {
+		if err := c.engine.ReleaseIdleMemory(); err != nil {
+			util.GetLogger().Warn(context.Background(), "filesearch idle memory release: "+diagnostic.ErrorKind(err))
+		}
+	}
 }
 
 type fileSearchQueryDiagnostics struct {
@@ -134,7 +187,7 @@ func (c *FileSearchPlugin) GetMetadata() plugin.Metadata {
 		Id:            PluginID,
 		Name:          "i18n:plugin_file_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/file.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -142,12 +195,24 @@ func (c *FileSearchPlugin) GetMetadata() plugin.Metadata {
 		Icon:          fileIcon.String(),
 		Entry:         "",
 		TriggerKeywords: []string{
+			"*",
 			"f",
+		},
+		DefaultQueryHint: &common.QueryHint{
+			Highlights: []common.QueryHighlight{{
+				// Consume quoted text (including unfinished input) without capturing it.
+				Pattern: `(?i)"[^"]*"?|(?:^|[[:space:]])((?:in|parent|ext|size|dm|file|folder|!?(?:regex|re)):)`,
+				Group:   1,
+				Kind:    common.QueryHighlightKeyword,
+			}},
 		},
 		SupportedOS: []string{
 			"Windows",
 			"Macos",
 			"Linux",
+		},
+		Features: []plugin.MetadataFeature{
+			{Name: plugin.MetadataFeatureDisableAutoCommandHint},
 		},
 		SettingDefinitions: definition.PluginSettingDefinitions{
 			{
@@ -193,6 +258,27 @@ func (c *FileSearchPlugin) GetMetadata() plugin.Metadata {
 					Label:        "i18n:plugin_file_setting_show_preview_label",
 					Tooltip:      "i18n:plugin_file_setting_show_preview_tooltip",
 					DefaultValue: "true",
+				},
+			},
+			{
+				Type: definition.PluginSettingDefinitionTypeTextBox,
+				Value: &definition.PluginSettingValueTextBox{
+					Key:          fileGlobalResultLimitSettingKey,
+					Label:        "i18n:plugin_file_setting_global_result_limit_label",
+					Tooltip:      "i18n:plugin_file_setting_global_result_limit_tooltip",
+					DefaultValue: strconv.Itoa(fileSearchGlobalResultLimit),
+					Validators: []validator.PluginSettingValidator{
+						{
+							Type:  validator.PluginSettingValidatorTypeNotEmpty,
+							Value: &validator.PluginSettingValidatorNotEmpty{},
+						},
+						{
+							Type: validator.PluginSettingValidatorTypeIsNumber,
+							Value: &validator.PluginSettingValidatorIsNumber{
+								IsInteger: true,
+							},
+						},
+					},
 				},
 			},
 			{
@@ -298,27 +384,54 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 	c.indexPolicy.SetSkipHiddenFiles(c.getConfiguredSkipHiddenFiles(ctx))
 
 	if runtime.GOOS == "windows" {
-		filesearchservice.GetStatus()
+		filesearchservicemgr.GetStatus()
 	}
 	serviceRunning := runtime.GOOS == "windows" && filesearchservice.IsRunning()
-	if serviceRunning {
-		indexPath := filepath.Join(util.GetLocation().GetFileSearchDirectory(), filesearchservice.IndexDirectory)
-		if err := filesearchservice.Resume(ctx, indexPath); err != nil {
-			serviceRunning = false
-			util.GetLogger().Warn(ctx, "file index service could not open its Wox cache directory: "+err.Error())
-		}
-	}
 	engine, initErr := filesearch.NewEngineWithOptions(ctx, filesearch.EngineOptions{
 		Policy:        c.indexPolicy.toFilesearchPolicy(),
 		SkipNameIndex: serviceRunning && !c.isContentSearchEnabled(ctx),
 	})
 	if initErr != nil {
-		c.api.Log(ctx, plugin.LogLevelError, initErr.Error())
+		c.api.Log(ctx, plugin.LogLevelError, "file search initialization failed: "+diagnostic.ErrorKind(initErr))
 		return
 	}
 	c.engine = engine
 	c.api.Log(ctx, plugin.LogLevelInfo, "File search engine initialized")
-	c.api.OnHandlePluginCommand(ctx, c.handlePluginCommand)
+	c.api.RegisterPluginTool(ctx, plugin.RegisterPluginToolOption{
+		Tool: plugin.PluginToolDescriptor{
+			Name:        ToolSearch,
+			Description: "i18n:plugin_file_tool_search",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":      map[string]any{"type": "string"},
+					"entry_type": map[string]any{"type": "string", "enum": []any{ToolSearchEntryTypeFolder}},
+				},
+				"required": []any{"query"},
+			},
+			OutputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"results": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"path":  map[string]any{"type": "string"},
+								"name":  map[string]any{"type": "string"},
+								"isDir": map[string]any{"type": "boolean"},
+								"score": map[string]any{"type": "integer"},
+							},
+							"required": []any{"path", "name", "isDir", "score"},
+						},
+					},
+				},
+				"required": []any{"results"},
+			},
+			Annotations: plugin.PluginToolAnnotations{ReadOnly: true, Idempotent: true},
+		},
+		Handler: c.searchTool,
+	})
 	c.unsubscribeStatusChange = c.engine.OnStatusChanged(func(status filesearch.StatusSnapshot) {
 		c.handleStatusChanged(status)
 	})
@@ -337,6 +450,10 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 	// Enter-time sync keeps the initial state correct and lets inactive sessions rely
 	// on manager-side ignore behavior instead of blocking every search.
 	c.api.OnEnterPluginQuery(ctx, func(ctx context.Context) {
+		c.enterToolbarQuery()
+		if runtime.GOOS == "windows" {
+			c.refreshServiceUpdateNotice(ctx, filesearchservicemgr.GetStatus())
+		}
 		c.syncToolbarMsg(ctx, false)
 	})
 	c.api.OnLeavePluginQuery(ctx, func(ctx context.Context) {
@@ -347,21 +464,48 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 		c.resetToolbarMsgState()
 	})
 
+	if runtime.GOOS == "windows" && !util.IsTestMode() {
+		warmCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		c.recentCacheMu.Lock()
+		if c.recentWarmCancel != nil {
+			c.recentWarmCancel()
+		}
+		c.recentWarmCancel = cancel
+		c.recentCacheMu.Unlock()
+		util.Go(warmCtx, "warm windows recent files cache", func() {
+			timer := time.NewTimer(fileSearchRecentWarmDelay)
+			defer timer.Stop()
+			select {
+			case <-warmCtx.Done():
+				return
+			case <-timer.C:
+			}
+			// Pre-populate recentfiles COM/OLE caches shortly after startup so the
+			// first `f ` query avoids the ~400ms cold parse stall.
+			_, _ = listRecentFilesFn(warmCtx, recentfiles.ListOption{Limit: fileSearchRecentCandidateLimit})
+		})
+	}
+
 	c.syncUserRoots(ctx)
 	if runtime.GOOS == "windows" {
 		util.Go(ctx, "auto-update file index service", func() {
-			status := filesearchservice.GetStatus()
+			status := filesearchservicemgr.GetStatus()
+			c.refreshServiceUpdateNotice(ctx, status)
 			if status.State != filesearchservice.StateUpdateReady {
 				return
 			}
 			util.GetLogger().Info(ctx, fmt.Sprintf("updating file index service from %s to %s", status.InstalledVersion, status.EmbeddedVersion))
-			if err := filesearchservice.Execute(ctx, "update"); err != nil {
-				util.GetLogger().Warn(ctx, "failed to update file index service automatically: "+err.Error())
+			if err := filesearchservicemgr.Execute(ctx, "update"); err != nil {
+				util.GetLogger().Warn(ctx, "failed to update file index service automatically: "+diagnostic.ErrorKind(err))
 				return
 			}
-			indexPath := filepath.Join(util.GetLocation().GetFileSearchDirectory(), filesearchservice.IndexDirectory)
-			if err := filesearchservice.Resume(ctx, indexPath); err != nil {
-				util.GetLogger().Warn(ctx, "updated file index service could not open its Wox cache directory: "+err.Error())
+			c.serviceSyncMu.Lock()
+			defer c.serviceSyncMu.Unlock()
+			generation := c.nextContentSearchGeneration()
+			c.stopContentCrawlWork()
+			defer c.requestContentCrawl(ctx, generation)
+			if err := c.engine.RefreshNativeNameIndex(ctx); err != nil {
+				util.GetLogger().Warn(ctx, "updated file index service could not start its source: "+diagnostic.ErrorKind(err))
 				return
 			}
 			if !c.isContentSearchEnabled(ctx) {
@@ -370,6 +514,7 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 				c.syncUserRoots(ctx)
 			}
 			util.GetLogger().Info(ctx, "file index service updated automatically to "+status.EmbeddedVersion)
+			c.refreshServiceUpdateNotice(ctx, filesearchservicemgr.GetStatus())
 		})
 	}
 
@@ -380,7 +525,7 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 		generation := c.nextContentSearchGeneration()
 		c.requestContentCrawl(ctx, generation)
 	} else if err := c.engine.ResetContentIndex(ctx); err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to remove disabled content search database: %s", err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to remove disabled content search database: %s", diagnostic.ErrorKind(err)))
 	}
 
 	c.api.OnSettingChanged(ctx, func(callbackCtx context.Context, key string, value string) {
@@ -394,12 +539,18 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 			return
 		}
 		if key == fileIgnorePatternsSettingKey {
+			c.serviceSyncMu.Lock()
+			defer c.serviceSyncMu.Unlock()
 			c.syncIgnorePatterns(callbackCtx)
+			if c.usesServiceFilenameIndex() {
+				c.syncUserRoots(callbackCtx)
+			}
 			c.onFileSearchPolicyChanged(callbackCtx)
 			return
 		}
 		if key == fileSkipHiddenFilesSettingKey {
 			c.syncSkipHiddenFiles(callbackCtx)
+			c.invalidateRecentFilesCache()
 			c.onFileSearchPolicyChanged(callbackCtx)
 			return
 		}
@@ -413,9 +564,9 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 				c.nextContentSearchGeneration()
 				c.stopContentCrawlWork()
 				if err := c.engine.ResetContentIndex(callbackCtx); err != nil {
-					c.api.Log(callbackCtx, plugin.LogLevelWarning, fmt.Sprintf("failed to remove content search database: %s", err.Error()))
+					c.api.Log(callbackCtx, plugin.LogLevelWarning, fmt.Sprintf("failed to remove content search database: %s", diagnostic.ErrorKind(err)))
 				}
-				c.api.ClearToolbarMsg(callbackCtx, contentSearchToolbarMsgID)
+				c.clearContentToolbarMsg(callbackCtx, 0)
 				c.syncUserRoots(callbackCtx)
 			}
 			return
@@ -427,6 +578,17 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 	})
 
 	c.api.OnUnload(ctx, func(ctx context.Context) {
+		c.recentCacheMu.Lock()
+		warmCancel := c.recentWarmCancel
+		c.recentWarmCancel = nil
+		c.recentCacheItems = nil
+		c.recentCacheOSCount = 0
+		c.recentCacheExpiresAt = time.Time{}
+		c.recentCacheMu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
+		}
+		c.resetToolbarMsgState()
 		c.nextContentSearchGeneration()
 		c.stopContentCrawlWork()
 		if c.unsubscribeStatusChange != nil {
@@ -442,18 +604,37 @@ func (c *FileSearchPlugin) Init(ctx context.Context, initParams plugin.InitParam
 
 // HandleSettingAction runs lifecycle operations exposed by the File Search service row.
 func (c *FileSearchPlugin) HandleSettingAction(ctx context.Context, actionID string) error {
-	if err := filesearchservice.Execute(ctx, actionID); err != nil {
+	if err := executeFileIndexServiceFn(ctx, actionID); err != nil {
 		return err
 	}
+	// Successful install/update uses the embedded version; uninstall removes the opt-in.
+	c.refreshServiceUpdateNotice(ctx, filesearchservice.Status{})
 	if c.engine == nil {
 		return nil
 	}
-	if actionID == "uninstall" {
-		c.engine.EnableLocalNameIndex(ctx)
-	} else if !c.isContentSearchEnabled(ctx) {
-		c.engine.DisableLocalNameIndex()
-	}
-	c.syncUserRoots(ctx)
+	// The UI can publish service readiness before local scanners finish stopping.
+	// Its action context is cancelled on return, so background work needs its own lifetime.
+	backgroundCtx := context.WithoutCancel(ctx)
+	util.Go(backgroundCtx, "sync file search after service action", func() {
+		c.serviceSyncMu.Lock()
+		defer c.serviceSyncMu.Unlock()
+		generation := c.nextContentSearchGeneration()
+		c.stopContentCrawlWork()
+		defer c.requestContentCrawl(backgroundCtx, generation)
+		// Reconcile current state instead of replaying a stale start/uninstall action.
+		if err := c.engine.RefreshNativeNameIndex(backgroundCtx); err != nil {
+			util.GetLogger().Warn(backgroundCtx, "file search native source refresh failed: "+diagnostic.ErrorKind(err))
+			c.engine.EnableLocalNameIndex(backgroundCtx)
+			c.syncUserRoots(backgroundCtx)
+			return
+		}
+		if !filesearchservice.IsRunning() || c.isContentSearchEnabled(backgroundCtx) {
+			c.engine.EnableLocalNameIndex(backgroundCtx)
+		} else {
+			c.engine.DisableLocalNameIndex()
+		}
+		c.syncUserRoots(backgroundCtx)
+	})
 	return nil
 }
 
@@ -462,7 +643,7 @@ func (c *FileSearchPlugin) fileIndexServiceSetting() definition.PluginSettingDef
 	if runtime.GOOS != "windows" {
 		return definition.PluginSettingDefinitionItem{}
 	}
-	status := filesearchservice.GetStatus()
+	status := filesearchservicemgr.GetStatus()
 	value := &definition.PluginSettingValueService{
 		Key: fileIndexServiceSettingKey, Title: "i18n:plugin_file_setting_service_title", Description: "i18n:plugin_file_setting_service_description",
 		Detail: status.InstalledVersion,
@@ -618,7 +799,7 @@ func (c *FileSearchPlugin) startPendingContentCrawl(ctx context.Context) {
 	c.contentCrawlTimer = nil
 	c.contentSearchStateMu.Unlock()
 
-	c.api.ShowToolbarMsg(ctx, plugin.ToolbarMsg{
+	c.showContentToolbarMsg(ctx, plugin.ToolbarMsg{
 		Id:            contentSearchToolbarMsgID,
 		Title:         fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_content_indexing_progress"), 0),
 		Indeterminate: true,
@@ -654,9 +835,13 @@ func (c *FileSearchPlugin) startPendingContentCrawl(ctx context.Context) {
 	util.Go(runningCtx, "content crawl completion", func() {
 		err := <-done
 		if err != nil && !errors.Is(err, context.Canceled) && c.isContentSearchCurrent(runningCtx, generation) {
-			c.api.Log(runningCtx, plugin.LogLevelError, "Content index failed: "+err.Error())
-			c.api.ClearToolbarMsg(runningCtx, contentSearchToolbarMsgID)
-			c.api.Notify(runningCtx, "i18n:plugin_file_content_index_failed")
+			c.api.Log(runningCtx, plugin.LogLevelError, "Content index failed: "+diagnostic.ErrorKind(err))
+			status := filesearch.StatusSnapshot{ErrorRootCount: 1, LastError: err.Error()}
+			c.showContentToolbarMsg(runningCtx, plugin.ToolbarMsg{
+				Id: contentSearchToolbarMsgID, Title: c.api.GetTranslation(runningCtx, "plugin_file_content_index_failed"), Icon: icons.Get(icons.ActionError),
+				Actions: c.toolbarMsgActions(runningCtx, status, false),
+			})
+			c.api.ShowToastMsg(runningCtx, plugin.ShowToastMsgOption{Message: "i18n:plugin_file_content_index_failed"})
 		}
 		c.finishContentCrawl(runningCtx, generation)
 	})
@@ -692,7 +877,7 @@ func (c *FileSearchPlugin) startContentHook(ctx context.Context, generation int6
 	}
 	exts := filesearch.ContentExtensionsFromList(filesearch.ContentExtensionListFromSetting(c.api.GetSetting(ctx, contentSearchExtensionsKey)))
 	c.runIfContentSearchCurrent(ctx, generation, func() {
-		c.engine.StartContentHook(ctx, exts, filesearch.ContentDefaultMaxReadBytes)
+		c.engine.StartContentHook(ctx, c.getContentSearchRootRecords(ctx), c.indexPolicy.toFilesearchPolicy(), exts, filesearch.ContentDefaultMaxReadBytes)
 	})
 }
 
@@ -728,11 +913,7 @@ func (c *FileSearchPlugin) waitForFileSearchIdle(ctx context.Context) {
 		}
 		localIndexing, localErr := c.engine.IsLocalIndexing(ctx)
 		if (err != nil || !status.IsIndexing) && (localErr != nil || !localIndexing) {
-			// Also check if FTS rebuild is still in progress — the DB is locked
-			// during rebuild and content crawl writes would fail.
-			if !c.engine.NeedsSearchArtifactRebuild() {
-				return
-			}
+			return
 		}
 		select {
 		case <-ctx.Done():
@@ -746,7 +927,7 @@ func (c *FileSearchPlugin) waitForFileSearchIdle(ctx context.Context) {
 func (c *FileSearchPlugin) handleContentCrawlProgress(ctx context.Context, generation int64, progress filesearch.ContentCrawlProgress) {
 	if progress.Complete {
 		averageRate := estimateCompletedIndexRate(int64(progress.FilesIndexed), progress.ElapsedMillis)
-		c.api.ShowToolbarMsg(ctx, plugin.ToolbarMsg{
+		toolbarGeneration := c.showContentToolbarMsg(ctx, plugin.ToolbarMsg{
 			Id: contentSearchToolbarMsgID,
 			Title: fmt.Sprintf(
 				c.api.GetTranslation(ctx, "plugin_file_content_index_ready"),
@@ -757,13 +938,13 @@ func (c *FileSearchPlugin) handleContentCrawlProgress(ctx context.Context, gener
 		})
 		time.AfterFunc(5*time.Second, func() {
 			if c.isContentSearchCurrent(ctx, generation) {
-				c.api.ClearToolbarMsg(ctx, contentSearchToolbarMsgID)
+				c.clearContentToolbarMsg(ctx, toolbarGeneration)
 			}
 		})
 		return
 	}
 
-	c.api.ShowToolbarMsg(ctx, plugin.ToolbarMsg{
+	c.showContentToolbarMsg(ctx, plugin.ToolbarMsg{
 		Id:            contentSearchToolbarMsgID,
 		Title:         fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_content_indexing_progress"), progress.FilesIndexed),
 		Indeterminate: true,
@@ -779,7 +960,7 @@ func (c *FileSearchPlugin) onFileSearchPolicyChanged(ctx context.Context) {
 	generation := c.nextContentSearchGeneration()
 	c.stopContentCrawlWork()
 	if err := c.engine.ResetContentIndex(ctx); err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to reset content search database after file search policy change: %s", err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to reset content search database after file search policy change: %s", diagnostic.ErrorKind(err)))
 	}
 	c.requestContentCrawl(ctx, generation)
 }
@@ -793,7 +974,7 @@ func (c *FileSearchPlugin) onContentPolicyChanged(ctx context.Context) {
 	generation := c.nextContentSearchGeneration()
 	c.stopContentCrawlWork()
 	if err := c.engine.ResetContentIndex(ctx); err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to reset content search database after content policy change: %s", err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to reset content search database after content policy change: %s", diagnostic.ErrorKind(err)))
 	}
 	c.requestContentCrawl(ctx, generation)
 }
@@ -829,121 +1010,347 @@ func (c *FileSearchPlugin) search(ctx context.Context, raw string, limit int) ([
 	return c.engine.Search(ctx, filesearch.SearchQuery{Raw: raw, DisablePinyin: !usePinyin}, limit)
 }
 
-// handlePluginCommand exposes raw indexed results to other plugins without leaking the engine instance.
-func (c *FileSearchPlugin) handlePluginCommand(ctx context.Context, request plugin.PluginCommandRequest) plugin.PluginCommandResult {
-	if request.Command != PluginCommandSearch {
-		return plugin.PluginCommandResult{Handled: false}
-	}
-
-	raw := strings.TrimSpace(request.Data[PluginCommandDataQuery])
+// searchTool exposes indexed results to other plugins without leaking the engine instance.
+func (c *FileSearchPlugin) searchTool(ctx context.Context, option plugin.InvokePluginToolHandlerOption) plugin.InvokePluginToolHandlerResult {
+	raw, _ := option.Arguments["query"].(string)
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return plugin.PluginCommandResult{Handled: true, Message: "query is required"}
+		return plugin.InvokePluginToolHandlerResult{Error: &plugin.PluginToolError{Code: plugin.PluginToolErrorExecutionFailed, Message: "query is required"}}
 	}
 
 	// Folder-only callers (open/save "select folder") need enough directory hits
 	// after filtering; widen the candidate window before trimming to the limit.
-	entryType := strings.ToLower(strings.TrimSpace(request.Data[PluginCommandDataEntryType]))
+	entryType, _ := option.Arguments["entry_type"].(string)
+	entryType = strings.ToLower(strings.TrimSpace(entryType))
 	searchLimit := fileSearchResultLimit
-	if entryType == PluginCommandEntryTypeFolder {
+	if entryType == ToolSearchEntryTypeFolder {
 		searchLimit = fileSearchRefinedCandidateLimit
 	}
 
 	results, err := c.search(ctx, raw, searchLimit)
 	if err != nil {
-		return plugin.PluginCommandResult{Handled: true, Message: err.Error()}
+		return plugin.InvokePluginToolHandlerResult{Error: &plugin.PluginToolError{Code: plugin.PluginToolErrorExecutionFailed, Message: err.Error()}}
 	}
-	if entryType == PluginCommandEntryTypeFolder {
-		results = refineFileSearchResults(results, fileSearchTypeRefinementFolder, fileSearchSortRefinementRelevance, fileSearchResultLimit)
+	if entryType == ToolSearchEntryTypeFolder {
+		results = refineFileSearchResults(results, fileSearchTypeRefinementFolder, fileSearchResultLimit)
 	}
-	payload, err := json.Marshal(results)
-	if err != nil {
-		return plugin.PluginCommandResult{Handled: true, Message: err.Error()}
+	entries := make([]FileSearchToolResult, 0, len(results))
+	for _, item := range results {
+		entries = append(entries, FileSearchToolResult{Path: item.Path, Name: item.Name, IsDir: item.IsDir, Score: item.Score})
 	}
-	return plugin.PluginCommandResult{
-		Handled: true,
-		Data: common.ContextData{
-			PluginCommandResultDataResults: string(payload),
-		},
-	}
+	return plugin.InvokePluginToolHandlerResult{Output: map[string]any{"results": entries}}
 }
 
 func (c *FileSearchPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
-	queryStartedAt := util.GetSystemTimestamp()
-	diagnostics := fileSearchQueryDiagnostics{}
-
-	if c.engine == nil {
+	// Folder handles existing paths and child-name completion inside existing directories.
+	if query.IsGlobalQuery() && pathquery.IsBrowseQuery(query.Search) {
 		return plugin.QueryResponse{}
 	}
 
+	queryStartedAt := util.GetSystemTimestamp()
+	diagnostics := fileSearchQueryDiagnostics{}
+
 	if c.isStatusQuery(query) {
+		if c.engine == nil {
+			return plugin.QueryResponse{}
+		}
 		return c.queryStatus(ctx)
 	}
 
 	if strings.TrimSpace(query.Search) == "" {
+		// Feature addition: an empty triggered File Search query lists OS
+		// recent files
+		// Global empty queries stay empty so start-page / "*" do not dump
+		// recents into mixed results.
+		if query.Type != plugin.QueryTypeInput || query.IsGlobalQuery() {
+			return plugin.QueryResponse{}
+		}
+		return c.queryRecentFiles(ctx, query, queryStartedAt)
+	}
+
+	if query.TriggerKeyword != "" && (query.Search == "?" || strings.HasPrefix(query.Search, "? ")) {
+		return c.syntaxHelp(query)
+	}
+	if c.engine == nil {
 		return plugin.QueryResponse{}
 	}
 
 	searchStartedAt := util.GetSystemTimestamp()
 	selectedType := selectedFileSearchType(query)
-	selectedSort := selectedFileSearchSort(query)
-	results, err := c.searchFileQuery(ctx, query.Search, selectedType, selectedSort)
-	diagnostics.searchElapsedMs = util.GetSystemTimestamp() - searchStartedAt
-	if err != nil {
-		c.logQueryDiagnostics(ctx, query.Search, diagnostics, 0, util.GetSystemTimestamp()-queryStartedAt)
-		c.api.Log(ctx, plugin.LogLevelError, err.Error())
-		c.api.Notify(ctx, err.Error())
+	request := filesearch.SearchQuery{Raw: query.Search}
+	if selectedType != fileSearchTypeRefinementContent {
+		request.DisablePinyin = !setting.GetSettingManager().GetWoxSetting(ctx).UsePinYin.Get()
+	}
+	if query.TriggerKeyword != "" {
+		kind := filesearch.AnyEntry
+		switch selectedType {
+		case fileSearchTypeRefinementFile:
+			kind = filesearch.FilesOnly
+		case fileSearchTypeRefinementFolder:
+			kind = filesearch.FoldersOnly
+		}
+		parsed, err := filesearch.ParseSearchQuery(query.Search, request.DisablePinyin, kind)
+		if err != nil {
+			return c.searchNotice(ctx, query, "i18n:plugin_file_syntax_invalid")
+		}
+		request = parsed
+	}
+	results, err := c.searchFileQuery(ctx, query, request, selectedType)
+	// A superseded search can finish after the next keystroke has started a query.
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return plugin.QueryResponse{}
 	}
-	results = refineFileSearchResults(results, selectedType, selectedSort, fileSearchResultLimitFor(selectedType, selectedSort))
+	diagnostics.searchElapsedMs = util.GetSystemTimestamp() - searchStartedAt
+	if errors.Is(err, filesearch.ErrScopeNotIndexed) {
+		return c.searchNotice(ctx, query, "i18n:plugin_file_scope_missing")
+	}
+	if err != nil {
+		c.logQueryDiagnostics(ctx, query.Id, diagnostics, 0, util.GetSystemTimestamp()-queryStartedAt)
+		c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("file search failed: %T", err))
+		c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
+		return plugin.QueryResponse{}
+	}
+	resultLimit := c.fileSearchResultLimitFor(ctx, query, selectedType)
+	if query.IsGlobalQuery() {
+		resultLimit++
+	}
+	results = refineFileSearchResults(results, selectedType, resultLimit)
+	queryResults := c.materializeFileSearchResults(ctx, query, results, false, &diagnostics)
+	c.logQueryDiagnostics(ctx, query.Id, diagnostics, len(queryResults), util.GetSystemTimestamp()-queryStartedAt)
 
+	if query.TriggerKeyword != "" {
+		actions := c.searchQueryActions(query, request)
+		for i := range queryResults {
+			queryResults[i].Actions = append(queryResults[i].Actions, actions...)
+		}
+	}
+	response := plugin.NewQueryResponse(queryResults)
+	response.Refinements = c.buildFileSearchRefinements(ctx)
+	return response
+}
+
+// queryRecentFiles prefers OS recents, with an indexed-modification fallback on macOS.
+func (c *FileSearchPlugin) queryRecentFiles(ctx context.Context, query plugin.Query, queryStartedAt int64) plugin.QueryResponse {
+	diagnostics := fileSearchQueryDiagnostics{}
+	searchStartedAt := util.GetSystemTimestamp()
+	selectedType := selectedFileSearchType(query)
+	skipHidden := c.getConfiguredSkipHiddenFiles(ctx)
+
+	var results []filesearch.SearchResult
+	var osCount int
+	var fallback bool
+	var readFailed bool
+	cacheHit := false
+
+	c.recentCacheMu.Lock()
+	if !c.recentCacheExpiresAt.IsZero() && time.Now().Before(c.recentCacheExpiresAt) && c.recentCacheSkipHidden == skipHidden {
+		results = append([]filesearch.SearchResult(nil), c.recentCacheItems...)
+		osCount = c.recentCacheOSCount
+		cacheHit = true
+	}
+	c.recentCacheMu.Unlock()
+
+	if !cacheHit {
+		items, err := listRecentFilesFn(ctx, recentfiles.ListOption{Limit: fileSearchRecentCandidateLimit})
+		readFailed = err != nil
+		if err != nil {
+			c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("recent files lookup failed: %s", diagnostic.ErrorKind(err)))
+			items = nil
+		}
+		osCount = len(items)
+		results = recentFilesToSearchResults(items, skipHidden)
+		// Spotlight can return no rows when indexing is disabled. Keep OS recents
+		// authoritative otherwise, and leave Windows/Linux recent-file behavior intact.
+		fallback = runtime.GOOS == "darwin" && (err != nil || len(items) == 0)
+		if fallback && ctx.Err() == nil {
+			results, err = c.engine.RecentModified(ctx, fileSearchRecentResultLimit, func(item filesearch.SearchResult) bool {
+				if skipHidden && isHiddenFileSearchPath(item.Path) {
+					return false
+				}
+				if selectedType == fileSearchTypeRefinementFile && item.IsDir || selectedType == fileSearchTypeRefinementFolder && !item.IsDir {
+					return false
+				}
+				_, statErr := os.Lstat(item.Path)
+				return statErr == nil
+			})
+			if err != nil {
+				readFailed = true
+				c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("recent modified fallback failed: %s", diagnostic.ErrorKind(err)))
+			}
+		} else if !fallback && err == nil && len(items) > 0 {
+			c.recentCacheMu.Lock()
+			c.recentCacheItems = append([]filesearch.SearchResult(nil), results...)
+			c.recentCacheOSCount = osCount
+			c.recentCacheSkipHidden = skipHidden
+			c.recentCacheExpiresAt = time.Now().Add(fileSearchRecentCacheTTL)
+			c.recentCacheMu.Unlock()
+		}
+	}
+
+	diagnostics.searchElapsedMs = util.GetSystemTimestamp() - searchStartedAt
+	results = refineFileSearchResults(results, selectedType, fileSearchRecentResultLimit)
+	queryResults := c.materializeFileSearchResults(ctx, query, results, !fallback, &diagnostics)
+	if fallback {
+		c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("recent files: source=index_modified visible=%d", len(queryResults)))
+	}
+	c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("recent files: os=%d visible=%d", osCount, len(queryResults)))
+	c.logQueryDiagnostics(ctx, query.Id, diagnostics, len(queryResults), util.GetSystemTimestamp()-queryStartedAt)
+
+	response := plugin.NewQueryResponse(queryResults)
+	response.Refinements = c.buildFileSearchRefinements(ctx)
+	if len(queryResults) == 0 && ctx.Err() == nil {
+		switch {
+		case readFailed:
+			response.EmptyState = &plugin.QueryEmptyState{Title: "i18n:plugin_file_recent_unavailable"}
+		case selectedType == fileSearchTypeRefinementAll:
+			response.EmptyState = &plugin.QueryEmptyState{
+				Title:    "i18n:plugin_file_recent_empty",
+				SubTitle: "i18n:plugin_file_recent_hint",
+			}
+		}
+	}
+	return response
+}
+
+// recentFilesToSearchResults keeps existing, non-hidden OS recents in access order.
+func recentFilesToSearchResults(items []recentfiles.File, skipHidden bool) []filesearch.SearchResult {
+	results := make([]filesearch.SearchResult, 0, len(items))
+	for index, item := range items {
+		var isDir bool
+		var modTime time.Time
+		var size int64
+		if item.HasMeta {
+			isDir = item.IsDir
+			modTime = item.ModTime
+			size = item.Size
+		} else {
+			info, err := os.Lstat(item.Path)
+			if err != nil {
+				continue
+			}
+			isDir = info.IsDir()
+			modTime = info.ModTime()
+			size = info.Size()
+		}
+		if skipHidden && isHiddenFileSearchPath(item.Path) {
+			continue
+		}
+		results = append(results, filesearch.SearchResult{
+			Path:       item.Path,
+			Name:       filepath.Base(item.Path),
+			ParentPath: filepath.Dir(item.Path),
+			IsDir:      isDir,
+			Mtime:      modTime.UnixMilli(),
+			Size:       size,
+			Score:      int64(len(items) - index),
+		})
+	}
+	return results
+}
+
+// materializeFileSearchResults turns indexed or recent rows into launcher results.
+func (c *FileSearchPlugin) materializeFileSearchResults(ctx context.Context, query plugin.Query, results []filesearch.SearchResult, recent bool, diagnostics *fileSearchQueryDiagnostics) []plugin.QueryResult {
 	// Split result-materialization timing out from engine search timing because
 	// os.Stat/icon setup can make the plugin itself look slow even when the
 	// indexed lookup has already finished.
 	buildStartedAt := util.GetSystemTimestamp()
-	// Cache file-type icons per extension inside one query because the previous
-	// per-result file-icon conversion retried embedded-icon extraction for every
-	// source file path, which turned an 8ms indexed search into a much slower
-	// end-to-end query even though most files only need their shared type icon.
+	hasMore := false
+	if query.IsGlobalQuery() {
+		limit := c.getConfiguredGlobalResultLimit(ctx)
+		hasMore = len(results) > limit
+		if hasMore {
+			results = results[:limit]
+		}
+	}
+	// Reuse type icon sources within a query. Native extraction and image I/O
+	// are deferred until a visible result requests hydration.
 	fileTypeIcons := map[string]common.WoxImage{}
 	showPreview := c.getConfiguredShowPreview(ctx)
+	showHiddenFiles := !c.getConfiguredSkipHiddenFiles(ctx)
+	contentSearchEnabled := c.isContentSearchEnabled(ctx)
 	queryResults := make([]plugin.QueryResult, 0, len(results))
 	for index, item := range results {
-		icon := resolveFileSearchResultIcon(ctx, item, fileTypeIcons, &diagnostics)
-		actions := c.buildFileSearchResultActions(ctx, item)
+		score := item.Score
+		if query.IsGlobalQuery() {
+			// File scores include index-specific tiers above the global cap. Use
+			// their order so the launcher does not re-sort all hits as ties.
+			score = plugin.GlobalQueryPluginScoreLimit - int64(index)
+		}
+		icon := resolveFileSearchResultIcon(ctx, item, fileTypeIcons, diagnostics)
+		actions := c.buildFileSearchResultActions(ctx, item, contentSearchEnabled)
 
 		group, groupScore := fileSearchResultGroup(query)
 		queryResult := plugin.QueryResult{
-			Title:      item.Name,
-			SubTitle:   item.Path,
-			Icon:       icon,
-			Score:      item.Score,
-			Group:      group,
-			GroupScore: groupScore,
-			Tails:      fileSearchResultTails(item),
-			Actions:    actions,
+			Payloads:    []plugin.QueryResultPayload{plugin.PathResultPayload(item.Path, item.Name, item.IsDir)},
+			Title:       item.Name,
+			SubTitle:    item.Path,
+			Icon:        icon,
+			Score:       score,
+			IdentityKey: item.Path,
+			Group:       group,
+			GroupScore:  groupScore,
+			Tails:       fileSearchResultTails(item, recent),
+			Actions:     actions,
+			Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"path": item.Path}},
 			DragData: &plugin.QueryResultDragData{
 				Type:  plugin.QueryResultDragDataTypeFiles,
 				Files: []string{item.Path},
 			},
 		}
-		if showPreview {
-			queryResult.Preview = plugin.WoxPreview{
-				PreviewType: plugin.WoxPreviewTypeFile,
-				PreviewData: item.Path,
-			}
+		// Split preserves the trailing separator, including for files at a volume root.
+		if parent, name := filepath.Split(item.Path); name != "" && name == item.Name {
+			queryResult.ListSubTitle = parent
 		}
-		if selectedSort != fileSearchSortRefinementRelevance {
-			queryResult.Score = fileSearchRefinementSortScore(index, len(results))
+		queryResult.Preview = plugin.WoxPreview{
+			PreviewType:     plugin.WoxPreviewTypeFile,
+			PreviewData:     item.Path,
+			DefaultHidden:   !showPreview,
+			ShowHiddenFiles: item.IsDir && showHiddenFiles,
 		}
 		queryResults = append(queryResults, queryResult)
 	}
+	if hasMore {
+		for _, keyword := range c.api.GetTriggerKeywords(ctx, plugin.GetTriggerKeywordsOption{}).TriggerKeywords {
+			if keyword == "" || keyword == "*" {
+				continue
+			}
+			queryResults = append(queryResults, c.buildFileSearchMoreResult(ctx, query, len(results), keyword))
+			break
+		}
+	}
 	diagnostics.buildElapsedMs = util.GetSystemTimestamp() - buildStartedAt
+	return queryResults
+}
 
-	c.logQueryDiagnostics(ctx, query.Search, diagnostics, len(queryResults), util.GetSystemTimestamp()-queryStartedAt)
-
-	response := plugin.NewQueryResponse(queryResults)
-	response.Refinements = c.buildFileSearchRefinements(ctx)
-	return response
+// buildFileSearchMoreResult continues the search through the plugin's configured trigger.
+func (c *FileSearchPlugin) buildFileSearchMoreResult(ctx context.Context, query plugin.Query, visibleCount int, triggerKeyword string) plugin.QueryResult {
+	group, groupScore := fileSearchResultGroup(query)
+	return plugin.QueryResult{
+		Title:      fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_search_more"), query.Search),
+		SubTitle:   fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_search_more_subtitle"), visibleCount),
+		Icon:       icons.Get(icons.ActionSearch),
+		Group:      group,
+		GroupScore: groupScore,
+		// Keep this navigation row below file hits even after ordinary usage boosts.
+		Score: math.MinInt32,
+		Actions: []plugin.QueryResultAction{{
+			Name:                   "i18n:plugin_file_search_more_action",
+			Icon:                   icons.Get(icons.ActionSearch),
+			PreventHideAfterAction: true,
+			Action: func(ctx context.Context, _ plugin.ActionContext) {
+				queryText := triggerKeyword + " "
+				if query.Command != "" {
+					queryText += query.Command + " "
+				}
+				queryText += query.Search
+				c.api.ChangeQuery(ctx, common.PlainQuery{
+					QueryType:        plugin.QueryTypeInput,
+					QueryText:        queryText,
+					QueryRefinements: query.Refinements,
+				})
+			},
+		}},
+	}
 }
 
 // fileSearchResultGroup keeps global-search file hits in their own section so
@@ -956,49 +1363,83 @@ func fileSearchResultGroup(query plugin.Query) (string, int64) {
 }
 
 // searchFileQuery recalls name and content candidates for the selected type filter.
-func (c *FileSearchPlugin) searchFileQuery(ctx context.Context, queryText string, selectedType string, selectedSort string) ([]filesearch.SearchResult, error) {
+func (c *FileSearchPlugin) searchFileQuery(ctx context.Context, query plugin.Query, request filesearch.SearchQuery, selectedType string) ([]filesearch.SearchResult, error) {
+	candidateLimit := c.fileSearchCandidateLimit(ctx, query, selectedType)
 	if selectedType == fileSearchTypeRefinementContent {
 		// Query the content index directly so name-matching files that also hit
 		// content stay visible, instead of only the extras appended after names.
-		return c.queryContentSearchResults(ctx, queryText, fileSearchCandidateLimit(selectedType, selectedSort)), nil
+		return c.queryContentSearchResults(ctx, request, candidateLimit), nil
 	}
 
-	results, err := c.search(ctx, queryText, fileSearchCandidateLimit(selectedType, selectedSort))
+	if request.HasFilters() {
+		candidateLimit = fileSearchResultLimit
+	}
+	results, err := c.engine.Search(ctx, request, candidateLimit)
 	if err != nil {
 		return nil, err
 	}
-	if selectedType != fileSearchTypeRefinementFolder {
-		results = c.appendContentSearchResults(ctx, queryText, results, fileSearchResultLimit+fileSearchContentResultLimit)
+	if !request.HasFilters() && selectedType != fileSearchTypeRefinementFolder {
+		contentLimit := c.fileSearchResultLimitFor(ctx, query, selectedType)
+		if query.IsGlobalQuery() {
+			contentLimit++
+		}
+		results = c.appendContentSearchResults(ctx, request.Raw, results, contentLimit)
 	}
 	return results, nil
 }
 
-func fileSearchCandidateLimit(selectedType string, selectedSort string) int {
-	if selectedType != fileSearchTypeRefinementAll || selectedSort != fileSearchSortRefinementRelevance {
-		// Feature addition: type filters and non-relevance sorting need a wider
-		// candidate window before plugin-side refinement. Keeping the old limit
-		// for the default path preserves the fast historical relevance search.
+func (c *FileSearchPlugin) fileSearchCandidateLimit(ctx context.Context, query plugin.Query, selectedType string) int {
+	if query.IsGlobalQuery() {
+		// One extra candidate detects truncation without counting every match.
+		return c.getConfiguredGlobalResultLimit(ctx) + 1
+	}
+	if selectedType != fileSearchTypeRefinementAll {
+		// Type filters need a wider candidate window before plugin-side filtering.
+		// Keep the default query window small to preserve its latency and memory use.
 		return fileSearchRefinedCandidateLimit
 	}
 	return fileSearchResultLimit
 }
 
-func fileSearchResultLimitFor(selectedType string, selectedSort string) int {
-	if selectedType != fileSearchTypeRefinementFolder && selectedType != fileSearchTypeRefinementContent && selectedSort == fileSearchSortRefinementRelevance {
+func (c *FileSearchPlugin) fileSearchResultLimitFor(ctx context.Context, query plugin.Query, selectedType string) int {
+	if query.IsGlobalQuery() {
+		return c.getConfiguredGlobalResultLimit(ctx)
+	}
+	if selectedType != fileSearchTypeRefinementFolder && selectedType != fileSearchTypeRefinementContent {
 		return fileSearchResultLimit + fileSearchContentResultLimit
 	}
 	return fileSearchResultLimit
 }
 
+// getConfiguredGlobalResultLimit reads the global-search cap. Empty, invalid, or non-positive values stay at the default.
+func (c *FileSearchPlugin) getConfiguredGlobalResultLimit(ctx context.Context) int {
+	if c == nil || c.api == nil {
+		return fileSearchGlobalResultLimit
+	}
+	raw := strings.TrimSpace(c.api.GetSetting(ctx, fileGlobalResultLimitSettingKey))
+	if raw == "" {
+		return fileSearchGlobalResultLimit
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil || limit <= 0 {
+		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search global result limit, using default")
+		return fileSearchGlobalResultLimit
+	}
+	if limit > fileSearchResultLimit {
+		return fileSearchResultLimit
+	}
+	return limit
+}
+
 // queryContentSearchResults converts current content-index hits into result rows.
-func (c *FileSearchPlugin) queryContentSearchResults(ctx context.Context, queryText string, limit int) []filesearch.SearchResult {
+func (c *FileSearchPlugin) queryContentSearchResults(ctx context.Context, request filesearch.SearchQuery, limit int) []filesearch.SearchResult {
 	if !c.isContentSearchEnabled(ctx) || c.engine == nil {
 		return nil
 	}
 
-	contentHits, err := c.engine.SearchContent(ctx, queryText, limit)
+	contentHits, err := c.engine.SearchContentQuery(ctx, request, limit)
 	if err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("content search failed for query %q: %s", queryText, err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("content search failed: %T", err))
 		return nil
 	}
 
@@ -1015,7 +1456,7 @@ func (c *FileSearchPlugin) queryContentSearchResults(ctx context.Context, queryT
 
 // appendContentSearchResults adds existing content hits to the common result envelope before refinements run.
 func (c *FileSearchPlugin) appendContentSearchResults(ctx context.Context, queryText string, nameResults []filesearch.SearchResult, limit int) []filesearch.SearchResult {
-	contentResults := c.queryContentSearchResults(ctx, queryText, limit)
+	contentResults := c.queryContentSearchResults(ctx, filesearch.SearchQuery{Raw: queryText}, limit)
 	if len(contentResults) == 0 {
 		return nameResults
 	}
@@ -1055,8 +1496,13 @@ func contentHitToSearchResult(hit filesearch.ContentSearchResult, index int, tot
 	}, true
 }
 
-// fileSearchResultTails marks content-index hits so they stay distinct from name matches.
-func fileSearchResultTails(item filesearch.SearchResult) []plugin.QueryResultTail {
+// fileSearchResultTails marks content-index hits and OS recent-file rows.
+func fileSearchResultTails(item filesearch.SearchResult, recent bool) []plugin.QueryResultTail {
+	if recent {
+		tail := plugin.NewQueryResultTailText("i18n:plugin_file_result_tail_recent")
+		tail.Tooltip = "i18n:plugin_file_result_tail_recent_tooltip"
+		return []plugin.QueryResultTail{tail}
+	}
 	if !item.IsContentMatch {
 		return nil
 	}
@@ -1067,57 +1513,64 @@ func fileSearchResultTails(item filesearch.SearchResult) []plugin.QueryResultTai
 }
 
 // buildFileSearchResultActions keeps folder navigation integrated with the path-browse plugin.
-func (c *FileSearchPlugin) buildFileSearchResultActions(ctx context.Context, item filesearch.SearchResult) []plugin.QueryResultAction {
+func (c *FileSearchPlugin) buildFileSearchResultActions(ctx context.Context, item filesearch.SearchResult, contentSearchEnabled bool) []plugin.QueryResultAction {
 	actions := []plugin.QueryResultAction{
 		{
 			Name: "i18n:plugin_file_open",
-			Icon: common.PreviewIcon,
+			Icon: icons.Get(icons.ActionOpen),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				if err := shell.Open(item.Path); err != nil {
-					c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to open file search result: path=%s err=%s", item.Path, err.Error()))
-					c.api.Notify(ctx, fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_app_open_failed_description"), err.Error()))
+					c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to open file search result: pathKind=%s err=%s", diagnostic.PathKind(item.Path), diagnostic.ErrorKind(err)))
+					c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_app_open_failed_description"), err.Error())})
+					return
+				}
+				if recordErr := recentfiles.RecordAccess(ctx, item.Path); recordErr != nil {
+					c.api.Log(ctx, plugin.LogLevelDebug, fmt.Sprintf("failed to record recent file access: pathKind=%s err=%s", diagnostic.PathKind(item.Path), diagnostic.ErrorKind(recordErr)))
+				} else {
+					c.invalidateRecentFilesCache()
 				}
 			},
 		},
 	}
 
-	if item.IsDir {
-		actions = append(actions, plugin.QueryResultAction{
-			Name:                   "i18n:plugin_folder_enter",
-			Icon:                   common.FolderIcon,
-			Hotkey:                 util.PrimaryHotkey("enter"),
-			PreventHideAfterAction: true,
-			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				c.api.ChangeQuery(ctx, common.PlainQuery{
-					QueryType: plugin.QueryTypeInput,
-					QueryText: ensureFileSearchFolderBrowseQuery(item.Path),
-				})
-			},
-		})
-	} else {
+	browsePath := item.Path
+	browseName := "i18n:plugin_folder_enter"
+	if !item.IsDir {
+		browsePath = filepath.Dir(item.Path)
+		browseName = "i18n:plugin_folder_browse_containing_folder"
+	}
+	actions = append(actions, plugin.QueryResultAction{
+		Name:                   browseName,
+		Icon:                   icons.Get(icons.ActionBrowse),
+		Hotkey:                 "shift+enter",
+		PreventHideAfterAction: true,
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			c.api.ChangeQuery(ctx, plugin.FolderBrowseQuery(browsePath))
+		},
+	})
+	if !item.IsDir {
 		actions = append(actions, plugin.QueryResultAction{
 			Name: "i18n:plugin_file_open_containing_folder",
-			Icon: common.OpenContainingFolderIcon,
+			Icon: icons.Get(icons.ActionOpenContainingFolder),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				if err := shell.OpenFileInFolder(item.Path); err != nil {
-					c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to reveal file search result: path=%s err=%s", item.Path, err.Error()))
-					c.api.Notify(ctx, fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_app_open_failed_description"), err.Error()))
+					c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to reveal file search result: pathKind=%s err=%s", diagnostic.PathKind(item.Path), diagnostic.ErrorKind(err)))
+					c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_app_open_failed_description"), err.Error())})
 				}
 			},
 			Hotkey: util.PrimaryHotkey("enter"),
 		})
 	}
-	actions = append(actions, c.buildExecuteCommandAtLocationAction(item))
-	actions = append(actions, notesplugin.CreateNoteAction(c.api, "", "", item.Path))
+	actions = append(actions, c.buildCopyPathAction(item.Path), c.buildCopyNameAction(item))
 
 	actions = append(actions, plugin.QueryResultAction{
 		Name: "i18n:plugin_clipboard_delete",
-		Icon: common.TrashIcon,
+		Icon: icons.Get(icons.ActionDelete),
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 			err := trash.MoveToTrash(item.Path)
 			if err != nil {
-				c.api.Log(ctx, plugin.LogLevelError, err.Error())
-				c.api.Notify(ctx, err.Error())
+				c.api.Log(ctx, plugin.LogLevelError, "move file to trash failed: "+diagnostic.ErrorKind(err))
+				c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
 				return
 			}
 		},
@@ -1129,13 +1582,13 @@ func (c *FileSearchPlugin) buildFileSearchResultActions(ctx context.Context, ite
 	if nativecontextmenu.IsSupported() {
 		actions = append(actions, plugin.QueryResultAction{
 			Name: "i18n:plugin_file_show_context_menu",
-			Icon: common.PluginMenusIcon,
+			Icon: icons.Get(icons.ActionContextMenu),
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-				c.api.Log(ctx, plugin.LogLevelInfo, "Showing context menu for: "+item.Path)
+				c.api.Log(ctx, plugin.LogLevelInfo, "showing file context menu")
 				err := nativecontextmenu.ShowContextMenu(item.Path)
 				if err != nil {
-					c.api.Log(ctx, plugin.LogLevelError, err.Error())
-					c.api.Notify(ctx, err.Error())
+					c.api.Log(ctx, plugin.LogLevelError, "open file context menu failed: "+diagnostic.ErrorKind(err))
+					c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: err.Error()})
 				}
 			},
 			Hotkey:                 util.PrimaryHotkey("m"),
@@ -1150,29 +1603,83 @@ func (c *FileSearchPlugin) buildFileSearchResultActions(ctx context.Context, ite
 		// and ordinary filename searches while still making recovery easy.
 		c.buildIndexFilesAction(),
 	)
-	if c.isContentSearchEnabled(ctx) {
+	if contentSearchEnabled {
 		actions = append(actions, c.buildRebuildContentIndexAction())
 	}
 
 	return actions
 }
 
-// buildExecuteCommandAtLocationAction hands the selected filesystem location to Shell without exposing it in the visible query.
-func (c *FileSearchPlugin) buildExecuteCommandAtLocationAction(item filesearch.SearchResult) plugin.QueryResultAction {
-	return shellplugin.PrepareCommandAtDirectoryAction(c.api, item.Path, item.IsDir)
+// RestoreQueryResult rebuilds a file or folder result when the stored path still exists.
+func (c *FileSearchPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	path := strings.TrimSpace(request.Data["path"])
+	if path == "" {
+		path = strings.TrimSpace(request.IdentityKey)
+	}
+	if path == "" {
+		return nil, fmt.Errorf("empty file path in restore data")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("file no longer exists: %s", path)
+	}
+	item := filesearch.SearchResult{
+		Path:       path,
+		Name:       filepath.Base(path),
+		ParentPath: filepath.Dir(path),
+		IsDir:      info.IsDir(),
+		Mtime:      info.ModTime().UnixMilli(),
+		Size:       info.Size(),
+	}
+	results := c.materializeFileSearchResults(ctx, plugin.Query{}, []filesearch.SearchResult{item}, false, &fileSearchQueryDiagnostics{})
+	if len(results) == 0 {
+		return nil, fmt.Errorf("failed to restore file: %s", path)
+	}
+	return &results[0], nil
 }
 
-func ensureFileSearchFolderBrowseQuery(folderPath string) string {
-	if strings.HasSuffix(folderPath, "/") || strings.HasSuffix(folderPath, `\`) {
-		return folderPath
+// buildCopyPathAction copies the result path for both files and folders.
+func (c *FileSearchPlugin) buildCopyPathAction(path string) plugin.QueryResultAction {
+	return plugin.QueryResultAction{
+		Name:   "i18n:plugin_file_copy_path",
+		Icon:   icons.Get(icons.ActionCopyPath),
+		Hotkey: util.PrimaryHotkey("shift+c"),
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			c.api.Copy(ctx, plugin.CopyParams{Type: plugin.CopyTypePlainText, Text: path})
+		},
 	}
-	return folderPath + string(os.PathSeparator)
+}
+
+// buildCopyNameAction copies the leaf name, including volume roots that have no extra path segment.
+func (c *FileSearchPlugin) buildCopyNameAction(item filesearch.SearchResult) plugin.QueryResultAction {
+	name := fileSearchCopyName(item)
+	return plugin.QueryResultAction{
+		Name:   "i18n:plugin_file_copy_name",
+		Icon:   icons.Get(icons.ActionCopyName),
+		Hotkey: util.PrimaryHotkey("shift+n"),
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			c.api.Copy(ctx, plugin.CopyParams{Type: plugin.CopyTypePlainText, Text: name})
+		},
+	}
+}
+
+// fileSearchCopyName prefers the indexed name and keeps volume roots readable.
+func fileSearchCopyName(item filesearch.SearchResult) string {
+	if name := strings.TrimSpace(item.Name); name != "" && name != "." && name != string(os.PathSeparator) {
+		return name
+	}
+	clean := filepath.Clean(strings.TrimSpace(item.Path))
+	name := filepath.Base(clean)
+	if name == "" || name == "." || name == string(os.PathSeparator) {
+		return clean
+	}
+	return name
 }
 
 func (c *FileSearchPlugin) buildIndexFilesAction() plugin.QueryResultAction {
 	return plugin.QueryResultAction{
 		Name:                   "i18n:plugin_file_index_files",
-		Icon:                   common.ExecuteRunIcon,
+		Icon:                   icons.Get(icons.ActionExecute),
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 			c.indexFilesFromScratch(ctx)
@@ -1184,7 +1691,7 @@ func (c *FileSearchPlugin) buildIndexFilesAction() plugin.QueryResultAction {
 func (c *FileSearchPlugin) buildRebuildContentIndexAction() plugin.QueryResultAction {
 	return plugin.QueryResultAction{
 		Name:                   "i18n:plugin_file_rebuild_content_index",
-		Icon:                   common.ExecuteRunIcon,
+		Icon:                   icons.Get(icons.ActionUpdate),
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 			c.rebuildContentIndex(ctx)
@@ -1206,11 +1713,11 @@ func (c *FileSearchPlugin) rebuildContentIndex(ctx context.Context) {
 			return
 		}
 		if err := c.engine.ResetContentIndex(rebuildCtx); err != nil {
-			c.api.Log(rebuildCtx, plugin.LogLevelError, "Failed to reset content search index: "+err.Error())
-			c.api.Notify(rebuildCtx, "i18n:plugin_file_rebuild_content_index_failed")
+			c.api.Log(rebuildCtx, plugin.LogLevelError, "Failed to reset content search index: "+diagnostic.ErrorKind(err))
+			c.api.ShowToastMsg(rebuildCtx, plugin.ShowToastMsgOption{Message: "i18n:plugin_file_rebuild_content_index_failed"})
 			return
 		}
-		c.api.ClearToolbarMsg(rebuildCtx, contentSearchToolbarMsgID)
+		c.clearContentToolbarMsg(rebuildCtx, 0)
 		if c.isContentSearchCurrent(rebuildCtx, generation) {
 			c.requestContentCrawl(rebuildCtx, generation)
 		}
@@ -1221,6 +1728,11 @@ func (c *FileSearchPlugin) indexFilesFromScratch(ctx context.Context) {
 	if c.engine == nil {
 		return
 	}
+	// Show feedback before closing the old readers and resetting persisted data.
+	c.cancelCompletionToolbarHold()
+	c.syncToolbarMsgWithStatus(ctx, filesearch.StatusSnapshot{
+		IsIndexing: true, ActiveRunKind: filesearch.RunKindFull, ActiveRunStatus: filesearch.RunStatusPlanning,
+	}, false)
 	generation := c.nextContentSearchGeneration()
 	c.stopContentCrawlWork()
 
@@ -1234,8 +1746,9 @@ func (c *FileSearchPlugin) indexFilesFromScratch(ctx context.Context) {
 		// a fresh filesearch.db. contentsearch.db is recreated lazily only if the
 		// content crawl restarts below.
 		if err := c.engine.RebuildIndex(rebuildCtx); err != nil {
-			c.api.Log(rebuildCtx, plugin.LogLevelError, "Failed to reset file search index: "+err.Error())
-			c.api.Notify(rebuildCtx, "i18n:plugin_file_index_files_failed")
+			c.api.Log(rebuildCtx, plugin.LogLevelError, "Failed to reset file search index: "+diagnostic.ErrorKind(err))
+			c.api.ShowToastMsg(rebuildCtx, plugin.ShowToastMsgOption{Message: "i18n:plugin_file_index_files_failed"})
+			c.syncToolbarMsgWithStatus(rebuildCtx, filesearch.StatusSnapshot{ErrorRootCount: 1, LastError: err.Error()}, false)
 			return
 		}
 		c.syncUserRoots(rebuildCtx)
@@ -1256,7 +1769,6 @@ func (c *FileSearchPlugin) indexFilesFromScratch(ctx context.Context) {
 func (c *FileSearchPlugin) buildFileSearchRefinements(ctx context.Context) []plugin.QueryRefinement {
 	return []plugin.QueryRefinement{
 		c.buildFileSearchTypeRefinement(ctx),
-		c.buildFileSearchSortRefinement(),
 	}
 }
 
@@ -1292,26 +1804,6 @@ func fileSearchTypeRefinementOptions(includeContent bool) []plugin.QueryRefineme
 	return options
 }
 
-func (c *FileSearchPlugin) buildFileSearchSortRefinement() plugin.QueryRefinement {
-	// Feature addition: sort stays plugin-owned because the indexed engine owns
-	// the metadata used for modified-time and size ordering. Relevance remains
-	// the default so the existing search ranking is unchanged until selected.
-	return plugin.QueryRefinement{
-		Id:           fileSearchSortRefinementKey,
-		Title:        "i18n:plugin_file_refinement_sort",
-		Type:         plugin.QueryRefinementTypeSort,
-		DefaultValue: []string{fileSearchSortRefinementRelevance},
-		Hotkey:       fileSearchPlatformHotkey("s"),
-		Persist:      false,
-		Options: []plugin.QueryRefinementOption{
-			{Value: fileSearchSortRefinementRelevance, Title: "i18n:plugin_file_refinement_sort_relevance"},
-			{Value: fileSearchSortRefinementName, Title: "i18n:plugin_file_refinement_sort_name"},
-			{Value: fileSearchSortRefinementModified, Title: "i18n:plugin_file_refinement_sort_modified"},
-			{Value: fileSearchSortRefinementSize, Title: "i18n:plugin_file_refinement_sort_size"},
-		},
-	}
-}
-
 func fileSearchPlatformHotkey(key string) string {
 	return util.PrimaryHotkey(key)
 }
@@ -1325,16 +1817,7 @@ func selectedFileSearchType(query plugin.Query) string {
 	}
 }
 
-func selectedFileSearchSort(query plugin.Query) string {
-	switch query.Refinements[fileSearchSortRefinementKey] {
-	case fileSearchSortRefinementName, fileSearchSortRefinementModified, fileSearchSortRefinementSize:
-		return query.Refinements[fileSearchSortRefinementKey]
-	default:
-		return fileSearchSortRefinementRelevance
-	}
-}
-
-func refineFileSearchResults(results []filesearch.SearchResult, selectedType string, selectedSort string, limit int) []filesearch.SearchResult {
+func refineFileSearchResults(results []filesearch.SearchResult, selectedType string, limit int) []filesearch.SearchResult {
 	refined := make([]filesearch.SearchResult, 0, len(results))
 	for _, result := range results {
 		switch selectedType {
@@ -1350,39 +1833,10 @@ func refineFileSearchResults(results []filesearch.SearchResult, selectedType str
 		refined = append(refined, result)
 	}
 
-	switch selectedSort {
-	case fileSearchSortRefinementName:
-		sort.SliceStable(refined, func(i, j int) bool {
-			leftName := strings.ToLower(refined[i].Name)
-			rightName := strings.ToLower(refined[j].Name)
-			if leftName == rightName {
-				return refined[i].Path < refined[j].Path
-			}
-			return leftName < rightName
-		})
-	case fileSearchSortRefinementModified:
-		sort.SliceStable(refined, func(i, j int) bool {
-			return refined[i].Mtime > refined[j].Mtime
-		})
-	case fileSearchSortRefinementSize:
-		sort.SliceStable(refined, func(i, j int) bool {
-			return refined[i].Size > refined[j].Size
-		})
-	}
-
 	if limit > 0 && len(refined) > limit {
 		return append([]filesearch.SearchResult(nil), refined[:limit]...)
 	}
 	return refined
-}
-
-// fileSearchRefinementSortScore keeps explicit sort refinement order stable after manager-side score sorting.
-func fileSearchRefinementSortScore(index int, count int) int64 {
-	if count <= 0 {
-		return 0
-	}
-
-	return int64(count-index) * fileSearchRefinementSortScoreStep
 }
 
 func resolveFileSearchResultIcon(ctx context.Context, result filesearch.SearchResult, fileTypeIcons map[string]common.WoxImage, diagnostics *fileSearchQueryDiagnostics) common.WoxImage {
@@ -1392,57 +1846,34 @@ func resolveFileSearchResultIcon(ctx context.Context, result filesearch.SearchRe
 		// old directory-first branch always returned the generic folder icon and
 		// bypassed the same bundle icon resolver used by the App plugin. Keep this
 		// narrow to .app packages so ordinary folders do not pay per-path icon cost.
-		if icon := resolveFileSearchMacAppBundleIcon(ctx, result.Path); !icon.IsEmpty() {
-			return icon
+		if shouldResolveFileSearchMacAppBundleIcon(result.Path) {
+			return common.NewWoxImageLazyLoadCandidate(common.NewWoxImageFileIcon(result.Path), common.ResultListIconSize)
 		}
-		return common.FolderIcon
+		return icons.Get(icons.ResultFolder)
+	}
+
+	extension := strings.ToLower(strings.TrimSpace(filepath.Ext(result.Path)))
+	if util.IsWindows() && (extension == ".exe" || extension == ".dll" || extension == ".ico") {
+		// Icon containers need per-file artwork. Handle ICO before image thumbnails
+		// so native extraction stays lazy and never delays the search results.
+		return common.NewWoxImageLazyLoadCandidate(common.NewWoxImageFileIcon(result.Path), common.ResultListIconSize)
 	}
 
 	if shouldUseFileSearchImageThumbnail(result.Path) {
 		diagnostics.thumbnailCount++
-		// Trust indexed metadata for regular files because the old per-result os.Stat
-		// spent several milliseconds confirming directory state that the scanner had
-		// already stored. Keep a thumbnail existence check only for image paths so UI
-		// does not try to render a deleted file after the index falls briefly behind.
-		statStartedAt := util.GetSystemTimestamp()
-		_, statErr := os.Stat(result.Path)
-		diagnostics.statElapsedMs += util.GetSystemTimestamp() - statStartedAt
-		diagnostics.statCount++
-		if statErr == nil {
-			return common.NewWoxImageAbsolutePath(result.Path)
-		}
-		diagnostics.statMissCount++
+		// Existence checks and image decoding belong to visible-icon hydration.
+		// Even a missing image must not add per-result filesystem work to a query.
+		return common.NewWoxImageLazyLoadCandidate(common.NewWoxImageAbsolutePath(result.Path), common.ResultListIconSize)
 	}
 
-	// Resolve regular files to a cached type icon here because letting manager-side
-	// icon conversion inspect every file path forces repeated embedded-icon probes.
-	// That fallback work was the main reason logs showed 30ms+ end-to-end latency
-	// even when file search itself had already finished within the single-digit budget.
-	extension := strings.ToLower(strings.TrimSpace(filepath.Ext(result.Path)))
 	if cachedIcon, ok := fileTypeIcons[extension]; ok {
 		return cachedIcon
 	}
-
-	iconPath, err := fileicon.GetFileTypeIcon(ctx, extension)
-	if err == nil && strings.TrimSpace(iconPath) != "" {
-		icon := common.NewWoxImageAbsolutePath(iconPath)
-		fileTypeIcons[extension] = icon
-		return icon
-	}
-
-	return common.NewWoxImageFileIcon(result.Path)
-}
-
-func resolveFileSearchMacAppBundleIcon(ctx context.Context, directoryPath string) common.WoxImage {
-	if !shouldResolveFileSearchMacAppBundleIcon(directoryPath) {
-		return common.WoxImage{}
-	}
-
-	iconPath, err := fileicon.GetFileIconByPath(ctx, directoryPath)
-	if err != nil || strings.TrimSpace(iconPath) == "" {
-		return common.WoxImage{}
-	}
-	return common.NewWoxImageAbsolutePath(iconPath)
+	// The converter defers a type source before probing raster caches and
+	// supplies the target size when it creates the lazy marker.
+	icon := common.NewWoxImageFileTypeIcon(extension)
+	fileTypeIcons[extension] = icon
+	return icon
 }
 
 func shouldResolveFileSearchMacAppBundleIcon(directoryPath string) bool {
@@ -1468,17 +1899,26 @@ func (c *FileSearchPlugin) syncUserRoots(ctx context.Context) {
 		return
 	}
 
+	// Setting callbacks run asynchronously. A stale callback that already
+	// sampled roots must not overwrite a newer SaveSetting after it finishes.
+	generation := c.rootsSyncGeneration.Add(1)
+	c.rootsSyncMu.Lock()
+	defer c.rootsSyncMu.Unlock()
+	if generation != c.rootsSyncGeneration.Load() {
+		return
+	}
+
 	effectiveRoots := c.getEngineRootPaths(ctx)
 	c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("Syncing file search roots: %d roots", len(effectiveRoots)))
 	if err := c.engine.SyncUserRoots(ctx, effectiveRoots); err != nil {
-		c.api.Log(ctx, plugin.LogLevelError, "Failed to sync file search roots: "+err.Error())
+		c.api.Log(ctx, plugin.LogLevelError, "Failed to sync file search roots: "+diagnostic.ErrorKind(err))
 	}
 }
 
 // getEngineRootPaths returns the local name-index roots. Filename directories
 // are omitted when the Windows service already owns full-disk filename search.
-// Content crawl still reads candidates from this index, so enabled content
-// directories stay included.
+// Content directories stay included here; the engine omits those already
+// covered by native volumes and scans only the remaining configured roots.
 func (c *FileSearchPlugin) getEngineRootPaths(ctx context.Context) []string {
 	var paths []string
 	if !c.usesServiceFilenameIndex() {
@@ -1488,6 +1928,14 @@ func (c *FileSearchPlugin) getEngineRootPaths(ctx context.Context) []string {
 		paths = append(paths, c.getConfiguredContentRootPaths(ctx)...)
 	}
 	return filesearch.NormalizeUserRootPaths(ctx, paths)
+}
+
+// NativeVolumeRoots supplies the read-only filename roots shown in Settings.
+func (c *FileSearchPlugin) NativeVolumeRoots() []string {
+	if c.engine == nil {
+		return nil
+	}
+	return c.engine.NativeVolumeRoots()
 }
 
 func (c *FileSearchPlugin) usesServiceFilenameIndex() bool {
@@ -1519,7 +1967,7 @@ func (c *FileSearchPlugin) parseConfiguredRootPaths(ctx context.Context, key str
 
 	paths, err := parseFileSearchRootSettingJSON(raw)
 	if err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("Failed to parse %s setting: %s", key, err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("Failed to parse %s setting: %s", key, diagnostic.ErrorKind(err)))
 		if fallbackToFilenameRoots {
 			return c.getConfiguredRootPaths(ctx)
 		}
@@ -1585,7 +2033,7 @@ func (c *FileSearchPlugin) getConfiguredIgnorePatternValues(ctx context.Context)
 
 	var patterns []fileIgnorePatternSetting
 	if err := json.Unmarshal([]byte(raw), &patterns); err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search ignore patterns setting: "+err.Error())
+		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search ignore patterns setting: "+diagnostic.ErrorKind(err))
 		return appendRequiredFileSearchIgnorePatterns(defaultFileSearchIgnorePatterns)
 	}
 
@@ -1630,7 +2078,7 @@ func (c *FileSearchPlugin) getConfiguredSkipHiddenFiles(ctx context.Context) boo
 
 	enabled, err := strconv.ParseBool(raw)
 	if err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search skip hidden files setting: "+err.Error())
+		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search skip hidden files setting: "+diagnostic.ErrorKind(err))
 		return true
 	}
 	return enabled
@@ -1644,7 +2092,7 @@ func (c *FileSearchPlugin) getConfiguredShowPreview(ctx context.Context) bool {
 
 	enabled, err := strconv.ParseBool(raw)
 	if err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search show preview setting: "+err.Error())
+		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to parse file search show preview setting: "+diagnostic.ErrorKind(err))
 		return true
 	}
 	return enabled
@@ -1741,7 +2189,7 @@ func (c *FileSearchPlugin) syncToolbarMsg(ctx context.Context, includeReady bool
 
 	status, err := c.engine.GetStatus(ctx)
 	if err != nil {
-		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to load file search status: "+err.Error())
+		c.api.Log(ctx, plugin.LogLevelWarning, "Failed to load file search status: "+diagnostic.ErrorKind(err))
 		return
 	}
 
@@ -1749,6 +2197,13 @@ func (c *FileSearchPlugin) syncToolbarMsg(ctx context.Context, includeReady bool
 }
 
 func (c *FileSearchPlugin) syncToolbarMsgWithStatus(ctx context.Context, status filesearch.StatusSnapshot, includeReady bool) {
+	if msg, ok := c.serviceUpdateToolbarMsg(ctx); ok {
+		c.cancelCompletionToolbarHold()
+		if c.takeToolbarMsgUpdate(buildToolbarMsgSignature(msg)) {
+			c.api.ShowToolbarMsg(ctx, msg)
+		}
+		return
+	}
 	completionSummary := isFullIndexCompletionSummary(status)
 	toolbarMsg, found := c.buildToolbarMsgFromStatus(ctx, status, includeReady)
 	if !found {
@@ -1760,22 +2215,15 @@ func (c *FileSearchPlugin) syncToolbarMsgWithStatus(ctx context.Context, status 
 			return
 		}
 		c.cancelCompletionToolbarHold()
-		// Avoid repeating the same clear request on every identical idle snapshot.
-		// The previous implementation always cleared and re-sent status updates, which
-		// produced long runs of duplicate file-search and UI bridge logs without any
-		// visible toolbar change.
-		if !c.takeToolbarMsgUpdate("") {
-			return
-		}
-		c.api.ClearToolbarMsg(ctx, fileSearchToolbarMsgID)
+		c.syncIndexedFileCount(ctx, c.engine, 0)
 		return
 	}
 
-	if !completionSummary && !statusHasToolbarError(status) && c.shouldHoldCompletionToolbar() {
+	if !completionSummary && !statusHasToolbarError(status) && c.shouldHoldCompletionToolbar() && status.ActiveRunKind != filesearch.RunKindFull {
 		// Bug fix: the completion hold used to protect only against the idle clear
 		// emitted after the scanner removed its transient run state. A quick follow-up
 		// incremental run could still replace the "Indexed ..." summary in the next
-		// frame, so keep non-error progress behind the minimum completion window.
+		// frame. A newly started full rebuild must replace the summary immediately.
 		return
 	}
 
@@ -1801,18 +2249,19 @@ func (c *FileSearchPlugin) syncToolbarMsgWithStatus(ctx context.Context, status 
 func (c *FileSearchPlugin) buildToolbarMsgFromStatus(ctx context.Context, status filesearch.StatusSnapshot, includeReady bool) (plugin.ToolbarMsg, bool) {
 	if isFullIndexCompletionSummary(status) {
 		return plugin.ToolbarMsg{
-			Id:    fileSearchToolbarMsgID,
-			Title: c.buildFullIndexCompletedToolbarTitle(ctx, status),
-			Icon:  fileIcon,
+			Id:        fileSearchToolbarMsgID,
+			IsPersist: true,
+			Title:     c.buildFullIndexCompletedToolbarTitle(ctx, status),
+			Icon:      fileIcon,
 		}, true
 	}
 
-	if !includeReady && !status.IsIndexing && status.ErrorRootCount == 0 {
+	if !includeReady && !status.IsIndexing && !statusHasToolbarError(status) {
 		return plugin.ToolbarMsg{}, false
 	}
 
 	title := c.api.GetTranslation(ctx, "plugin_file_status_error")
-	icon := common.PermissionIcon
+	icon := icons.Get(icons.ActionRunAsAdministrator)
 	progress := (*int)(nil)
 	indeterminate := false
 	hasPermissionError := util.IsMacOS() && isFileAccessPermissionError(status.LastError)
@@ -1833,21 +2282,22 @@ func (c *FileSearchPlugin) buildToolbarMsgFromStatus(ctx context.Context, status
 		indeterminate = true
 	} else if hasPermissionError {
 		title = c.api.GetTranslation(ctx, "plugin_file_status_permission")
-	} else if status.ErrorRootCount == 0 {
+	} else if !statusHasToolbarError(status) {
 		return plugin.ToolbarMsg{}, false
 	}
 
-	if status.ErrorRootCount > 0 && !status.IsIndexing {
+	if statusHasToolbarError(status) && !status.IsIndexing {
 		title = c.decorateRootErrorToolbarTitle(ctx, title, status)
 	}
 
 	return plugin.ToolbarMsg{
 		Id:            fileSearchToolbarMsgID,
+		IsPersist:     true,
 		Title:         title,
 		Icon:          icon,
 		Progress:      progress,
 		Indeterminate: indeterminate,
-		Actions:       c.toolbarMsgActions(ctx, hasPermissionError),
+		Actions:       c.toolbarMsgActions(ctx, status, hasPermissionError),
 	}, true
 }
 
@@ -1867,7 +2317,7 @@ func shouldSuppressShortIncrementalToolbar(status filesearch.StatusSnapshot) boo
 func isFullIndexCompletionSummary(status filesearch.StatusSnapshot) bool {
 	return status.ActiveRunKind == filesearch.RunKindFull &&
 		status.ActiveRunStatus == filesearch.RunStatusCompleted &&
-		status.ActiveRunElapsedMs > 0
+		status.ActiveRunElapsedMs > 0 && !statusHasToolbarError(status)
 }
 
 func statusHasToolbarError(status filesearch.StatusSnapshot) bool {
@@ -1904,17 +2354,23 @@ func (c *FileSearchPlugin) buildFullIndexCompletedToolbarTitle(ctx context.Conte
 
 func (c *FileSearchPlugin) buildIndexingToolbarTitle(ctx context.Context, status filesearch.StatusSnapshot) string {
 	indexedFileCount := status.ActiveRunFileCount
-	translationKey := "plugin_file_status_indexing_progress"
 	switch status.ActiveRunKind {
 	case filesearch.RunKindFull:
-		if status.ActiveRunStatus == filesearch.RunStatusFinalizing {
-			// Feature addition: full indexing now reports the deferred SQLite/FTS
-			// save phase explicitly. The previous rate-only title stopped changing
-			// once scan jobs finished, which made long bulk finalization look like a
-			// stalled or silent toolbar until the completion summary arrived.
-			return c.api.GetTranslation(ctx, "plugin_file_status_full_indexing_saving")
+		elapsed := c.formatFileSearchIndexDuration(ctx, status.ActiveRunElapsedMs)
+		if status.ActiveRunElapsedMs <= 0 {
+			elapsed = fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_status_index_duration_seconds"), 0)
 		}
-		translationKey = "plugin_file_status_full_indexing_progress"
+		if status.ActiveRunStatus == filesearch.RunStatusFinalizing {
+			// Column construction and publication can outlast ingestion. Keep the
+			// count and elapsed time visible instead of freezing the last scan rate.
+			return fmt.Sprintf(c.api.GetTranslation(ctx, "plugin_file_status_full_indexing_saving"), formatFileSearchCount(indexedFileCount), elapsed)
+		}
+		return fmt.Sprintf(
+			c.api.GetTranslation(ctx, "plugin_file_status_full_indexing_progress"),
+			formatFileSearchCount(indexedFileCount),
+			formatFileSearchCount(estimateActiveIndexRate(indexedFileCount, status.ActiveRunElapsedMs)),
+			elapsed,
+		)
 	case filesearch.RunKindIncremental:
 		if status.ActiveJobKind == filesearch.JobKindFinalizeRoot && status.ActiveRunStatus == filesearch.RunStatusFinalizing {
 			// UX fix: incremental streaming can write many small SQLite batches while
@@ -1942,7 +2398,7 @@ func (c *FileSearchPlugin) buildIndexingToolbarTitle(ctx context.Context, status
 	// the generic key remains only for legacy/root-only snapshots that do not
 	// carry a run kind yet.
 	return fmt.Sprintf(
-		c.api.GetTranslation(ctx, translationKey),
+		c.api.GetTranslation(ctx, "plugin_file_status_indexing_progress"),
 		formatFileSearchCount(indexedFileCount),
 		formatFileSearchCount(indexRate),
 	)
@@ -2027,6 +2483,7 @@ func (c *FileSearchPlugin) handleStatusChanged(status filesearch.StatusSnapshot)
 func (c *FileSearchPlugin) takeToolbarMsgUpdate(signature string) bool {
 	c.toolbarMsgStateMu.Lock()
 	defer c.toolbarMsgStateMu.Unlock()
+	c.toolbarRevision++
 
 	if c.lastToolbarMsgSignature == signature {
 		return false
@@ -2040,6 +2497,10 @@ func (c *FileSearchPlugin) resetToolbarMsgState() {
 	c.toolbarMsgStateMu.Lock()
 	defer c.toolbarMsgStateMu.Unlock()
 
+	c.toolbarQueryActive = false
+	c.toolbarRevision++
+	c.contentToolbarMsg = nil
+	c.contentToolbarGeneration++
 	c.lastToolbarMsgSignature = ""
 	c.completionHoldUntilMs = 0
 	c.completionHoldGeneration++
@@ -2061,6 +2522,7 @@ func (c *FileSearchPlugin) armCompletionToolbarHold() int64 {
 	// plugin layer because this is display policy, not indexer state.
 	c.completionHoldGeneration++
 	c.completionHoldUntilMs = util.GetSystemTimestamp() + fullIndexCompletionToolbarHoldMs
+	c.toolbarRevision++
 	return c.completionHoldGeneration
 }
 
@@ -2077,9 +2539,9 @@ func (c *FileSearchPlugin) cancelCompletionToolbarHold() {
 
 func (c *FileSearchPlugin) clearCompletionToolbarIfCurrent(ctx context.Context, generation int64) {
 	c.toolbarMsgStateMu.Lock()
-	defer c.toolbarMsgStateMu.Unlock()
 
 	if c.completionHoldGeneration != generation || c.completionHoldUntilMs == 0 || c.completionHoldUntilMs > util.GetSystemTimestamp() {
+		c.toolbarMsgStateMu.Unlock()
 		return
 	}
 	// Keep the generation check and clear request under the same lock. Otherwise
@@ -2088,7 +2550,11 @@ func (c *FileSearchPlugin) clearCompletionToolbarIfCurrent(ctx context.Context, 
 	c.completionHoldUntilMs = 0
 	c.completionHoldGeneration++
 	c.lastToolbarMsgSignature = ""
+	c.toolbarRevision++
+	revision := c.toolbarRevision
 	c.api.ClearToolbarMsg(ctx, fileSearchToolbarMsgID)
+	c.toolbarMsgStateMu.Unlock()
+	c.syncIndexedFileCount(ctx, c.engine, revision)
 }
 
 func (c *FileSearchPlugin) scheduleCompletionToolbarClear(ctx context.Context, generation int64) {
@@ -2142,6 +2608,7 @@ func buildToolbarMsgSignature(msg plugin.ToolbarMsg) string {
 		actionParts = append(actionParts, strings.Join([]string{
 			action.Id,
 			action.Name,
+			action.ContextData["details"],
 			action.Icon.String(),
 			action.Hotkey,
 			fmt.Sprintf("%t", action.IsDefault),
@@ -2153,16 +2620,17 @@ func buildToolbarMsgSignature(msg plugin.ToolbarMsg) string {
 		msg.Id,
 		msg.Title,
 		msg.Icon.String(),
+		fmt.Sprintf("%t", msg.HideIcon),
 		progress,
 		fmt.Sprintf("%t", msg.Indeterminate),
 		strings.Join(actionParts, "||"),
 	}, ":::")
 }
 
-func (c *FileSearchPlugin) logQueryDiagnostics(ctx context.Context, rawQuery string, diagnostics fileSearchQueryDiagnostics, resultCount int, totalElapsedMs int64) {
+func (c *FileSearchPlugin) logQueryDiagnostics(ctx context.Context, queryID string, diagnostics fileSearchQueryDiagnostics, resultCount int, totalElapsedMs int64) {
 	msg := fmt.Sprintf(
-		"file_search query diagnostics: query=%q total=%dms toolbar=%dms search=%dms build=%dms stat=%dms stat_calls=%d stat_miss=%d results=%d dirs=%d thumbnails=%d",
-		rawQuery,
+		"file_search query diagnostics: id=%s total=%dms toolbar=%dms search=%dms build=%dms stat=%dms stat_calls=%d stat_miss=%d results=%d dirs=%d thumbnails=%d",
+		queryID,
 		totalElapsedMs,
 		diagnostics.toolbarElapsedMs,
 		diagnostics.searchElapsedMs,
@@ -2416,21 +2884,40 @@ func lastToolbarErrorSegment(message string) string {
 	return message
 }
 
-func (c *FileSearchPlugin) toolbarMsgActions(ctx context.Context, hasPermissionError bool) []plugin.ToolbarMsgAction {
-	if !hasPermissionError || !util.IsMacOS() {
+// toolbarMsgActions offers recovery and copies the original scanner details rather than the abbreviated title.
+func (c *FileSearchPlugin) toolbarMsgActions(ctx context.Context, status filesearch.StatusSnapshot, hasPermissionError bool) []plugin.ToolbarMsgAction {
+	if status.IsIndexing || !statusHasToolbarError(status) {
 		return nil
 	}
-
-	return []plugin.ToolbarMsgAction{
-		{
-			Name:   "i18n:plugin_file_status_open_privacy_settings",
-			Icon:   common.PermissionIcon,
-			Hotkey: util.PrimaryHotkey("enter"),
-			Action: func(ctx context.Context, actionContext plugin.ToolbarMsgActionContext) {
+	actions := []plugin.ToolbarMsgAction{}
+	if hasPermissionError && util.IsMacOS() {
+		actions = append(actions, plugin.ToolbarMsgAction{
+			Id: "open-privacy", Name: "i18n:plugin_file_status_open_privacy_settings", Icon: icons.Get(icons.ActionRunAsAdministrator), Hotkey: util.PrimaryHotkey("enter"),
+			Action: func(ctx context.Context, _ plugin.ToolbarMsgActionContext) {
 				permission.OpenPrivacySecuritySettings(ctx)
 			},
-		},
+		})
 	}
+	actions = append(actions, plugin.ToolbarMsgAction{
+		Id: "open-settings", Name: "i18n:plugin_file_status_open_settings", Icon: icons.Get(icons.ActionSettings), PreventHideAfterAction: true,
+		Action: func(ctx context.Context, _ plugin.ToolbarMsgActionContext) {
+			plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/plugin/setting", Param: PluginID})
+		},
+	})
+	details := strings.TrimSpace(strings.Join([]string{status.ErrorRootPath, status.LastError}, "\n"))
+	if details != "" {
+		actions = append(actions, plugin.ToolbarMsgAction{
+			Id: "copy-error", Name: "i18n:plugin_file_status_copy_error", Icon: icons.Get(icons.ActionCopy), PreventHideAfterAction: true,
+			ContextData: common.ContextData{"details": details},
+			Action: func(ctx context.Context, actionContext plugin.ToolbarMsgActionContext) {
+				if err := clipboard.WriteText(actionContext.ContextData["details"]); err != nil {
+					util.GetLogger().Error(ctx, "copy file index error: "+diagnostic.ErrorKind(err))
+					c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "i18n:ui_toolbar_copy_failed"})
+				}
+			},
+		})
+	}
+	return actions
 }
 
 func isFileAccessPermissionError(message string) bool {

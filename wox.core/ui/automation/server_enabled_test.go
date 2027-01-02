@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -22,6 +25,7 @@ type fakeController struct {
 	keyEvent       woxui.KeyEvent
 	settingsPath   string
 	selectionText  string
+	selectionPaths []string
 	reset          bool
 	metricsReset   bool
 	frameRequested bool
@@ -46,6 +50,10 @@ func (f *fakeController) RequestAutomationFrame() error {
 
 func (f *fakeController) SetAutomationRepaintDebugMode(mode woxwidget.RepaintDebugMode) error {
 	f.repaintMode = mode
+	return nil
+}
+
+func (f *fakeController) SetAutomationCaretBlinkInterval(time.Duration) error {
 	return nil
 }
 
@@ -97,8 +105,12 @@ func (f *fakeController) OpenAutomationSelectionQuery(text string) error {
 	f.selectionText = text
 	return nil
 }
-func (*fakeController) OpenAutomationExplorerQuery(string) error { return nil }
-func (*fakeController) SetAutomationFocusInstance(string) error  { return nil }
+func (f *fakeController) OpenAutomationFileSelectionQuery(paths []string) error {
+	f.selectionPaths = paths
+	return nil
+}
+func (*fakeController) OpenAutomationQuickJumpQuery(string) error { return nil }
+func (*fakeController) SetAutomationFocusInstance(string) error   { return nil }
 func (f *fakeController) OpenAutomationSettings(path string) error {
 	f.settingsPath = path
 	return nil
@@ -133,6 +145,48 @@ func TestHandlerRequiresTokenAndReturnsSemantics(t *testing.T) {
 	}
 	if response.Result.Tree.Generation != 4 || len(response.Result.Tree.Nodes) != 1 {
 		t.Fatalf("unexpected semantics snapshot: %+v", response.Result.Tree)
+	}
+}
+
+func TestHandlerReportsProcessMemory(t *testing.T) {
+	t.Parallel()
+
+	handler := newHandler(&fakeController{}, "secret-token")
+	response := rpcRequestRecorder(t, handler, "secret-token", `{"jsonrpc":"2.0","id":"memory","method":"perf.runtime_stats"}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("runtime stats status = %d, body %s", response.Code, response.Body.String())
+	}
+	var decoded struct {
+		Result RuntimeStats `json:"result"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode runtime stats: %v", err)
+	}
+	if decoded.Result.ProcessMemoryBytes == 0 {
+		t.Fatal("process memory was empty")
+	}
+}
+
+// TestMemorySnapshotWithoutController keeps profiling independent of window visibility.
+func TestMemorySnapshotWithoutController(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "heap.prof")
+	params, err := json.Marshal(map[string]string{"profilePath": path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, rpcErr := dispatch(context.Background(), nil, "perf.memory_snapshot", params)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if result.(map[string]any)["pid"] != os.Getpid() {
+		t.Fatal("snapshot did not identify the current process")
+	}
+	profile, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profile) < 2 || profile[0] != 0x1f || profile[1] != 0x8b {
+		t.Fatal("snapshot did not write a compressed heap profile")
 	}
 }
 
@@ -208,6 +262,10 @@ func TestHandlerDispatchesSemanticActionAndRejectsUnknownMethod(t *testing.T) {
 	selectionResponse := rpcRequestRecorder(t, handler, "secret-token", `{"jsonrpc":"2.0","id":"selection","method":"window.open_selection_query","params":{"text":"selected text"}}`)
 	if selectionResponse.Code != http.StatusOK || controller.selectionText != "selected text" {
 		t.Fatalf("selection query was not dispatched: status=%d text=%q", selectionResponse.Code, controller.selectionText)
+	}
+	fileSelectionResponse := rpcRequestRecorder(t, handler, "secret-token", `{"jsonrpc":"2.0","id":"files","method":"window.open_file_selection_query","params":{"paths":["example.wox"]}}`)
+	if fileSelectionResponse.Code != http.StatusOK || len(controller.selectionPaths) != 1 || controller.selectionPaths[0] != "example.wox" {
+		t.Fatalf("file selection was not dispatched: status=%d paths=%v", fileSelectionResponse.Code, controller.selectionPaths)
 	}
 	stateResponse := rpcRequestRecorder(t, handler, "secret-token", `{"jsonrpc":"2.0","id":"state","method":"window.state","params":{"instanceName":"selection"}}`)
 	var stateResult struct {

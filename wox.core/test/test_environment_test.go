@@ -5,7 +5,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"wox/internal/apphelpers"
 )
+
+// Handle self-exec commands before a child can initialize the test database a second time.
+func TestMain(m *testing.M) {
+	if code, handled := apphelpers.Dispatch(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
 
 // TestEnvironmentSetup tests that the test environment is properly configured
 func TestEnvironmentSetup(t *testing.T) {

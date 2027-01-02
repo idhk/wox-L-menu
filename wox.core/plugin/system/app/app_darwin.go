@@ -28,13 +28,14 @@ import (
 	"sync"
 	"unsafe"
 	"wox/common"
+	"wox/common/icons"
 	"wox/plugin"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/fileicon"
 	"wox/util/imagecache"
 	"wox/util/shell"
 
-	"github.com/mitchellh/go-homedir"
 	"github.com/struCoder/pidusage"
 	"github.com/tidwall/gjson"
 	"howett.net/plist"
@@ -73,19 +74,19 @@ func (a *MacRetriever) GetPlatform() string {
 }
 
 func (a *MacRetriever) GetAppDirectories(ctx context.Context) []appDirectory {
-	userHomeApps, _ := homedir.Expand("~/Applications")
+	userHomeApps, _ := util.ExpandHomeDir("~/Applications")
 	return []appDirectory{
 		{
-			Path: userHomeApps, Recursive: false,
+			Path: userHomeApps, Recursive: false, trackChanges: true,
 		},
 		{
-			Path: "/Applications", Recursive: true, RecursiveDepth: 2,
+			Path: "/Applications", Recursive: true, RecursiveDepth: 2, trackChanges: true,
 		},
 		{
-			Path: "/System/Applications", Recursive: true, RecursiveDepth: 2,
+			Path: "/System/Applications", Recursive: true, RecursiveDepth: 2, trackChanges: true,
 		},
 		{
-			Path: "/System/Library/CoreServices/Applications", Recursive: false,
+			Path: "/System/Library/CoreServices/Applications", Recursive: false, trackChanges: true,
 		},
 	}
 }
@@ -140,9 +141,9 @@ func (a *MacRetriever) ParseAppInfo(ctx context.Context, path string) (appInfo, 
 	if err != nil || appName == "(null)" || strings.TrimSpace(appName) == "" {
 		// Spotlight/mdls unavailable or returned invalid value, fallback to localized bundle name, Info.plist, then filename.
 		if err != nil {
-			a.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to get app name from mdls(%s): %s, falling back to localized bundle name/Info.plist/filename", path, err.Error()))
+			a.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to get app name from mdls(%s): %s, falling back to localized bundle name/Info.plist/filename", diagnostic.PathKind(path), diagnostic.ErrorKind(err)))
 		} else {
-			a.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("mdls returned empty/(null) for %s, falling back to localized bundle name/Info.plist/filename", path))
+			a.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("mdls returned empty/(null) for %s, falling back to localized bundle name/Info.plist/filename", diagnostic.PathKind(path)))
 		}
 
 		nameFromPlist, plistErr := a.getAppNameFromPlist(ctx, path)
@@ -153,7 +154,7 @@ func (a *MacRetriever) ParseAppInfo(ctx context.Context, path string) (appInfo, 
 		} else {
 			base := filepath.Base(path)
 			appName = base
-			a.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("using filename as app name for %s (plistErr=%v)", path, plistErr))
+			a.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("using filename as app name for %s (plistErr=%s)", diagnostic.PathKind(path), diagnostic.ErrorKind(plistErr)))
 		}
 	}
 
@@ -169,14 +170,14 @@ func (a *MacRetriever) ParseAppInfo(ctx context.Context, path string) (appInfo, 
 	}
 	icon, iconErr := a.getMacAppIcon(ctx, path)
 	if iconErr != nil {
-		a.api.Log(ctx, plugin.LogLevelError, iconErr.Error())
+		a.api.Log(ctx, plugin.LogLevelError, "read application icon failed: "+diagnostic.ErrorKind(iconErr))
 	}
 	info.Icon = icon
 	if iconSourcePath, iconSourceErr := fileicon.ResolveMacAppBundleIconPath(path); iconSourceErr == nil {
 		info.IconSourcePath = iconSourcePath
 	} else {
 		info.IsDefaultIcon = true
-		a.api.Log(ctx, plugin.LogLevelDebug, fmt.Sprintf("app %s has no dedicated bundle icon: %s", path, iconSourceErr.Error()))
+		a.api.Log(ctx, plugin.LogLevelDebug, fmt.Sprintf("app %s has no dedicated bundle icon: %s", diagnostic.PathKind(path), diagnostic.ErrorKind(iconSourceErr)))
 	}
 	if info.Icon.ImageData == defaultAppIcon {
 		info.IsDefaultIcon = true
@@ -508,12 +509,21 @@ func (a *MacRetriever) GetExtraAppPaths(ctx context.Context) ([]string, error) {
 }
 
 func (a *MacRetriever) GetExtraApps(ctx context.Context) ([]appInfo, error) {
-	return a.getSystemSettingsApps(ctx), nil
+	var apps []appInfo
+	for _, info := range systemSettings {
+		if info.URI == "" {
+			continue
+		}
+		for _, displayName := range info.DisplayNames {
+			apps = append(apps, appInfo{Name: displayName, Path: "x-apple.systempreferences:" + info.URI})
+		}
+	}
+	return apps, nil
 }
 
-func (a *MacRetriever) getSystemSettingsApps(ctx context.Context) []appInfo {
-	var apps []appInfo
-
+// PrepareExtraApps generates System Settings icons after candidate discovery completes.
+func (a *MacRetriever) PrepareExtraApps(ctx context.Context, apps []appInfo) []appInfo {
+	iconsByPath := make(map[string]common.WoxImage, len(systemSettings))
 	for key, info := range systemSettings {
 		if info.URI == "" {
 			continue
@@ -540,19 +550,13 @@ func (a *MacRetriever) getSystemSettingsApps(ctx context.Context) []appInfo {
 		}
 
 		if icon.ImageData == "" {
-			icon = common.WoxIcon
+			icon = icons.Get(icons.BrandWox)
 		}
-
-		// Build full URI with x-apple.systempreferences scheme
-		fullURI := "x-apple.systempreferences:" + info.URI
-
-		// Create an app entry for each display name (supports aliases)
-		for _, displayName := range info.DisplayNames {
-			apps = append(apps, appInfo{
-				Name: displayName,
-				Path: fullURI,
-				Icon: icon,
-			})
+		iconsByPath["x-apple.systempreferences:"+info.URI] = icon
+	}
+	for i := range apps {
+		if icon, ok := iconsByPath[apps[i].Path]; ok {
+			apps[i].Icon = icon
 		}
 	}
 

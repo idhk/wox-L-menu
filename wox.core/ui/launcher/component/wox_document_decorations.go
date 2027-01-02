@@ -14,7 +14,7 @@ const (
 	documentRuleHeight      = float32(2)
 )
 
-// DocumentListMarkerColor is a fixed #1379D2 accent for task boxes and list prefixes.
+// DocumentListMarkerColor is a fixed #1379D2 accent for list prefixes, task boxes, and links.
 // Theme cursor and body text can wash out on light or dark note surfaces, so this
 // stays readable on both.
 var DocumentListMarkerColor = woxui.Color{R: 0x13, G: 0x79, B: 0xD2, A: 255}
@@ -46,11 +46,16 @@ func paintDocumentCheckbox(displayList *woxui.DisplayList, bounds woxui.Rect, fo
 }
 
 // documentQuote gives read-only Markdown the same leading-bar geometry as editable notes.
-func documentQuote(width, fontSize float32, color woxui.Color, child woxwidget.Widget) woxwidget.Widget {
+func documentQuote(width, fontSize float32, color woxui.Color, rtl bool, child woxwidget.Widget) woxwidget.Widget {
 	scale := documentDecorationScale(fontSize)
 	advance := documentQuoteAdvance * scale
 	barWidth := documentQuoteBarWidth * scale
 	barLeft := (advance - barWidth) / 2
+	if rtl {
+		return woxwidget.Container{Width: width, Padding: woxwidget.Insets{Right: barLeft}, Child: woxwidget.Container{
+			Width: max(float32(0), width-barLeft), Padding: woxwidget.Insets{Right: advance - barLeft}, RightBorderColor: color, RightBorderWidth: barWidth, Child: child,
+		}}
+	}
 	return woxwidget.Container{Width: width, Padding: woxwidget.Insets{Left: barLeft}, Child: woxwidget.Container{
 		Width: max(float32(0), width-barLeft), Padding: woxwidget.Insets{Left: advance - barLeft}, LeftBorderColor: color, LeftBorderWidth: barWidth, Child: child,
 	}}

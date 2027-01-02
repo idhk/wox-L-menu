@@ -2,14 +2,38 @@ package launcher
 
 import (
 	"context"
-	"sort"
 	"strings"
-	"time"
 
 	"wox/ui/contract"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
+
+// bindSettingsSearch wires the search panel to Core, the Settings window and the pages
+// whose fields it indexes and opens.
+func (a *App) bindSettingsSearch() {
+	c := a.settingsSearch
+	if c == nil {
+		return
+	}
+	c.services = a.services
+	c.lifecycleCtx = a.lifecycleCtx
+	c.runOnUI = a.runOnUI
+	c.language = &a.language
+	c.settings = &a.settingsWindow
+
+	c.aiSettings = func() *aiSettingsController { return a.aiSettings }
+	c.generalSettings = func() *generalSettingsController { return a.generalSettings }
+	c.hotkeySettings = func() *hotkeySettingsController { return a.hotkeySettings }
+	c.pluginSettings = func() *pluginSettingsController { return a.pluginSettings }
+	c.themeSettings = func() *themeSettingsController { return a.themeSettings }
+
+	c.settingsSnapshot = a.settingsSnapshot
+	c.localizedSettingItem = func(item settingItem) settingItem { return a.generalSettings.localizedSettingItem(item) }
+	c.settingNavLabel = a.settingNavLabel
+	c.selectSettingsNavItem = a.selectSettingsNavItem
+	c.selectSettingTab = a.selectSettingTab
+}
 
 // settingsSearchSnapshot is the immutable Settings-search state consumed by the view layer.
 // Mirrors the flat fields that previously lived on settingsSnapshot (searchQuery, searchFocused,
@@ -30,12 +54,31 @@ type settingsSearchSnapshot struct {
 // focus/panel flags, selection within the result palette, the installed-plugin mirror used
 // as the search index, and loading/loaded/error flags for the background plugin fetch.
 //
-// All 8 fields that used to live on App are held here. App methods coordinate cross-domain
-// focus routing on the UI thread. The rich settingsSearchResults aggregation stays on App
-// because it reads from every settings controller snapshot; Run() below provides the narrow
-// Searchable-aggregation path exercised by tests and by the Searchable contract.
+// It also builds results from the Settings snapshot, moves focus between the search
+// field and other Settings pages, and opens the chosen page, plugin or field. Those
+// pages are reached through the getters and callbacks wired by bindSettingsSearch.
+// Run() below provides the narrow Searchable-aggregation path exercised by tests and by
+// the Searchable contract.
 type settingsSearchController struct {
 	deps CommonDeps
+
+	services     contract.PluginCatalogSettingsServices
+	lifecycleCtx context.Context
+	runOnUI      func(string, func()) error
+	language     *languageCatalog
+	settings     *settingsWindowController
+
+	aiSettings      func() *aiSettingsController
+	generalSettings func() *generalSettingsController
+	hotkeySettings  func() *hotkeySettingsController
+	pluginSettings  func() *pluginSettingsController
+	themeSettings   func() *themeSettingsController
+
+	settingsSnapshot      func() settingsSnapshot
+	localizedSettingItem  func(item settingItem) settingItem
+	settingNavLabel       func(spec settingNavSpec) string
+	selectSettingsNavItem func(item settingNavSpec)
+	selectSettingTab      func(tab string)
 
 	editor   *woxwidget.TextEditingController
 	focused  bool
@@ -134,17 +177,13 @@ func (c *settingsSearchController) ReleaseWindowMemory() {
 	c.errMsg = ""
 }
 
-// ReloadPlugins fetches the installed-plugin list that backs the search index. It is a no-op
-// if a load is already in flight or has already completed successfully, mirroring the original
-// load guard in loadSettingsSearchPlugins. On success Loaded becomes true, Loading false, and
-// Plugins holds the sorted catalog; on failure Loading false, Loaded false, Error records the
-// message. The caller is responsible for any post-load invalidation; this method only invalidates
-// around the loading-state transitions.
+// ReloadPlugins loads the installed plugin index once per Settings session. The
+// plugin page shares its sorted results without changing search focus or selection.
 func (c *settingsSearchController) ReloadPlugins(ctx context.Context, service contract.PluginCatalogSettingsServices, sessionID string) error {
 	shouldLoad := false
 	var revision uint64
 	if !c.deps.OnUI("start loading settings search plugins", func() {
-		if c.loading || c.loaded {
+		if ctx.Err() != nil || c.loading || c.loaded {
 			return
 		}
 		c.revision++
@@ -157,24 +196,9 @@ func (c *settingsSearchController) ReloadPlugins(ctx context.Context, service co
 		return nil
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	loaded, err := service.Plugins(timeoutCtx, sessionID, contract.PluginCatalogInstalled)
-	var plugins []pluginSettingsPlugin
-	if err == nil {
-		plugins, err = pluginSettingsPluginsFromContract(loaded)
-	}
-	if err == nil {
-		sort.SliceStable(plugins, func(i, j int) bool {
-			if plugins[i].IsSystem != plugins[j].IsSystem {
-				return plugins[i].IsSystem
-			}
-			return strings.ToLower(plugins[i].Name) < strings.ToLower(plugins[j].Name)
-		})
-	}
-
+	plugins, err := loadPluginSettingsPlugins(ctx, service, sessionID, false)
 	c.deps.OnUI("apply settings search plugins", func() {
-		if revision != c.revision {
+		if revision != c.revision || ctx.Err() != nil {
 			return
 		}
 		c.loading = false
@@ -182,7 +206,7 @@ func (c *settingsSearchController) ReloadPlugins(ctx context.Context, service co
 		if err != nil {
 			c.errMsg = err.Error()
 		} else {
-			c.plugins = append([]pluginSettingsPlugin(nil), plugins...)
+			c.plugins = plugins
 			c.errMsg = ""
 		}
 		c.deps.Invalidate()

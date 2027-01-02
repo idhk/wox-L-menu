@@ -32,20 +32,30 @@ func (c StateContext) Invalidate() {
 	if !c.Mounted() || c.element.tree == nil || c.element.tree.host == nil {
 		return
 	}
-	var damage woxui.Rect
+	// Every cached ancestor must let layout reach the changed child. Only the
+	// nearest boundary supplies the initial repaint bounds.
+	var nearest *boundaryCache
 	for element := c.element; element != nil; element = element.parent {
 		element.dirty.Store(true)
-		if element.boundary != nil && element.boundary.node != nil {
-			damage = boundaryWindowBounds(element.boundary)
-			break
+		if nearest == nil && element.boundary != nil && element.boundary.node != nil {
+			nearest = element.boundary
 		}
 	}
 	if incrementalDisabled() {
 		c.element.tree.host.invalidate()
 		return
 	}
-	if damage.Width > 0 && damage.Height > 0 {
+	if damage := boundaryWindowBounds(nearest); damage.Width > 0 && damage.Height > 0 {
 		c.element.tree.host.invalidateRect(damage)
+		return
+	}
+	// Stateful controls such as scroll chrome can have a keyed paint owner without
+	// a cached Boundary. Track both its old and next bounds instead of the window.
+	paintKey := c.element.key
+	if c.element.paintNode != nil {
+		paintKey = c.element.paintNode.key
+	}
+	if paintKey != "" && c.element.tree.host.InvalidateKey(paintKey) {
 		return
 	}
 	c.element.tree.host.invalidate()
@@ -67,9 +77,7 @@ func (c StateContext) BindFocusNode(node *FocusNode, key Key) *FocusAttachment {
 	if node == nil || !c.Mounted() || c.element.tree == nil {
 		return nil
 	}
-	host := c.element.tree.host
-	node.attach(host, key)
-	return &FocusAttachment{node: node, host: host, key: key}
+	return node.attach(c.element.tree.host, key)
 }
 
 // SetHostOverlay places a window-level overlay above the current Host build tree.
@@ -79,6 +87,15 @@ func (c StateContext) SetHostOverlay(ownerKey Key, widget Widget) uint64 {
 		return 0
 	}
 	return c.element.tree.host.SetOverlay(ownerKey, widget)
+}
+
+// SetPassiveHostOverlay places a non-interactive overlay (such as a hover tooltip)
+// above the current Host build tree without blocking keyboard shortcuts.
+func (c StateContext) SetPassiveHostOverlay(ownerKey Key, widget Widget) uint64 {
+	if !c.Mounted() || c.element.tree == nil || c.element.tree.host == nil {
+		return 0
+	}
+	return c.element.tree.host.SetPassiveOverlay(ownerKey, widget)
 }
 
 // ClearHostOverlay removes the Host overlay when it is still owned by ownerKey.
@@ -109,6 +126,14 @@ func (c StateContext) HostFrameSize() woxui.Size {
 		return woxui.Size{}
 	}
 	return c.element.tree.host.FrameSize()
+}
+
+// HostBoundsForKey returns current window-local logical bounds after layout.
+func (c StateContext) HostBoundsForKey(key Key) (woxui.Rect, bool) {
+	if !c.Mounted() || c.element.tree == nil || c.element.tree.host == nil {
+		return woxui.Rect{}, false
+	}
+	return c.element.tree.host.BoundsForKey(key)
 }
 
 // RequestFocus asks the owning Host to focus a laid-out descendant by stable key.
@@ -154,6 +179,9 @@ func (w Stateful) layout(ctx context, available constraints) *node {
 	if childNode.key == "" {
 		childNode.key = w.Key
 	}
+	// Outer Gesture/Semantics wrappers can still replace this node's key after
+	// state layout returns. Read the final rendered identity when invalidating.
+	element.paintNode = childNode
 	if childNode.kind == "" {
 		childNode.kind = "stateful"
 	}
@@ -179,6 +207,13 @@ func (w Stateful) layoutEphemeral(ctx context, available constraints) *node {
 		return &node{key: w.Key, kind: "stateful"}
 	}
 	childNode := child.layout(ctx, available)
+	// Verification uses ephemeral state; its identity must match retained layout.
+	if childNode.key == "" {
+		childNode.key = w.Key
+	}
+	if childNode.kind == "" {
+		childNode.kind = "stateful"
+	}
 	state.Dispose()
 	temporary.mounted.Store(false)
 	return childNode
@@ -193,6 +228,7 @@ type stateElement struct {
 	tree       *elementTree
 	parent     *stateElement
 	key        Key
+	paintNode  *node
 	widgetType reflect.Type
 	widget     any
 	state      State
@@ -345,5 +381,6 @@ func (t *elementTree) disposeElement(element *stateElement) {
 		delete(element.children, identity)
 	}
 	element.state.Dispose()
+	element.paintNode = nil
 	element.mounted.Store(false)
 }

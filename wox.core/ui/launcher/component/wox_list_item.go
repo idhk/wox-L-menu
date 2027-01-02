@@ -1,6 +1,7 @@
 package component
 
 import (
+	"fmt"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
@@ -9,6 +10,7 @@ import (
 type ListItemProps struct {
 	ID              string
 	Label           string
+	Description     string
 	Width           float32
 	Height          float32
 	Radius          *float32
@@ -21,8 +23,11 @@ type ListItemProps struct {
 	Disabled        bool
 	SkipFocus       bool
 	OnTap           func()
+	OnHover         func(bool)
+	OnKey           func(woxui.KeyEvent) bool
 	Child           woxwidget.Widget
-	Theme           Theme
+	Theme           ControlTheme
+	Paint           *ControlPaint
 }
 
 // WoxListItem builds a selectable row with shared pointer, keyboard, and accessibility behavior.
@@ -32,11 +37,11 @@ func WoxListItem(props ListItemProps) woxwidget.Widget {
 		defaultRadius := float32(7)
 		radius = &defaultRadius
 	}
-	background := props.Theme.QueryBackground
+	background := props.Theme.InputBackground
 	if props.Background != nil {
 		background = *props.Background
 	} else if props.Selected {
-		background = props.Theme.SelectedBackground
+		background = props.Theme.SelectionBackground
 	}
 	onTap := props.OnTap
 	if props.Disabled {
@@ -53,12 +58,22 @@ func WoxListItem(props ListItemProps) woxwidget.Widget {
 			if props.HoverBackground != nil {
 				rowBackground = *props.HoverBackground
 			} else {
-				rowBackground = controlHoverColor(background, props.Theme.ResultTitle)
+				rowBackground = controlHoverColor(background, props.Theme.Text)
 			}
 		}
-		return woxwidget.Gesture{ID: props.ID, OnTap: onTap, OnHoverAt: onHoverAt, Child: woxwidget.Container{
+		if props.OnHover != nil && !props.Disabled {
+			updateHover := onHoverAt
+			// Forward from the hit-tested row; an enclosing Gesture does not own its hover.
+			onHoverAt = func(inside bool, bounds woxui.Rect) {
+				if updateHover != nil {
+					updateHover(inside, bounds)
+				}
+				props.OnHover(inside)
+			}
+		}
+		return woxwidget.Gesture{ID: props.ID, OnTap: onTap, OnHoverAt: onHoverAt, Child: props.Paint.paintContainer(props.ID, woxwidget.Container{
 			Width: props.Width, Height: props.Height, Radius: *radius, Color: rowBackground, BorderColor: props.BorderColor, BorderWidth: props.BorderWidth, Padding: props.Padding, Child: props.Child,
-		}}
+		})}
 	}
 	var content woxwidget.Widget = buildContent(false, nil)
 	if onTap != nil {
@@ -66,7 +81,10 @@ func WoxListItem(props ListItemProps) woxwidget.Widget {
 	}
 	var child woxwidget.Widget = content
 	if !props.SkipFocus {
-		child = woxwidget.Focusable{Key: key, Disabled: props.Disabled, FocusRingColor: props.Theme.Cursor, FocusRingRadius: *radius, OnKey: func(event woxui.KeyEvent) bool {
+		child = woxwidget.Focusable{Key: key, Disabled: props.Disabled, FocusRingColor: props.Theme.Focus, FocusRingRadius: *radius, OnKey: func(event woxui.KeyEvent) bool {
+			if props.OnKey != nil && props.OnKey(event) {
+				return true
+			}
 			if event.Key != woxui.KeyEnter && event.Key != woxui.KeySpace {
 				return false
 			}
@@ -76,9 +94,19 @@ func WoxListItem(props ListItemProps) woxwidget.Widget {
 			return true
 		}, Child: content}
 	}
-	return woxwidget.Semantics{
-		Key: key, AutomationID: props.ID, Role: woxui.AccessibilityRoleListItem, Label: props.Label,
+	semantics := woxwidget.Semantics{
+		Key: key, AutomationID: props.ID, Role: woxui.AccessibilityRoleListItem, Label: props.Label, Description: props.Description,
 		Actions: actions, Disabled: props.Disabled, Selected: props.Selected,
 		Child: child,
 	}
+	if onTap != nil {
+		semantics.OnAction = func(action woxui.AccessibilityAction, _ string) error {
+			if action != woxui.AccessibilityActionActivate {
+				return fmt.Errorf("unsupported list item action %q", action)
+			}
+			onTap()
+			return nil
+		}
+	}
+	return semantics
 }

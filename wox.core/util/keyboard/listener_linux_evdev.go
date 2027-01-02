@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 // evdev event type for key events (EV_KEY from <linux/input-event-codes.h>).
@@ -18,6 +20,9 @@ const evKeyEventType = 0x01
 
 // input_event on 64-bit Linux: struct timeval (8+8) + __u16 type + __u16 code + __s32 value = 24 bytes.
 const inputEventSize = 24
+
+// KEY_KP0 through KEY_KP9 from <linux/input-event-codes.h>, in digit order.
+var evdevNumpadKeyCodes = [...]uint16{82, 79, 80, 81, 75, 76, 77, 71, 72, 73}
 
 // EVIOCGBIT returns the bitmap of supported event types for a given ev event type.
 // Linux kernel: EVIOCGBIT(ev,len) = _IOC(_IOC_READ, 'E', 0x20 + ev, len)
@@ -139,6 +144,8 @@ func evdevCodeToKey(code uint16) Key {
 		return KeyTab
 	case 111: // KEY_DELETE
 		return KeyDelete
+	case 110: // KEY_INSERT
+		return KeyInsert
 
 	// Arrow keys
 	case 105:
@@ -176,7 +183,34 @@ func evdevCodeToKey(code uint16) Key {
 	case 88:
 		return KeyF12
 
+	// Punctuation (unshifted US-layout)
+	case 12: // KEY_MINUS
+		return KeyMinus
+	case 13: // KEY_EQUAL
+		return KeyEqual
+	case 26: // KEY_LEFTBRACE
+		return KeyLeftBracket
+	case 27: // KEY_RIGHTBRACE
+		return KeyRightBracket
+	case 43: // KEY_BACKSLASH
+		return KeyBackslash
+	case 39: // KEY_SEMICOLON
+		return KeySemicolon
+	case 40: // KEY_APOSTROPHE
+		return KeyApostrophe
+	case 41: // KEY_GRAVE
+		return KeyBackquote
+	case 51: // KEY_COMMA
+		return KeyComma
+	case 52: // KEY_DOT
+		return KeyPeriod
+	case 53: // KEY_SLASH
+		return KeySlash
+
 	default:
+		if digit := slices.Index(evdevNumpadKeyCodes[:], code); digit >= 0 {
+			return KeyNumpad0 + Key(digit)
+		}
 		return KeyUnknown
 	}
 }
@@ -271,15 +305,17 @@ func (s *evdevRawSubscription) Close() error {
 // modifier-key double-press detection and similar patterns that consume
 // RawKeyEvent sequences.
 func addRawKeyListenerLinuxEvdev(handler RawKeyHandler) (RawKeySubscription, error) {
-	if handler == nil {
-		return nil, fmt.Errorf("raw key handler is required")
-	}
-
 	devices, err := discoverKeyboardDevices()
 	if err != nil {
 		return nil, err
 	}
+	return addRawKeyListenerLinuxEvdevDevices(devices, handler)
+}
 
+func addRawKeyListenerLinuxEvdevDevices(devices []string, handler RawKeyHandler) (RawKeySubscription, error) {
+	if handler == nil {
+		return nil, fmt.Errorf("raw key handler is required")
+	}
 	util.GetLogger().Info(util.NewTraceContext(), fmt.Sprintf(
 		"[hotkey] evdev: discovered %d keyboard devices: %v", len(devices), devices))
 
@@ -290,8 +326,7 @@ func addRawKeyListenerLinuxEvdev(handler RawKeyHandler) (RawKeySubscription, err
 	for _, path := range devices {
 		fd, err := syscall.Open(path, syscall.O_RDONLY, 0)
 		if err != nil {
-			util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf(
-				"[hotkey] evdev: cannot open %s: %v", path, err))
+			util.GetLogger().Warn(util.NewTraceContext(), fmt.Sprintf("[hotkey] evdev: cannot open %s: %s", diagnostic.PathKind(path), diagnostic.ErrorKind(err)))
 			continue
 		}
 		sub.fds = append(sub.fds, fd)
@@ -366,9 +401,6 @@ func evdevReadLoop(fd int, stopCh <-chan struct{}, handler RawKeyHandler) {
 		} else {
 			event.Type = EventTypeKeyUp
 		}
-
-		util.GetLogger().Debug(util.NewTraceContext(), fmt.Sprintf(
-			"[hotkey] evdev event: key=%s type=%d code=%d", key.Character(), event.Type, code))
 
 		// Note: CapsLock combo key interception via EVIOCGRAB was considered
 		// but abandoned because the grab happens after the CapsLock key-down

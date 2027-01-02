@@ -4,15 +4,23 @@
     "description": "Wox documentation and website",
     "main": "index.js",
     "scripts": {
-        "docs:dev": "vitepress dev docs",
-        "docs:build": "vitepress build docs",
-        "docs:preview": "vitepress preview docs"
+        "docs:dev": "node scripts/generate-changelog-pages.mjs && vitepress dev docs",
+        "docs:build": "node scripts/generate-changelog-pages.mjs --check-readme && vitepress build docs",
+        "docs:preview": "vitepress preview docs",
+        "test:plugin-seo": "node scripts/test-plugin-seo.mjs",
+        "test:alternatives-seo": "node scripts/test-alternatives-seo.mjs",
+        "test:social-cards": "node scripts/test-social-cards.mjs",
+        "test:plugin-catalog": "node --test scripts/test-plugin-catalog.mjs scripts/test-plugin-sort.mjs",
+        "test:theme-catalog": "node --test scripts/test-theme-sort.mjs",
+        "test:release-pages": "node --test scripts/test-release-pages.mjs"
     },
     "keywords": [],
     "author": "",
     "license": "ISC",
     "devDependencies": {
-        "vitepress": "^1.0.0"
+        "sharp": "^0.35.5",
+        "vitepress": "^1.0.0",
+        "vue": "3.5.39"
     },
     "packageManager": "pnpm@11.9.0"
 }

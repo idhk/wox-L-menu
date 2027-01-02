@@ -8,6 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"wox/setting"
+	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 	"wox/util/mouse"
 	"wox/util/overlay"
@@ -46,9 +48,11 @@ const (
 
 // Options describes a lightweight native tooltip request.
 type Options struct {
+	PopupParentID string
 	Name          string
 	Text          string
 	Side          string
+	HotkeyLabels  []string
 	X             float64
 	Y             float64
 	TooltipWidth  float64
@@ -76,14 +80,29 @@ func Show(ctx context.Context, opts Options) {
 	if opts.Name == "" {
 		opts.Name = tooltipOverlayPrefix + "default"
 	}
-	width, estimatedHeight := estimateBounds(opts.Text)
-	placement := computePlacement(opts, width, estimatedHeight)
+	var width float64
+	var placement tooltipPlacement
+	var popup *woxui.PopupPlacement
+	if opts.PopupParentID != "" {
+		parent, ok := overlay.WindowManager().Get(woxui.WindowID(opts.PopupParentID))
+		if !ok || parent.Window().PopupParentID() == "" {
+			return
+		}
+		// GTK 3 fixes the positioner at map time. A new trigger needs a fresh surface.
+		Close(opts.Name)
+		popup = popupPlacement(parent.Window(), opts)
+	} else {
+		var estimatedHeight float64
+		width, estimatedHeight = estimateBounds(opts.Text, opts.HotkeyLabels)
+		placement = computePlacement(opts, width, estimatedHeight)
+	}
 
-	textoverlay.Show(textoverlay.Options{
+	shown := textoverlay.ShowWithResult(textoverlay.Options{
 		Window: overlay.WindowOptions{
 			ID:               opts.Name,
+			Popup:            popup,
 			Topmost:          true,
-			AbsolutePosition: true,
+			AbsolutePosition: popup == nil,
 			Anchor:           placement.overlayAnchor,
 			OffsetX:          placement.offsetX,
 			OffsetY:          placement.offsetY,
@@ -92,15 +111,34 @@ func Show(ctx context.Context, opts Options) {
 			MaxHeight:        tooltipMaxHeightDip,
 			CornerRadius:     8,
 		},
-		Message:  opts.Text,
-		FontSize: tooltipFontSizeDip,
+		Message:      opts.Text,
+		HotkeyLabels: opts.HotkeyLabels,
+		FontSize:     tooltipFontSizeDip,
 		Padding: woxwidget.Insets{
 			Left: 11, Top: 8, Right: 11, Bottom: 8,
 		},
 	})
-	startVisibilityTracking(opts.withBounds(placement.trackingX, placement.trackingY, width, placement.trackingHeight))
+	if shown && popup == nil {
+		startVisibilityTracking(opts.withBounds(placement.trackingX, placement.trackingY, width, placement.trackingHeight))
+	}
 
 	_ = ctx
+}
+
+// popupPlacement keeps the original trigger in parent-local logical units.
+// The compositor handles edge constraints on the actual output.
+func popupPlacement(parent *woxui.Window, opts Options) *woxui.PopupPlacement {
+	side, ok := normalizeSide(opts.Side)
+	if !ok {
+		side = tooltipSideBottom
+	}
+	return &woxui.PopupPlacement{
+		Parent: parent, Side: woxui.PopupSide(side), Gap: tooltipGapDip,
+		Anchor: woxui.Rect{
+			X: float32(opts.AnchorX - opts.OwnerX), Y: float32(opts.AnchorY - opts.OwnerY),
+			Width: float32(opts.AnchorWidth), Height: float32(opts.AnchorHeight),
+		},
+	}
 }
 
 // Close hides a previously shown native tooltip window.
@@ -172,6 +210,7 @@ func (opts Options) withBounds(x float64, y float64, width float64, height float
 		Name:             opts.Name,
 		Text:             opts.Text,
 		Side:             opts.Side,
+		HotkeyLabels:     append([]string(nil), opts.HotkeyLabels...),
 		X:                x,
 		Y:                y,
 		TooltipWidth:     width,
@@ -398,7 +437,7 @@ func clampTooltipCoordinate(value float64, minValue float64, maxValue float64) f
 	return math.Max(minValue, math.Min(maxValue, value))
 }
 
-func estimateBounds(text string) (float64, float64) {
+func estimateBounds(text string, hotkeyLabels []string) (float64, float64) {
 	contentMaxWidth := float64(tooltipMaxWidthDip - tooltipPaddingXDip)
 	maxContentWidth := 0.0
 	lineCount := 0.0
@@ -420,8 +459,26 @@ func estimateBounds(text string) (float64, float64) {
 	}
 
 	width := maxTooltipDimension(tooltipMinWidthDip, math.Min(tooltipMaxWidthDip, maxContentWidth+tooltipPaddingXDip))
-	height := lineCount*tooltipLineHeightDip + tooltipPaddingYDip + tooltipHeightSlackDip
+	height := lineCount*float64(setting.ScaleUiDensity(tooltipLineHeightDip, setting.PeekUiDensity())) + tooltipPaddingYDip + tooltipHeightSlackDip
+	if hotkeyWidth := estimateHotkeyLabelsWidth(hotkeyLabels); hotkeyWidth > 0 {
+		width = maxTooltipDimension(tooltipMinWidthDip, math.Min(tooltipMaxWidthDip, width+hotkeyWidth))
+		height = math.Max(height, 20+tooltipPaddingYDip)
+	}
 	return width, height
+}
+
+func estimateHotkeyLabelsWidth(labels []string) float64 {
+	if len(labels) == 0 {
+		return 0
+	}
+	width := 8.0
+	for index, label := range labels {
+		width += math.Max(20, estimateLineWidth(label)+10)
+		if index > 0 {
+			width += 4
+		}
+	}
+	return width
 }
 
 func splitTooltipLines(text string) []string {
@@ -444,7 +501,7 @@ func estimateLineWidth(text string) float64 {
 		return 0
 	}
 
-	fontSize := float64(tooltipFontSizeDip)
+	fontSize := float64(setting.ScaleUiDensity(tooltipFontSizeDip, setting.PeekUiDensity()))
 	width := 0.0
 	for _, r := range text {
 		switch {

@@ -2,13 +2,16 @@ package launcher
 
 import (
 	"context"
-	"log"
+	"fmt"
 	"runtime"
 	"strings"
 	"time"
 
+	"wox/common"
+	"wox/setting"
 	woxui "wox/ui/runtime"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 func primaryHotkey(key string) string {
@@ -18,22 +21,65 @@ func primaryHotkey(key string) string {
 	return "control+" + key
 }
 
+// actionPanelHotkey returns the configured Action Hotkey, falling back to the new default.
+func (a *App) actionPanelHotkey() string {
+	if a != nil && a.generalSettings != nil {
+		if hotkey := strings.TrimSpace(a.generalSettings.Data().ActionPanelHotkey); hotkey != "" {
+			return hotkey
+		}
+	}
+	return setting.DefaultActionPanelHotkey()
+}
+
+// refinementHotkey returns the configured filter shortcut or its original platform default.
+func (a *App) refinementHotkey() string {
+	if a != nil && a.generalSettings != nil {
+		if hotkey := strings.TrimSpace(a.generalSettings.Data().RefinementHotkey); hotkey != "" {
+			return hotkey
+		}
+	}
+	return primaryHotkey("f")
+}
+
+// previewToggleHotkey returns the configured preview toggle shortcut, or empty when cleared.
+func (a *App) previewToggleHotkey() string {
+	if a != nil && a.generalSettings != nil {
+		return strings.TrimSpace(a.generalSettings.Data().PreviewToggleHotkey)
+	}
+	return primaryHotkey("p")
+}
+
+// clearQueryHotkey returns the configured clear-query shortcut, or empty when unset or cleared.
+// Unlike the other in-app shortcuts it has no default chord, so empty always means disabled.
+func (a *App) clearQueryHotkey() string {
+	if a != nil && a.generalSettings != nil {
+		return strings.TrimSpace(a.generalSettings.Data().ClearQueryHotkey)
+	}
+	return ""
+}
+
 func normalizeToolbarHotkey(hotkey string) string {
 	return strings.ToLower(strings.ReplaceAll(hotkey, " ", ""))
 }
 
 type toolbarMessage struct {
-	ID             string                 `json:"Id"`
-	Title          string                 `json:"Title"`
-	Text           string                 `json:"Text"`
-	Icon           woxImage               `json:"Icon"`
-	Progress       *int                   `json:"Progress"`
-	Indeterminate  bool                   `json:"Indeterminate"`
-	Actions        []toolbarMessageAction `json:"Actions"`
-	DisplaySeconds int                    `json:"DisplaySeconds"`
+	IsCurrent          func() bool
+	ID                 string                 `json:"Id"`
+	Title              string                 `json:"Title"`
+	Icon               woxImage               `json:"Icon"`
+	Progress           *int                   `json:"Progress"`
+	Indeterminate      bool                   `json:"Indeterminate"`
+	Actions            []toolbarMessageAction `json:"Actions"`
+	System             bool
+	EmptyQueryFallback bool
 }
 
 type toolbarMessageAction struct {
+	ShowInToolbar          bool
+	Execute                func(context.Context) `json:"-"`
+	QueryText              string
+	SettingsPath           string
+	SettingsParam          string
 	ID                     string            `json:"Id"`
 	Name                   string            `json:"Name"`
 	Icon                   woxImage          `json:"Icon"`
@@ -43,150 +89,289 @@ type toolbarMessageAction struct {
 	ContextData            map[string]string `json:"ContextData"`
 }
 
-func (m toolbarMessage) persistent() bool {
-	return m.ID != "" || m.Title != "" || m.Progress != nil || m.Indeterminate || len(m.Actions) > 0
+// systemToolbarEntry belongs to one launcher UI thread; later equal-priority messages win.
+type systemToolbarEntry struct {
+	message  toolbarMessage
+	priority common.SystemToolbarPriority
+	revision uint64
 }
 
-func (m toolbarMessage) displayText() string {
-	if m.persistent() {
-		return m.Title
-	}
-	return m.Text
-}
-
-func (a *App) effectiveToolbarMessage() *toolbarMessage {
-	if a.toolbarMsg != nil {
-		return a.toolbarMsg
-	}
-	return a.toolbarFallbackMsg
-}
-
-// applyToolbarFallbackMessage keeps a launcher-wide warning behind query-owned toolbar state.
-func (a *App) applyToolbarFallbackMessage(message toolbarMessage) {
-	a.toolbarFallbackMsg = &message
-	a.toolbarRevision++
-	_ = a.applyWindowBounds()
-	_ = a.window.Invalidate()
-}
-
-func (a *App) applyToolbarMessage(message toolbarMessage) {
-	if !message.persistent() && a.effectiveToolbarMessage() != nil && a.effectiveToolbarMessage().persistent() {
-		return
-	}
-	a.toolbarRevision++
-	revision := a.toolbarRevision
-	a.toolbarMsg = &message
-	panelVisible := a.actionPanel
-	panelClosed := false
-	if panelVisible {
-		if len(unifiedActionPanelEntries(a.results, a.selected, a.toolbarMsg)) == 0 {
-			panelClosed = a.resetActionPanelLocked()
-		} else {
-			a.normalizeActionSelectionLocked()
+func (a *toolbarController) effectiveSystemToolbarMessage() *toolbarMessage {
+	var selected *systemToolbarEntry
+	for _, entry := range a.systemMessages {
+		if entry.message.EmptyQueryFallback && (a.emptyQuery == nil || !a.emptyQuery() || a.activePluginToolbarMessage() != nil) {
+			continue
+		}
+		if selected == nil || entry.priority > selected.priority || (entry.priority == selected.priority && entry.revision > selected.revision) {
+			selected = entry
 		}
 	}
-	if panelVisible {
+	if selected == nil {
+		return nil
+	}
+	return &selected.message
+}
+
+func (a *toolbarController) effectiveToolbarMessage() *toolbarMessage {
+	if message := a.effectiveSystemToolbarMessage(); message != nil {
+		return message
+	}
+	return a.activePluginToolbarMessage()
+}
+
+// activePluginToolbarMessage excludes messages that no longer own the current plugin query.
+func (a *toolbarController) activePluginToolbarMessage() *toolbarMessage {
+	if a.toolbarMsg != nil && (a.toolbarMsg.IsCurrent == nil || a.toolbarMsg.IsCurrent()) {
+		return a.toolbarMsg
+	}
+	return nil
+}
+
+// applySystemToolbarMessage saves each system message independently and starts its own expiry.
+func (a *toolbarController) applySystemToolbarMessage(message toolbarMessage, priority common.SystemToolbarPriority, duration time.Duration) {
+	if message.ID == "" {
+		return
+	}
+	before := a.effectiveToolbarMessage()
+	message.System = true
+	if a.systemMessages == nil {
+		a.systemMessages = make(map[string]*systemToolbarEntry)
+	}
+	a.systemMessageRevision++
+	revision := a.systemMessageRevision
+	a.systemMessages[message.ID] = &systemToolbarEntry{message: message, priority: priority, revision: revision}
+	a.systemToolbarMessageChanged(before)
+	if duration <= 0 {
+		return
+	}
+	util.Go(a.lifecycleCtx, "expire system toolbar message", func() {
+		timer := time.NewTimer(duration)
+		defer timer.Stop()
+		select {
+		case <-a.lifecycleCtx.Done():
+			return
+		case <-timer.C:
+		}
+		if err := a.runOnUI("expire system toolbar message", func() {
+			if a.lifecycleCtx.Err() == nil {
+				a.expireSystemToolbarMessage(message.ID, revision)
+			}
+		}); err != nil {
+			util.GetLogger().Warn(a.lifecycleCtx, "expire system toolbar message: "+err.Error())
+		}
+	})
+}
+
+// expireSystemToolbarMessage ignores timers for a replaced message with the same ID.
+func (a *toolbarController) expireSystemToolbarMessage(id string, revision uint64) {
+	entry := a.systemMessages[id]
+	if entry == nil || entry.revision != revision {
+		return
+	}
+	a.clearSystemToolbarMessage(id)
+}
+
+func (a *toolbarController) clearSystemToolbarMessage(id string) {
+	if a.systemMessages[id] == nil {
+		return
+	}
+	before := a.effectiveToolbarMessage()
+	delete(a.systemMessages, id)
+	a.systemToolbarMessageChanged(before)
+}
+
+// systemToolbarMessageChanged leaves an open panel alone when a lower-priority message changes.
+func (a *toolbarController) systemToolbarMessageChanged(before *toolbarMessage) {
+	if before != a.effectiveToolbarMessage() {
+		if a.actions.actionPanel && a.actions.actionPanelPurpose == actionPanelPurposeToolbar {
+			a.actions.hideActionPanel()
+		}
+		a.messageTruncated = false
+	}
+	a.toolbarRevision++
+	_ = a.applyWindowBounds()
+	_ = a.window().Invalidate()
+}
+
+func (a *toolbarController) applyToolbarMessage(message toolbarMessage) {
+	before := a.effectiveToolbarMessage()
+	if before != nil && before.System && !before.EmptyQueryFallback {
+		a.toolbarMsg = &message
+		a.toolbarRevision++
+		_ = a.window().Invalidate()
+		return
+	}
+	wasVisible := before != nil
+	if before == nil || before.System || before.ID != message.ID {
+		if a.actions.actionPanel && a.actions.actionPanelPurpose == actionPanelPurposeToolbar {
+			a.actions.hideActionPanel()
+		}
+		a.messageTruncated = false
+	}
+	a.toolbarRevision++
+	a.toolbarMsg = &message
+	if a.actions.actionPanel && a.actions.actionPanelPurpose == actionPanelPurposeToolbar {
+		a.actions.normalizeActionSelectionLocked()
+	}
+	panelVisible := a.actions.actionPanel
+	panelClosed := false
+	// About Menu defers presenting the latest toolbar message until it closes.
+	if a.actions.shouldSyncActionPanelWithResults() {
+		if len(a.actions.currentActionPanelEntries()) == 0 {
+			panelClosed = a.actions.resetActionPanelLocked()
+		} else {
+			a.actions.normalizeActionSelectionLocked()
+		}
+	}
+	// A newly visible status needs its own footer space even with no results.
+	if panelVisible || wasVisible != (a.effectiveToolbarMessage() != nil) {
 		_ = a.applyWindowBounds()
 	}
 	if panelClosed {
 		a.restoreQueryTextInput()
 	}
-	_ = a.window.Invalidate()
-	if !message.persistent() && message.DisplaySeconds > 0 {
-		util.Go(a.lifecycleCtx, "expire transient toolbar message", func() {
-			timer := time.NewTimer(time.Duration(message.DisplaySeconds) * time.Second)
-			defer timer.Stop()
-			<-timer.C
-			if err := a.runOnUI("expire transient toolbar message", func() {
-				if a.toolbarRevision == revision && a.toolbarMsg != nil && a.toolbarMsg.Text == message.Text {
-					a.toolbarMsg = nil
-					a.toolbarRevision++
-				}
-				_ = a.window.Invalidate()
-			}); err != nil {
-				log.Printf("dispatch toolbar message expiry: %v", err)
-			}
-		})
-	}
+	_ = a.window().Invalidate()
 }
 
-func (a *App) clearToolbarMessageByID(toolbarMessageID string) {
+func (a *toolbarController) clearToolbarMessageByID(toolbarMessageID string) {
 	changed := false
 	panelClosed := false
-	if a.toolbarMsg != nil && a.toolbarMsg.ID == toolbarMessageID {
+	if a.toolbarMsg != nil && a.toolbarMsg.ID == toolbarMessageID && a.effectiveSystemToolbarMessage() != nil {
 		a.toolbarMsg = nil
 		a.toolbarRevision++
+		_ = a.window().Invalidate()
+		return
+	}
+	if a.toolbarMsg != nil && a.toolbarMsg.ID == toolbarMessageID {
+		if a.actions.actionPanel && a.actions.actionPanelPurpose == actionPanelPurposeToolbar {
+			a.actions.hideActionPanel()
+		}
+		a.toolbarMsg = nil
+		a.messageTruncated = false
+		a.toolbarRevision++
 		changed = true
-		if a.actionPanel {
-			if len(unifiedActionPanelEntries(a.results, a.selected, a.toolbarMsg)) == 0 {
-				panelClosed = a.resetActionPanelLocked()
+		if a.actions.shouldSyncActionPanelWithResults() {
+			if len(a.actions.currentActionPanelEntries()) == 0 {
+				panelClosed = a.actions.resetActionPanelLocked()
 			} else {
-				a.normalizeActionSelectionLocked()
+				a.actions.normalizeActionSelectionLocked()
 			}
 		}
 	}
-	if a.toolbarFallbackMsg != nil && a.toolbarFallbackMsg.ID == toolbarMessageID {
-		a.toolbarFallbackMsg = nil
-		a.toolbarRevision++
-		changed = true
-	}
+
 	if changed {
 		_ = a.applyWindowBounds()
 	}
 	if panelClosed {
 		a.restoreQueryTextInput()
 	}
-	_ = a.window.Invalidate()
+	_ = a.window().Invalidate()
 }
 
-func (a *App) onToolbarKey(event woxui.KeyEvent) bool {
-	message := a.toolbarMsg
-	panelVisible := a.actionPanel
-	if message == nil || panelVisible {
-		return false
+// copyToolbarMessage copies the full, untruncated message shown by the launcher.
+func (a *App) copyToolbarMessage() {
+	message := a.toolbar.effectiveToolbarMessage()
+	if message == nil || a.toolbar.writeClipboard == nil {
+		return
 	}
-	if event.Key == woxui.KeyEnter && event.Modifiers == 0 {
+	if err := a.toolbar.writeClipboard(message.Title); err != nil {
+		util.GetLogger().Error(a.lifecycleCtx, fmt.Sprintf("copy toolbar message: %v", err))
+		a.actions.aboutMenuError = a.language.translate("i18n:ui_toolbar_copy_failed")
+		if a.window != nil {
+			_ = a.window.Invalidate()
+		}
+		return
+	}
+	a.actions.hideActionPanel()
+}
+
+// showFullToolbarMessage opens a persistent, scrollable toast with the actual message text.
+func (a *App) showFullToolbarMessage() {
+	message := a.toolbar.effectiveToolbarMessage()
+	if message == nil || message.Title == "" || a.toolbar.showFullMessage == nil {
+		return
+	}
+	text := message.Title
+	a.actions.hideActionPanel()
+	util.Go(a.lifecycleCtx, "show full toolbar message", func() {
+		if !a.toolbar.showFullMessage(text) {
+			util.GetLogger().Error(a.lifecycleCtx, "show full toolbar message failed")
+		}
+	})
+}
+
+func (a *toolbarController) onToolbarKey(event woxui.KeyEvent) bool {
+	message := a.effectiveToolbarMessage()
+	if message == nil || message.System || a.actions.actionPanel || (event.Key == woxui.KeyEnter && event.Modifiers == 0) {
 		return false
 	}
 	for _, action := range message.Actions {
 		if hotkeyMatches(action.Hotkey, event) {
-			a.activateToolbarAction(action)
+			a.activateToolbarActionForMessage(message.ID, action.ID)
 			return true
 		}
 	}
 	return false
 }
 
-func (a *App) activateToolbarAction(action toolbarMessageAction) {
-	message := a.toolbarMsg
-	if message == nil {
+// activateToolbarActionForMessage resolves the action against the current visible message.
+func (a *toolbarController) activateToolbarActionForMessage(messageID, actionID string) {
+	message := a.effectiveToolbarMessage()
+	if message == nil || message.ID != messageID || messageID == "" || actionID == "" {
 		return
 	}
-	a.activateToolbarActionForMessage(message.ID, action)
+	for _, action := range message.Actions {
+		if action.ID == actionID {
+			if message.System {
+				a.activateSystemToolbarAction(action)
+			} else {
+				a.activatePluginToolbarAction(messageID, action)
+			}
+			return
+		}
+	}
 }
 
-// activateToolbarActionForMessage prevents a refreshed toolbar from executing an action from an older panel snapshot.
-func (a *App) activateToolbarActionForMessage(messageID string, action toolbarMessageAction) {
-	message := a.toolbarMsg
-	if message == nil || message.ID != messageID || messageID == "" || action.ID == "" {
+// activateSystemToolbarAction routes pointer and keyboard actions through the same launcher commands.
+func (a *toolbarController) activateSystemToolbarAction(action toolbarMessageAction) {
+	a.actions.hideActionPanel()
+	if action.Execute != nil {
+		util.Go(a.lifecycleCtx, "system toolbar action", func() { action.Execute(util.WithSessionContext(a.lifecycleCtx, a.sessionID)) })
 		return
 	}
+	if action.QueryText != "" {
+		if err := a.openQuery(action.QueryText); err != nil {
+			util.GetLogger().Error(a.lifecycleCtx, fmt.Sprintf("open toolbar query: %v", err))
+		}
+		return
+	}
+	if action.SettingsPath != "" {
+		util.Go(a.lifecycleCtx, "open toolbar settings", func() {
+			if err := a.openSettings(a.lifecycleCtx, common.SettingWindowContext{Path: action.SettingsPath, Param: action.SettingsParam}); err != nil {
+				util.GetLogger().Error(a.lifecycleCtx, fmt.Sprintf("open toolbar settings: %v", err))
+			}
+		})
+	}
+}
+
+// activatePluginToolbarAction executes a plugin action using the existing ownership checks.
+func (a *toolbarController) activatePluginToolbarAction(messageID string, action toolbarMessageAction) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := a.services.ExecuteToolbarMessageAction(ctx, a.sessionID, messageID, action.ID)
 	cancel()
 	if err != nil {
-		log.Printf("execute toolbar message action: %v", err)
+		util.GetLogger().Warn(a.lifecycleCtx, "execute toolbar message action failed: "+diagnostic.ErrorKind(err))
 		return
 	}
-	a.hideActionPanel()
+	a.actions.hideActionPanel()
 	if !action.PreventHideAfterAction {
 		util.Go(a.lifecycleCtx, "hide launcher after toolbar action", func() {
 			if err := a.runOnUI("hide launcher after toolbar action", func() {
 				if err := a.hideWindow(true); err != nil {
-					log.Printf("hide launcher after toolbar action: %v", err)
+					util.GetLogger().Warn(a.lifecycleCtx, "hide launcher after toolbar action failed: "+diagnostic.ErrorKind(err))
 				}
 			}); err != nil {
-				log.Printf("dispatch launcher hide after toolbar action: %v", err)
+				util.GetLogger().Warn(a.lifecycleCtx, "dispatch launcher hide after toolbar action failed: "+diagnostic.ErrorKind(err))
 			}
 		})
 	}

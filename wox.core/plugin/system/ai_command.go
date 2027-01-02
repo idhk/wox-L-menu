@@ -3,18 +3,23 @@ package system
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
 	"path/filepath"
 	"strings"
 	"sync"
 	"unicode"
+	"wox/ai"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
 	"wox/plugin"
 	"wox/setting/definition"
 	"wox/setting/validator"
 	"wox/util"
 	"wox/util/clipboard"
+	"wox/util/diagnostic"
 	"wox/util/mouse"
 	"wox/util/overlay"
 	"wox/util/overlay/textoverlay"
@@ -25,8 +30,11 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-var aiCommandIcon = common.PluginAICommandIcon
-var aiCommandTitleIcon, _ = aiCommandIcon.ToImage()
+var aiCommandIcon = icons.Get(icons.PluginAICommand)
+var aiCommandTitleIcon = sync.OnceValue(func() image.Image {
+	img, _ := aiCommandIcon.ToImage()
+	return img
+})
 
 var (
 	// Native overlays require the app main thread. Keeping the calls replaceable
@@ -53,13 +61,15 @@ const (
 )
 
 type commandSetting struct {
-	Name          string `json:"name"`
-	Command       string `json:"command"`
-	Model         string `json:"model"`
-	ThinkingMode  string `json:"thinkingMode"`
-	Prompt        string `json:"prompt"`
-	DefaultAction string `json:"defaultAction"`
-	Vision        bool   `json:"vision"` // does the command interact with vision
+	Name            string `json:"name"`
+	Command         string `json:"command"`
+	Model           string `json:"model"`
+	ThinkingMode    string `json:"thinkingMode"`
+	ReasoningEffort string `json:"reasoningEffort"`
+	ExtraBody       string `json:"extraBody"`
+	Prompt          string `json:"prompt"`
+	DefaultAction   string `json:"defaultAction"`
+	Vision          bool   `json:"vision"` // does the command interact with vision
 }
 
 type aiStreamPreviewData struct {
@@ -78,7 +88,6 @@ type aiCommandFinalResult struct {
 
 type aiCommandStreamOptions struct {
 	updateVisibleResult bool
-	onStreamingStarted  func(ctx context.Context)
 	onStreamResult      func(ctx context.Context, streamResult common.ChatStreamData)
 }
 
@@ -129,10 +138,10 @@ type Plugin struct {
 
 func (c *Plugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "c9910664-1c28-47ae-bad6-e7332a02d471",
+		Id:            common.AICommandPluginID,
 		Name:          "i18n:plugin_ai_command_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/ai/commands.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -154,6 +163,9 @@ func (c *Plugin) GetMetadata() plugin.Metadata {
 					Key:     "commands",
 					Title:   "i18n:plugin_ai_command_commands",
 					Tooltip: "i18n:plugin_ai_command_commands_tooltip",
+					Groups: []definition.PluginSettingValueTableGroup{
+						{Key: "advanced", Title: "i18n:plugin_ai_command_advanced", CollapsedByDefault: true},
+					},
 					Columns: []definition.PluginSettingValueTableColumn{
 						{
 							Key:     "name",
@@ -207,6 +219,15 @@ func (c *Plugin) GetMetadata() plugin.Metadata {
 							},
 						},
 						{
+							Key:         "reasoningEffort",
+							Label:       "i18n:plugin_ai_command_reasoning_effort",
+							Type:        definition.PluginSettingValueTableColumnTypeSelect,
+							HideInTable: true,
+							SelectOptions: []definition.PluginSettingValueSelectOption{
+								{Label: "i18n:plugin_ai_command_thinking_mode_provider_default", Value: ""},
+							},
+						},
+						{
 							Key:          "prompt",
 							Label:        "i18n:plugin_ai_command_prompt",
 							Type:         definition.PluginSettingValueTableColumnTypeAICommandPrompt,
@@ -238,6 +259,15 @@ func (c *Plugin) GetMetadata() plugin.Metadata {
 								{Label: "i18n:plugin_ai_command_default_action_run_and_paste", Value: aiCommandDefaultActionRunAndPaste},
 							},
 						},
+						{
+							Key:          "extraBody",
+							Label:        "i18n:plugin_ai_command_extra_body",
+							Tooltip:      "i18n:plugin_ai_command_extra_body_tooltip",
+							Group:        "advanced",
+							Type:         definition.PluginSettingValueTableColumnTypeText,
+							TextMaxLines: 6,
+							HideInTable:  true,
+						},
 					},
 				},
 			},
@@ -258,6 +288,7 @@ func (c *Plugin) GetMetadata() plugin.Metadata {
 					// paste actions instead of accepting an empty QueryEnv.
 					"requireActiveWindowName": true,
 					"requireActiveWindowPid":  true,
+					"requireActiveWindowId":   true,
 					"requireActiveWindowIcon": true,
 				},
 			},
@@ -274,7 +305,7 @@ func (c *Plugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	c.registerQueryCommands(ctx, c.api.GetSetting(ctx, "commands"))
 	c.api.OnSettingChanged(ctx, func(callbackCtx context.Context, key string, value string) {
 		if key == "commands" {
-			c.api.Log(callbackCtx, plugin.LogLevelInfo, fmt.Sprintf("ai command setting changed: %s", value))
+			c.api.Log(callbackCtx, plugin.LogLevelInfo, "AI command settings changed")
 			c.registerQueryCommands(callbackCtx, value)
 		}
 	})
@@ -293,7 +324,7 @@ func (c *Plugin) registerQueryCommands(ctx context.Context, value string) {
 
 		return true
 	})
-	c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("registering query commands: %v", commands))
+	c.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("registering query commands: count=%d", len(commands)))
 	c.api.RegisterQueryCommands(ctx, commands)
 }
 
@@ -302,11 +333,35 @@ func (c *Plugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResp
 		return plugin.NewQueryResponse(c.querySelection(ctx, query))
 	}
 
+	commands, err := c.getAllCommands(ctx)
+	if err != nil {
+		c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to load AI commands: %s", diagnostic.ErrorKind(err)))
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_ai_command_load_failed"}}
+	}
+	if len(commands) == 0 {
+		if strings.TrimSpace(query.Search) != "" {
+			return plugin.QueryResponse{}
+		}
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{
+			Title:    "i18n:plugin_ai_command_no_commands",
+			SubTitle: "i18n:plugin_ai_command_setup_hint",
+		}}
+	}
 	if query.Command == "" {
-		return plugin.NewQueryResponse(c.listAllCommands(ctx, query))
+		return plugin.NewQueryResponse(c.listAllCommands(query, commands))
 	}
 
-	return plugin.NewQueryResponse(c.queryCommand(ctx, query))
+	command, found := lo.Find(commands, func(item commandSetting) bool { return item.Command == query.Command })
+	if !found {
+		return plugin.QueryResponse{}
+	}
+	if strings.TrimSpace(command.Prompt) == "" {
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_ai_command_empty_prompt"}}
+	}
+	if strings.TrimSpace(query.Search) == "" {
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_ai_command_type_to_start"}}
+	}
+	return plugin.NewQueryResponse([]plugin.QueryResult{c.buildAICommandResult(ctx, command, query.Search)})
 }
 
 func (c *Plugin) buildAICommandConversations(command commandSetting, input string) []common.Conversation {
@@ -344,19 +399,19 @@ func renderAICommandPrompt(prompt string, inputText string) string {
 func (c *Plugin) buildCopyAnswerAction(answer string) plugin.QueryResultAction {
 	return plugin.QueryResultAction{
 		Name: "i18n:plugin_ai_command_copy",
-		Icon: common.CopyIcon,
+		Icon: icons.Get(icons.ActionCopy),
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 			if err := clipboard.WriteText(answer); err != nil {
-				c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy ai command answer: %s", err.Error()))
-				c.api.Notify(ctx, "plugin_ai_command_copy_failed")
+				c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy ai command answer: %s", diagnostic.ErrorKind(err)))
+				c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "plugin_ai_command_copy_failed"})
 			}
 		},
 	}
 }
 
 func (c *Plugin) notifyAICommandActionError(ctx context.Context, err error) {
-	c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("ai command action failed: %s", err.Error()))
-	c.api.Notify(ctx, fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_action_failed_with_error"), err.Error()))
+	c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("ai command action failed: %s", diagnostic.ErrorKind(err)))
+	c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_action_failed_with_error"), err.Error())})
 }
 
 func buildAICommandLoadingOptions(name string, position mouse.Point, message string) textoverlay.Options {
@@ -384,15 +439,7 @@ func buildAICommandLoadingOptions(name string, position mouse.Point, message str
 }
 
 func (c *Plugin) showAICommandLoadingOverlay(ctx context.Context, name string) bool {
-	position, ok := mouse.CurrentPosition()
-	if !ok {
-		// Best-effort UI: loading feedback must never block the paste action.
-		// Platforms without a pointer-position backend keep the existing error
-		// notifications and simply skip the transient progress overlay.
-		c.api.Log(ctx, plugin.LogLevelDebug, "skip ai command loading overlay: mouse position is unavailable")
-		return false
-	}
-
+	position := c.currentAICommandOverlayPosition(ctx)
 	message := i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_thinking")
 	opts := buildAICommandLoadingOptions(name, position, message)
 	c.api.Log(ctx, plugin.LogLevelDebug, fmt.Sprintf("show ai command loading overlay: name=%s mouse=(%.1f,%.1f) offset=(%.1f,%.1f)", name, position.X, position.Y, opts.Window.OffsetX, opts.Window.OffsetY))
@@ -425,7 +472,7 @@ func (c *Plugin) showAICommandResultOverlay(ctx context.Context, name string, ti
 			CloseOnEscape: true,
 		},
 		Title:        title,
-		TitleIcon:    aiCommandTitleIcon,
+		TitleIcon:    aiCommandTitleIcon(),
 		Closable:     true,
 		Message:      message,
 		Loading:      streamResult.Status == common.ChatStreamStatusStreaming && copyText == "",
@@ -447,8 +494,8 @@ func (c *Plugin) showAICommandResultOverlay(ctx context.Context, name string, ti
 		opts.CopyButtonSuccessTooltip = i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_copied")
 		opts.OnClick = func() bool {
 			if err := clipboard.WriteText(copyText); err != nil {
-				c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy ai command overlay answer: %s", err.Error()))
-				c.api.Notify(ctx, "plugin_ai_command_copy_failed")
+				c.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("failed to copy ai command overlay answer: %s", diagnostic.ErrorKind(err)))
+				c.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: "plugin_ai_command_copy_failed"})
 				return false
 			}
 			return true
@@ -518,7 +565,6 @@ func (c *Plugin) startAICommandStream(ctx context.Context, command commandSettin
 	util.Go(ctx, "ai command stream", func() {
 		startAnsweringTime := util.GetSystemTimestamp()
 		var finalOnce sync.Once
-		var streamingStartedOnce sync.Once
 		sendFinal := func(final aiCommandFinalResult) {
 			finalOnce.Do(func() {
 				finalCh <- final
@@ -542,16 +588,12 @@ func (c *Plugin) startAICommandStream(ctx context.Context, command commandSettin
 			}
 		}
 
-		err := c.api.AIChatStream(ctx, command.AIModel(), conversations, common.ChatOptions{ThinkingMode: command.NormalizedThinkingMode()}, func(streamResult common.ChatStreamData) {
-			if streamResult.Status == common.ChatStreamStatusStreaming && options.onStreamingStarted != nil {
-				// UX fix: silent Run And Paste hides the launcher while the model is
-				// working. Start progress feedback only after the first streaming
-				// event so the UI reflects real model activity without a premature
-				// success signal.
-				streamingStartedOnce.Do(func() {
-					options.onStreamingStarted(ctx)
-				})
-			}
+		chatOptions := common.ChatOptions{
+			ThinkingMode:    command.NormalizedThinkingMode(),
+			ReasoningEffort: command.ReasoningEffort,
+			ExtraBody:       command.ExtraBody,
+		}
+		onResult := func(streamResult common.ChatStreamData) {
 			if options.onStreamResult != nil {
 				options.onStreamResult(ctx, streamResult)
 			}
@@ -592,7 +634,14 @@ func (c *Plugin) startAICommandStream(ctx context.Context, command commandSettin
 				}
 				sendFinal(aiCommandFinalResult{Err: fmt.Errorf("%s", streamResult.Data)})
 			}
-		})
+		}
+		model := command.AIModel()
+		var err error
+		if problem := ai.ChatCompatibility(common.AIChatData{Model: model, Conversations: conversations}); problem != "" {
+			err = errors.New(i18n.GetI18nManager().TranslateWox(ctx, problem))
+		} else {
+			err = c.api.AIChatStream(ctx, model, conversations, chatOptions, onResult)
+		}
 		if err != nil {
 			if options.onStreamResult != nil {
 				options.onStreamResult(ctx, common.ChatStreamData{Status: common.ChatStreamStatusError, Data: err.Error()})
@@ -611,13 +660,14 @@ func (c *Plugin) startAICommandStream(ctx context.Context, command commandSettin
 	return finalCh
 }
 
-func (c *Plugin) buildAICommandActions(ctx context.Context, command commandSetting, conversations []common.Conversation, modelLabel string, query plugin.Query) []plugin.QueryResultAction {
+func (c *Plugin) buildAICommandActions(command commandSetting, conversations []common.Conversation, modelLabel string) []plugin.QueryResultAction {
 	allowRunAndPaste := !command.Vision
 	defaultAction := command.NormalizedDefaultAction(allowRunAndPaste)
 
 	actions := []plugin.QueryResultAction{
 		{
 			Name:                   "i18n:plugin_ai_command_run",
+			Icon:                   icons.Get(icons.ActionExecute),
 			IsDefault:              defaultAction == aiCommandDefaultActionRun,
 			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -626,6 +676,7 @@ func (c *Plugin) buildAICommandActions(ctx context.Context, command commandSetti
 		},
 		{
 			Name:      "i18n:plugin_ai_command_run_and_show",
+			Icon:      icons.Get(icons.ActionPreview),
 			IsDefault: defaultAction == aiCommandDefaultActionRunAndShow,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				util.Go(ctx, "ai command run and show", func() {
@@ -664,20 +715,17 @@ func (c *Plugin) buildAICommandActions(ctx context.Context, command commandSetti
 	if allowRunAndPaste {
 		actions = append(actions, plugin.QueryResultAction{
 			Name:      "i18n:plugin_ai_command_run_and_paste",
+			Icon:      icons.Get(icons.ActionPaste),
 			IsDefault: defaultAction == aiCommandDefaultActionRunAndPaste,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				util.Go(ctx, "ai command run and paste", func() {
 					overlayName := fmt.Sprintf("ai_command_run_and_paste_loading_%s", actionContext.ResultId)
 					defer aiCommandCloseOverlay(overlayName)
-					// Feature addition: Run And Paste is a first-class action instead
-					// of a hidden query-hotkey mode. Silent query hotkeys simply execute
-					// this default action and wait here for the final model answer before
-					// touching the clipboard, so no empty or partial text is pasted.
-					final := <-c.startAICommandStream(ctx, command, conversations, modelLabel, actionContext.ResultId, aiCommandStreamOptions{
-						onStreamingStarted: func(ctx context.Context) {
-							c.showAICommandLoadingOverlay(ctx, overlayName)
-						},
-					})
+					// Silent query hotkeys hide the launcher immediately. Show the
+					// thinking overlay before the model request so the first token
+					// cannot delay progress feedback.
+					c.showAICommandLoadingOverlay(ctx, overlayName)
+					final := <-c.startAICommandStream(ctx, command, conversations, modelLabel, actionContext.ResultId, aiCommandStreamOptions{})
 					if final.Err != nil {
 						// Error handling stays in the hidden action worker because the
 						// launcher has already closed in silent mode; every failed stream,
@@ -693,8 +741,9 @@ func (c *Plugin) buildAICommandActions(ctx context.Context, command commandSetti
 					// simulating paste so the overlay cannot sit above the destination
 					// while the replacement keystroke is delivered.
 					aiCommandCloseOverlay(overlayName)
-					if err := pasteTextToActiveWindow(ctx, c.api, query.Env.ActiveWindowTitle, query.Env.ActiveWindowPid, final.Answer); err != nil {
-						c.notifyAICommandActionError(ctx, err)
+					paste := plugin.PasteOption{Type: plugin.CopyTypePlainText, Text: final.Answer}
+					if result := c.api.Paste(ctx, paste); !result.Success {
+						c.notifyAICommandActionError(ctx, errors.New(result.ErrMsg))
 					}
 				})
 			},
@@ -725,7 +774,7 @@ func (c *Plugin) buildAIStreamPreview(ctx context.Context, streamResult common.C
 		// Streaming output can still fall back to markdown because the action is
 		// already running. The structured type is only needed for clearer visual
 		// separation between reasoning and answer, not for correctness.
-		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to marshal ai stream preview: %s", err.Error()))
+		c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to marshal ai stream preview: %s", diagnostic.ErrorKind(err)))
 		return plugin.WoxPreview{PreviewType: plugin.WoxPreviewTypeMarkdown, PreviewData: streamResult.ToMarkdown()}
 	}
 
@@ -777,7 +826,7 @@ func (c *Plugin) buildSelectionPreview(ctx context.Context, command commandSetti
 		if err != nil {
 			// If JSON encoding fails, keep the legacy hint rather than blocking
 			// the command from running.
-			c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to marshal ai command file selection preview: %s", err.Error()))
+			c.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("failed to marshal ai command file selection preview: %s", diagnostic.ErrorKind(err)))
 			return plugin.WoxPreview{PreviewType: plugin.WoxPreviewTypeMarkdown, PreviewData: "i18n:plugin_ai_command_enter_to_start"}
 		}
 		return plugin.WoxPreview{PreviewType: plugin.WoxPreviewTypeList, PreviewData: string(previewJson), PreviewTags: previewTags}
@@ -830,48 +879,33 @@ func (c *Plugin) querySelection(ctx context.Context, query plugin.Query) []plugi
 		model := command.AIModel()
 		modelLabel := fmt.Sprintf("%s - %s", model.ProviderName(), model.Name)
 		result := plugin.QueryResult{
-			Id:       uuid.NewString(),
-			Title:    command.Name,
-			SubTitle: modelLabel,
-			Icon:     aiCommandIcon,
-			Preview:  c.buildSelectionPreview(ctx, command, query),
-			Actions:  c.buildAICommandActions(ctx, command, conversations, modelLabel, query),
+			Id:          uuid.NewString(),
+			Title:       command.Name,
+			SubTitle:    modelLabel,
+			Icon:        aiCommandIcon,
+			IdentityKey: command.Command,
+			Preview:     c.buildSelectionPreview(ctx, command, query),
+			Actions:     c.buildAICommandActions(command, conversations, modelLabel),
+			Restore:     aiCommandRestore(command.Command, ""),
 		}
 		results = append(results, result)
 	}
 	return results
 }
 
-func (c *Plugin) listAllCommands(ctx context.Context, query plugin.Query) []plugin.QueryResult {
-	commands, commandsErr := c.getAllCommands(ctx)
-	if commandsErr != nil {
-		return []plugin.QueryResult{
-			{
-				Title:    "Failed to get ai commands",
-				SubTitle: commandsErr.Error(),
-				Icon:     aiCommandIcon,
-			},
-		}
-	}
-
-	if len(commands) == 0 {
-		return []plugin.QueryResult{
-			{
-				Title: "i18n:plugin_ai_command_no_commands",
-				Icon:  aiCommandIcon,
-			},
-		}
-	}
-
+func (c *Plugin) listAllCommands(query plugin.Query, commands []commandSetting) []plugin.QueryResult {
 	var results []plugin.QueryResult
 	for _, command := range commands {
 		results = append(results, plugin.QueryResult{
-			Title:    command.Command,
-			SubTitle: command.Name,
-			Icon:     aiCommandIcon,
+			Title:       command.Command,
+			SubTitle:    command.Name,
+			Icon:        aiCommandIcon,
+			IdentityKey: command.Command,
+			Restore:     aiCommandRestore(command.Command, ""),
 			Actions: []plugin.QueryResultAction{
 				{
 					Name:                   "i18n:plugin_ai_command_run",
+					Icon:                   icons.Get(icons.ActionOpen),
 					PreventHideAfterAction: true,
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						c.api.ChangeQuery(ctx, common.PlainQuery{
@@ -896,74 +930,79 @@ func (c *Plugin) getAllCommands(ctx context.Context) (commands []commandSetting,
 	return
 }
 
-func (c *Plugin) queryCommand(ctx context.Context, query plugin.Query) []plugin.QueryResult {
-	if query.Search == "" {
-		return []plugin.QueryResult{
-			{
-				Title: "i18n:plugin_ai_command_type_to_start",
-				Icon:  aiCommandIcon,
-			},
-		}
-	}
-
-	commands, commandsErr := c.getAllCommands(ctx)
-	if commandsErr != nil {
-		return []plugin.QueryResult{
-			{
-				Title:    "Failed to get ai commands",
-				SubTitle: commandsErr.Error(),
-				Icon:     aiCommandIcon,
-			},
-		}
-	}
-	if len(commands) == 0 {
-		return []plugin.QueryResult{
-			{
-				Title: "i18n:plugin_ai_command_no_commands",
-				Icon:  aiCommandIcon,
-			},
-		}
-	}
-
-	aiCommandSetting, commandExist := lo.Find(commands, func(tool commandSetting) bool {
-		return tool.Command == query.Command
-	})
-	if !commandExist {
-		return []plugin.QueryResult{
-			{
-				Title: "i18n:plugin_ai_command_not_found",
-				Icon:  aiCommandIcon,
-			},
-		}
-	}
-
-	if aiCommandSetting.Prompt == "" {
-		return []plugin.QueryResult{
-			{
-				Title: "i18n:plugin_ai_command_empty_prompt",
-				Icon:  aiCommandIcon,
-			},
-		}
-	}
-
-	conversations := c.buildAICommandConversations(aiCommandSetting, query.Search)
+// Both live queries and restored results use a configured command with a nonempty input.
+func (c *Plugin) buildAICommandResult(ctx context.Context, aiCommandSetting commandSetting, input string) plugin.QueryResult {
+	conversations := c.buildAICommandConversations(aiCommandSetting, input)
 	model := aiCommandSetting.AIModel()
 	chatModelLabel := fmt.Sprintf("%s - %s", model.ProviderName(), model.Name)
-	result := plugin.QueryResult{
-		Id:       uuid.NewString(),
-		Title:    fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_chat_with"), aiCommandSetting.Name),
-		SubTitle: chatModelLabel,
+	return plugin.QueryResult{
+		Id:          uuid.NewString(),
+		Title:       fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_chat_with"), aiCommandSetting.Name),
+		SubTitle:    chatModelLabel,
+		IdentityKey: aiCommandSetting.Command + "\x1f" + input,
 		// Behavior change: input AI command queries are now lazy. The preview shows
 		// the exact text that will be sent when the user chooses Run or Run And Paste,
 		// avoiding the previous expensive request on every query refresh.
 		Preview: plugin.WoxPreview{
 			PreviewType: plugin.WoxPreviewTypeText,
-			PreviewData: query.Search,
+			PreviewData: input,
 			PreviewTags: []plugin.WoxPreviewTag{{Label: chatModelLabel, Tooltip: "i18n:plugin_ai_command_model"}},
 		},
 		Icon:    aiCommandIcon,
-		Actions: c.buildAICommandActions(ctx, aiCommandSetting, conversations, chatModelLabel, query),
+		Actions: c.buildAICommandActions(aiCommandSetting, conversations, chatModelLabel),
+		Restore: aiCommandRestore(aiCommandSetting.Command, input),
 	}
+}
 
-	return []plugin.QueryResult{result}
+func aiCommandRestore(command string, search string) *plugin.QueryResultRestore {
+	return &plugin.QueryResultRestore{
+		Data: common.ContextData{"command": command, "search": search},
+	}
+}
+
+// RestoreQueryResult rebuilds an AI command result when the configured command still exists.
+func (c *Plugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	commandName := strings.TrimSpace(request.Data["command"])
+	if commandName == "" {
+		return nil, fmt.Errorf("empty ai command in restore data")
+	}
+	commands, err := c.getAllCommands(ctx)
+	if err != nil {
+		return nil, err
+	}
+	command, found := lo.Find(commands, func(item commandSetting) bool {
+		return item.Command == commandName
+	})
+	if !found {
+		return nil, fmt.Errorf("ai command no longer exists: %s", commandName)
+	}
+	search := strings.TrimSpace(request.Data["search"])
+	if search == "" {
+		result := plugin.QueryResult{
+			Title:       command.Command,
+			SubTitle:    command.Name,
+			Icon:        aiCommandIcon,
+			IdentityKey: command.Command,
+			Restore:     aiCommandRestore(command.Command, ""),
+			Actions: []plugin.QueryResultAction{
+				{
+					Name:                   "i18n:plugin_ai_command_run",
+					Icon:                   icons.Get(icons.ActionOpen),
+					PreventHideAfterAction: true,
+					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+						c.api.ChangeQuery(ctx, common.PlainQuery{
+							QueryType: plugin.QueryTypeInput,
+							QueryText: "ai " + command.Command + " ",
+						})
+					},
+				},
+			},
+		}
+		return &result, nil
+	}
+	if strings.TrimSpace(command.Prompt) == "" {
+		return nil, fmt.Errorf("empty prompt for ai command: %s", commandName)
+	}
+	result := c.buildAICommandResult(ctx, command, search)
+	return &result, nil
 }

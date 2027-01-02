@@ -3,8 +3,26 @@ package cloudsync
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"wox/database"
 )
+
+// Core-owned plugin process preferences use distinct keys so each switch syncs independently.
+const (
+	PluginBackgroundSettingPrefix = "PluginBackgroundRunning."
+	PluginScheduledSettingPrefix  = "PluginScheduledRunning."
+)
+
+// PluginProcessSettingID returns the plugin ID carried by a process preference key.
+func PluginProcessSettingID(key string) string {
+	if id, ok := strings.CutPrefix(key, PluginBackgroundSettingPrefix); ok {
+		return id
+	}
+	if id, ok := strings.CutPrefix(key, PluginScheduledSettingPrefix); ok {
+		return id
+	}
+	return ""
+}
 
 const (
 	EntityWoxSetting      = "wox_setting"
@@ -15,16 +33,18 @@ const (
 	OpDelete              = "delete"
 
 	InstallSyncSourceStore = "store"
-	InstallSyncSourceUser  = "user"
 
 	CloudSyncProgressOperationSnapshot = "snapshot"
 	CloudSyncProgressOperationPush     = "push"
 	CloudSyncProgressOperationPull     = "pull"
 	CloudSyncProgressOperationRestore  = "restore"
 
-	CloudSyncHistoryStatusSucceeded        = "succeeded"
-	CloudSyncHistoryStatusPartialSucceeded = "partial_succeeded"
-	CloudSyncHistoryStatusFailed           = "failed"
+	CloudSyncHistoryStatusSucceeded             = "succeeded"
+	CloudSyncHistoryStatusPartialSucceeded      = "partial_succeeded"
+	CloudSyncHistoryStatusFailed                = "failed"
+	CloudSyncHistoryStatusSkippedUnsupportedOS  = "skipped_unsupported_os"
+	CloudSyncHistoryStatusSkippedHotkeyConflict = "skipped_hotkey_conflict"
+	CloudSyncHistoryStatusHotkeyUnavailable     = "hotkey_unavailable"
 )
 
 type CloudSyncProgress struct {
@@ -61,6 +81,9 @@ type CloudSyncHistoryRecordDetail struct {
 	Op         string `json:"op"`
 	Status     string `json:"status,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// SizeBytes counts the serialized wire record, including encrypted data and metadata.
+	// Zero means the history predates size tracking.
+	SizeBytes int `json:"size_bytes,omitempty"`
 }
 
 type CloudSyncEncryptedValue struct {
@@ -70,13 +93,14 @@ type CloudSyncEncryptedValue struct {
 }
 
 type CloudSyncChange struct {
-	ChangeID   string                   `json:"change_id"`
-	EntityType string                   `json:"entity_type"`
-	PluginID   string                   `json:"plugin_id,omitempty"`
-	Key        string                   `json:"key"`
-	Op         string                   `json:"op"`
-	ClientTs   int64                    `json:"client_ts"`
-	Value      *CloudSyncEncryptedValue `json:"value,omitempty"`
+	RecordFormat RecordFormat             `json:"record_format,omitempty"`
+	ChangeID     string                   `json:"change_id"`
+	EntityType   string                   `json:"entity_type"`
+	PluginID     string                   `json:"plugin_id,omitempty"`
+	Key          string                   `json:"key"`
+	Op           string                   `json:"op"`
+	ClientTs     int64                    `json:"client_ts"`
+	Value        *CloudSyncEncryptedValue `json:"value,omitempty"`
 }
 
 type CloudSyncAppliedChange struct {
@@ -100,10 +124,11 @@ type CloudSyncPushResponse struct {
 }
 
 type CloudSyncPullRequest struct {
-	DeviceID string `json:"device_id"`
-	Platform string `json:"platform"`
-	Cursor   string `json:"cursor"`
-	Limit    int    `json:"limit"`
+	KeyVersion int    `json:"key_version,omitempty"`
+	DeviceID   string `json:"device_id"`
+	Platform   string `json:"platform"`
+	Cursor     string `json:"cursor"`
+	Limit      int    `json:"limit"`
 }
 
 type CloudSyncRecord struct {
@@ -120,6 +145,59 @@ type CloudSyncPullResponse struct {
 	Records    []CloudSyncRecord `json:"records"`
 	NextCursor string            `json:"next_cursor"`
 	HasMore    bool              `json:"has_more"`
+}
+
+type CloudSyncPluginSnapshotRequest struct {
+	DeviceID string `json:"device_id"`
+	Platform string `json:"platform"`
+	PluginID string `json:"plugin_id"`
+	Cursor   string `json:"cursor"`
+	Limit    int    `json:"limit"`
+}
+
+type CloudSyncPluginBackupSummary struct {
+	PluginID     string       `json:"plugin_id"`
+	KeyVersion   int          `json:"key_version"`
+	RecordFormat RecordFormat `json:"record_format"`
+	RecordCount  int          `json:"record_count"`
+	UpdatedAt    int64        `json:"updated_at"`
+}
+
+type CloudSyncPluginBackupListRequest struct {
+	DeviceID string `json:"device_id"`
+	Platform string `json:"platform"`
+}
+
+type CloudSyncPluginBackupListResponse struct {
+	Backups []CloudSyncPluginBackupSummary `json:"backups"`
+}
+
+type CloudSyncPluginBackupGetRequest struct {
+	DeviceID string `json:"device_id"`
+	Platform string `json:"platform"`
+	PluginID string `json:"plugin_id"`
+}
+
+type CloudSyncPluginBackupGetResponse struct {
+	Backup  CloudSyncPluginBackupSummary `json:"backup"`
+	Records []CloudSyncRecord            `json:"records"`
+}
+
+type CloudSyncPluginBackupDeleteRequest struct {
+	DeviceID string `json:"device_id"`
+	PluginID string `json:"plugin_id"`
+}
+
+type CloudSyncPluginBackupDeleteResponse struct {
+	OK      bool `json:"ok"`
+	Deleted bool `json:"deleted"`
+}
+
+type CloudSyncPluginBackupRestoreResult struct {
+	PluginID       string `json:"plugin_id"`
+	Applied        int    `json:"applied"`
+	SkippedLocal   int    `json:"skipped_local"`
+	SkippedSandbox int    `json:"skipped_sandbox"`
 }
 
 type CloudSyncRecordKey struct {
@@ -206,6 +284,23 @@ type CloudSyncClient interface {
 	UpdateDevice(ctx context.Context, req CloudSyncDeviceUpdateRequest) (*CloudSyncDeviceUpdateResponse, error)
 }
 
+// CloudSyncPluginSnapshotClient is an optional extension implemented by clients that support per-plugin snapshot pulls.
+type CloudSyncPluginSnapshotClient interface {
+	PluginSnapshot(ctx context.Context, req CloudSyncPluginSnapshotRequest) (*CloudSyncPullResponse, error)
+}
+
+// CloudSyncPluginBackupClient is an optional extension implemented by clients that support daily plugin config backups.
+type CloudSyncPluginBackupClient interface {
+	ListPluginBackups(ctx context.Context, req CloudSyncPluginBackupListRequest) (*CloudSyncPluginBackupListResponse, error)
+	GetPluginBackup(ctx context.Context, req CloudSyncPluginBackupGetRequest) (*CloudSyncPluginBackupGetResponse, error)
+	DeletePluginBackup(ctx context.Context, req CloudSyncPluginBackupDeleteRequest) (*CloudSyncPluginBackupDeleteResponse, error)
+}
+
+// CloudSyncPluginBackupApplier writes decrypted plugin backup settings locally with full permission/local-only guards.
+type CloudSyncPluginBackupApplier interface {
+	RestorePluginSettings(ctx context.Context, pluginID string, settings map[string]string) (applied int, skippedLocal int, skippedSandbox int, err error)
+}
+
 type CloudSyncKeyClient interface {
 	Status(ctx context.Context) (CloudSyncKeyStatus, error)
 	InitKey(ctx context.Context, req CloudSyncKeyInitRequest) (*CloudSyncKeyInitResponse, error)
@@ -237,6 +332,26 @@ type CloudSyncApplier interface {
 	ApplyInstalledTheme(ctx context.Context, themeID string, op string, rawValue string) error
 }
 
+// DeferredPluginSettingNotifier delivers plugin setting callbacks after the sync
+// mutation lock is released. A Python callback can await set_setting, which runs
+// on another goroutine and needs that lock; calling it while the lock is held
+// waits until the RPC timeout. pluginID, key, and value identify the record whose
+// bookkeeping just succeeded, so an earlier undelivered notice is not sent for a
+// different record.
+type DeferredPluginSettingNotifier interface {
+	DeliverDeferredPluginSettingNotification(ctx context.Context, pluginID string, key string, value string)
+}
+
+// SyncedWoxSettingNotifier handles live observers after the sync lock is released.
+type SyncedWoxSettingNotifier interface {
+	NotifySyncedWoxSetting(key string)
+}
+
+// SyncedPluginProcessNotifier reconciles the plugin process after the sync mutation lock is released.
+type SyncedPluginProcessNotifier interface {
+	RefreshSyncedPluginProcess(ctx context.Context, pluginID string)
+}
+
 // CloudSyncSettingReloader lets the sync manager refresh UI-side cached settings
 // after remote records have been applied locally.
 type CloudSyncSettingReloader interface {
@@ -259,13 +374,10 @@ type InstalledPluginValue struct {
 	Manifest json.RawMessage `json:"manifest,omitempty"`
 }
 
-// InstalledThemeValue stores the full theme payload so user-edited themes can
-// be restored without depending on the remote theme store.
+// InstalledThemeValue identifies a store theme. The other device downloads it
+// from the theme store. Local themes are not synced.
 type InstalledThemeValue struct {
-	ID      string          `json:"id"`
-	Version string          `json:"version,omitempty"`
-	Source  string          `json:"source,omitempty"`
-	Theme   json.RawMessage `json:"theme,omitempty"`
+	ID string `json:"id"`
 }
 
 type CloudSyncKDF struct {
@@ -279,6 +391,7 @@ type CloudSyncKDF struct {
 }
 
 type CloudSyncKeyInitRequest struct {
+	RecordFormat RecordFormat `json:"record_format,omitempty"`
 	DeviceID     string       `json:"device_id"`
 	DeviceName   string       `json:"device_name,omitempty"`
 	KDF          CloudSyncKDF `json:"kdf"`
@@ -287,8 +400,9 @@ type CloudSyncKeyInitRequest struct {
 }
 
 type CloudSyncKeyInitResponse struct {
-	KeyVersion int   `json:"key_version"`
-	CreatedAt  int64 `json:"created_at"`
+	RecordFormat RecordFormat `json:"record_format,omitempty"`
+	KeyVersion   int          `json:"key_version"`
+	CreatedAt    int64        `json:"created_at"`
 }
 
 type CloudSyncKeyFetchRequest struct {
@@ -296,6 +410,7 @@ type CloudSyncKeyFetchRequest struct {
 }
 
 type CloudSyncKeyFetchResponse struct {
+	RecordFormat RecordFormat `json:"record_format,omitempty"`
 	KeyVersion   int          `json:"key_version"`
 	KDF          CloudSyncKDF `json:"kdf"`
 	EncryptedDEK string       `json:"encrypted_dek"`
@@ -312,7 +427,8 @@ type CloudSyncKeyResetRequest struct {
 }
 
 type CloudSyncKeyResetResponse struct {
-	ResetAt int64 `json:"reset_at"`
+	ResetAt        int64 `json:"reset_at"`
+	SyncGeneration int   `json:"sync_generation,omitempty"`
 }
 
 type CloudSyncOplogStore interface {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	woxplugin "wox/plugin"
 	"wox/setting/definition"
 	"wox/ui/contract"
 	woxui "wox/ui/runtime"
@@ -127,6 +128,20 @@ func TestPluginSettingsFormDefinitionsUseInlineLayoutForTableOnlyPlugins(t *test
 	}
 }
 
+func TestPluginSettingsFormDefinitionsKeepInlineTablesWithProcessControls(t *testing.T) {
+	definitions := pluginSettingsFormDefinitions(pluginSettingsPlugin{
+		SettingDefinitions: []formDefinition{{Type: "table", Value: formDefinitionValue{Key: "meters"}}},
+		Process:            &woxplugin.ProcessSnapshot{Mode: woxplugin.LifecycleOnDemand},
+	})
+
+	if len(definitions) != 3 || definitions[2].Value.Key != "wox.lifecycle.background" {
+		t.Fatalf("definitions = %+v, want keywords, table, process control", definitions)
+	}
+	if !definitions[1].Value.InlineTable {
+		t.Fatalf("process controls must not disable the inline layout of a table-only plugin")
+	}
+}
+
 func TestPluginSettingsFormDefinitionsKeepMixedFormsInLabelLayout(t *testing.T) {
 	definitions := pluginSettingsFormDefinitions(pluginSettingsPlugin{
 		SettingDefinitions: []formDefinition{
@@ -173,6 +188,33 @@ func TestPluginControllerPreservesDirPathSettingDefinition(t *testing.T) {
 	definition := plugins[0].SettingDefinitions[0]
 	if definition.Type != "dirPath" || definition.Value.Key != "default_working_directory" || definition.Value.DefaultValue != `C:\Users\test` {
 		t.Fatalf("dirPath setting definition = %+v", definition)
+	}
+}
+
+func TestPluginControllerPreservesIgnoreRuleTableSearchAndPreview(t *testing.T) {
+	items := []contract.PluginCatalogItem{{
+		ID: "app",
+		SettingDefinitions: definition.PluginSettingDefinitions{{
+			Type: definition.PluginSettingDefinitionTypeTable,
+			Value: &definition.PluginSettingValueTable{
+				Key: "IgnoreRules", EnableSearch: true, SearchColumnKey: "Pattern",
+				Columns: []definition.PluginSettingValueTableColumn{{
+					Key: "Pattern", Type: definition.PluginSettingValueTableColumnTypeText, PreviewMatchedApps: true,
+				}},
+			},
+		}},
+	}}
+
+	plugins, err := pluginSettingsPluginsFromContract(items)
+	if err != nil {
+		t.Fatalf("adapt plugin settings: %v", err)
+	}
+	value := plugins[0].SettingDefinitions[0].Value
+	if !value.EnableSearch || value.SearchColumnKey != "Pattern" {
+		t.Fatalf("ignore rules search = %+v", value)
+	}
+	if len(value.Columns) != 1 || !value.Columns[0].PreviewMatchedApps {
+		t.Fatalf("ignore rules columns = %+v", value.Columns)
 	}
 }
 

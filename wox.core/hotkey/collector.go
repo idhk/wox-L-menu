@@ -1,5 +1,7 @@
 package hotkey
 
+import utilhotkey "wox/util/hotkey"
+
 // EntrySource identifies which Wox subsystem owns a hotkey.
 type EntrySource string
 
@@ -7,16 +9,21 @@ const (
 	SourceMain      EntrySource = "main"
 	SourceSelection EntrySource = "selection"
 	SourceQuery     EntrySource = "query"
-	SourceDictation EntrySource = "dictation"
+	SourceResult    EntrySource = "result"
+	SourcePlugin    EntrySource = "plugin"
 )
 
 // Entry describes one Wox-owned hotkey before it is bound to the platform.
 type Entry struct {
-	Source     EntrySource
-	ID         string
-	CombineKey string
-	OnPress    func()
-	OnRelease  func() // nil = press mode; non-nil = hold mode
+	Owner                   string
+	OnHoldTransition        func(utilhotkey.HoldTransition)
+	Source                  EntrySource
+	ID                      string
+	CombineKey              string
+	Description             string
+	OnPress                 func()
+	OnRelease               func() // nil = press mode; non-nil = hold mode
+	CanTriggerBeforeRelease func() bool
 }
 
 type collector struct {

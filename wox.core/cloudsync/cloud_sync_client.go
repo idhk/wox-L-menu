@@ -7,10 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"testing"
+	"time"
 	"wox/i18n"
+	"wox/network"
 	"wox/util"
 )
 
@@ -60,8 +66,10 @@ type responseEnvelope struct {
 }
 
 type CloudSyncRequestError struct {
-	Code    string
-	Message string
+	StatusCode int
+	Code       string
+	Message    string
+	RetryAfter time.Duration
 }
 
 func (e *CloudSyncRequestError) Error() string {
@@ -78,9 +86,9 @@ func (e *CloudSyncRequestError) Error() string {
 }
 
 func NewCloudSyncHTTPClient(config CloudSyncHTTPClientConfig) (*CloudSyncHTTPClient, error) {
-	baseURL := normalizeBaseURL(config.BaseURL)
-	if baseURL == "" {
-		return nil, fmt.Errorf("cloud sync base url is empty")
+	baseURL, err := ValidateBaseURL(config.BaseURL, allowLoopbackCloudSyncHTTP())
+	if err != nil {
+		return nil, err
 	}
 
 	return &CloudSyncHTTPClient{
@@ -97,9 +105,13 @@ func (c *CloudSyncHTTPClient) SetBaseURL(baseURL string) {
 	if c == nil {
 		return
 	}
+	validated, err := ValidateBaseURL(baseURL, allowLoopbackCloudSyncHTTP())
+	if err != nil {
+		return
+	}
 	c.baseURLMu.Lock()
 	defer c.baseURLMu.Unlock()
-	c.baseURL = normalizeBaseURL(baseURL)
+	c.baseURL = validated
 }
 
 func (c *CloudSyncHTTPClient) BaseURL() string {
@@ -111,8 +123,39 @@ func (c *CloudSyncHTTPClient) BaseURL() string {
 	return c.baseURL
 }
 
-func normalizeBaseURL(baseURL string) string {
-	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+func allowLoopbackCloudSyncHTTP() bool {
+	return util.IsDev() || util.IsTestMode() || testing.Testing()
+}
+
+// ValidateBaseURL enforces HTTPS for remote sync endpoints and permits HTTP only for loopback dev/test targets.
+func ValidateBaseURL(raw string, allowLoopbackHTTP bool) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("cloud sync base url is empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid cloud sync base url: %w", err)
+	}
+	if parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("invalid cloud sync base url")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "https" {
+		return trimmed, nil
+	}
+	if scheme == "http" && allowLoopbackHTTP && isLoopbackHost(parsed.Hostname()) {
+		return trimmed, nil
+	}
+	return "", fmt.Errorf("unsupported cloud sync base url scheme %q", parsed.Scheme)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c *CloudSyncHTTPClient) Push(ctx context.Context, req CloudSyncPushRequest) (*CloudSyncPushResponse, error) {
@@ -142,6 +185,38 @@ func (c *CloudSyncHTTPClient) Snapshot(ctx context.Context, req CloudSyncPullReq
 func (c *CloudSyncHTTPClient) ListRecordKeys(ctx context.Context, req CloudSyncRecordKeyListRequest) (*CloudSyncRecordKeyListResponse, error) {
 	var resp CloudSyncRecordKeyListResponse
 	if err := c.post(ctx, "/v1/sync/record-keys", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *CloudSyncHTTPClient) PluginSnapshot(ctx context.Context, req CloudSyncPluginSnapshotRequest) (*CloudSyncPullResponse, error) {
+	var resp CloudSyncPullResponse
+	if err := c.post(ctx, "/v1/sync/plugin/snapshot", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *CloudSyncHTTPClient) ListPluginBackups(ctx context.Context, req CloudSyncPluginBackupListRequest) (*CloudSyncPluginBackupListResponse, error) {
+	var resp CloudSyncPluginBackupListResponse
+	if err := c.post(ctx, "/v1/sync/plugin/backups/list", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *CloudSyncHTTPClient) GetPluginBackup(ctx context.Context, req CloudSyncPluginBackupGetRequest) (*CloudSyncPluginBackupGetResponse, error) {
+	var resp CloudSyncPluginBackupGetResponse
+	if err := c.post(ctx, "/v1/sync/plugin/backups/get", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *CloudSyncHTTPClient) DeletePluginBackup(ctx context.Context, req CloudSyncPluginBackupDeleteRequest) (*CloudSyncPluginBackupDeleteResponse, error) {
+	var resp CloudSyncPluginBackupDeleteResponse
+	if err := c.post(ctx, "/v1/sync/plugin/backups/delete", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -180,11 +255,17 @@ func (c *CloudSyncHTTPClient) UpdateDevice(ctx context.Context, req CloudSyncDev
 }
 
 func (c *CloudSyncHTTPClient) Status(ctx context.Context) (CloudSyncKeyStatus, error) {
-	var resp CloudSyncKeyStatus
+	var resp struct {
+		CloudSyncKeyStatus
+		KeyVersion int `json:"key_version"`
+	}
 	if err := c.post(ctx, "/v1/sync/key/status", map[string]any{}, &resp); err != nil {
 		return CloudSyncKeyStatus{}, err
 	}
-	return resp, nil
+	if resp.KeyVersion > 0 {
+		resp.Version = resp.KeyVersion
+	}
+	return resp.CloudSyncKeyStatus, nil
 }
 
 func (c *CloudSyncHTTPClient) InitKey(ctx context.Context, req CloudSyncKeyInitRequest) (*CloudSyncKeyInitResponse, error) {
@@ -220,6 +301,9 @@ func (c *CloudSyncHTTPClient) ResetKey(ctx context.Context, req CloudSyncKeyRese
 }
 
 func (c *CloudSyncHTTPClient) post(ctx context.Context, path string, body any, target any) error {
+	if network.IsOffline() {
+		return network.ErrOffline
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("failed to encode request: %w", err)
@@ -243,6 +327,12 @@ func (c *CloudSyncHTTPClient) post(ctx context.Context, path string, body any, t
 var errCloudSyncUnauthorized = fmt.Errorf("cloud sync unauthorized")
 
 func (c *CloudSyncHTTPClient) postWithToken(ctx context.Context, path string, payload []byte, target any, tokenOverride string) error {
+	started := time.Now()
+	var prepareCost, httpCost time.Duration
+	statusCode := 0
+	defer func() {
+		util.GetLogger().Debug(ctx, fmt.Sprintf("cloud_sync_timing stage=request path=%s requestBytes=%d status=%d prepareMs=%d httpMs=%d totalMs=%d", path, len(payload), statusCode, prepareCost.Milliseconds(), httpCost.Milliseconds(), time.Since(started).Milliseconds()))
+	}()
 	url := c.BaseURL() + path
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
@@ -250,6 +340,7 @@ func (c *CloudSyncHTTPClient) postWithToken(ctx context.Context, path string, pa
 		return err
 	}
 
+	req.Header.Set("X-Wox-Sync-Protocol", "2")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Language", strings.ReplaceAll(string(i18n.GetI18nManager().GetCurrentLangCode()), "_", "-"))
@@ -293,15 +384,32 @@ func (c *CloudSyncHTTPClient) postWithToken(ctx context.Context, path string, pa
 		client = util.GetHTTPClient(ctx)
 	}
 
-	resp, err := client.Do(req)
+	prepareCost = time.Since(started)
+	httpStarted := time.Now()
+	guarded := *client
+	guarded.Transport = network.Wrap(client.Transport)
+	guarded.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if guarded.Timeout == 0 {
+		guarded.Timeout = 30 * time.Second
+	}
+	resp, err := guarded.Do(req)
+	httpCost = time.Since(httpStarted)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	statusCode = resp.StatusCode
 
-	responsePayload, err := io.ReadAll(resp.Body)
+	const maxCloudSyncResponseBytes = 16 << 20
+	responsePayload, err := io.ReadAll(io.LimitReader(resp.Body, maxCloudSyncResponseBytes+1))
+	httpCost = time.Since(httpStarted)
 	if err != nil {
 		return err
+	}
+	if len(responsePayload) > maxCloudSyncResponseBytes {
+		return fmt.Errorf("cloud sync response exceeded %d bytes", maxCloudSyncResponseBytes)
 	}
 
 	var envelope responseEnvelope
@@ -310,13 +418,31 @@ func (c *CloudSyncHTTPClient) postWithToken(ctx context.Context, path string, pa
 		return errCloudSyncUnauthorized
 	}
 	if resp.StatusCode >= 400 {
+		retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		if envelopeErr == nil && envelope.Code != "" {
-			return cloudSyncRequestErrorFromEnvelope(envelope)
+			return &CloudSyncRequestError{
+				StatusCode: resp.StatusCode,
+				Code:       envelope.Code,
+				Message:    envelope.Message,
+				RetryAfter: retryAfter,
+			}
 		}
 		if envelopeErr == nil && envelope.Message != "" {
-			return errors.New(envelope.Message)
+			return &CloudSyncRequestError{
+				StatusCode: resp.StatusCode,
+				Message:    envelope.Message,
+				RetryAfter: retryAfter,
+			}
 		}
-		return fmt.Errorf("cloud sync request failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(responsePayload)))
+		rawError := strings.TrimSpace(string(responsePayload))
+		if len(rawError) > 256 {
+			rawError = rawError[:256] + "..."
+		}
+		return &CloudSyncRequestError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("cloud sync request failed (%d): %s", resp.StatusCode, rawError),
+			RetryAfter: retryAfter,
+		}
 	}
 
 	if target == nil {
@@ -340,8 +466,40 @@ func (c *CloudSyncHTTPClient) postWithToken(ctx context.Context, path string, pa
 	return nil
 }
 
+func parseRetryAfterHeader(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 func cloudSyncRequestErrorFromEnvelope(envelope responseEnvelope) error {
 	return &CloudSyncRequestError{Code: envelope.Code, Message: envelope.Message}
+}
+
+// FetchBlobToken requests a short-lived asymmetric access token for wox-blob.
+func (c *CloudSyncHTTPClient) FetchBlobToken(ctx context.Context, deviceID string) (*BlobTokenResponse, error) {
+	if deviceID == "" {
+		resolved, err := c.resolveDeviceID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		deviceID = resolved
+	}
+	var resp BlobTokenResponse
+	if err := c.post(ctx, "/v1/blobs/token", map[string]string{"device_id": deviceID}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *CloudSyncHTTPClient) resolveAccessToken(ctx context.Context) (string, error) {

@@ -11,10 +11,16 @@ import (
 	"image/png"
 	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"wox/common"
+	"wox/common/icons"
+	"wox/common/widget"
 	"wox/plugin"
+	"wox/setting/definition"
 	"wox/util"
+	"wox/util/diagnostic"
 
 	_ "image/jpeg"
 
@@ -22,17 +28,25 @@ import (
 	xdraw "golang.org/x/image/draw"
 )
 
-var mediaIcon = common.PluginMediaPlayerIcon
+var mediaIcon = icons.Get(icons.PluginMediaPlayer)
 
 const (
-	// PluginID identifies the built-in media player plugin for internal plugin commands.
-	PluginID = "b8f3d4e5-6c7a-4b9c-8d1e-2f3a4b5c6d7e"
+	// PluginID identifies the built-in media player plugin for internal plugin tools.
+	PluginID                     = common.MediaPlayerPluginID
+	showPlaybackIndicatorSetting = "showPlaybackIndicator"
 
-	PluginCommandPauseIfPlaying      = "pause_if_playing"
-	PluginCommandResultPaused        = "paused"
-	PluginCommandResultNotPlaying    = "not_playing"
-	PluginCommandResultNoActiveMedia = "no_active_media"
-	PluginCommandPlay                = "play"
+	ToolGetStatus = "get_status"
+	ToolPlay      = "play"
+	ToolPause     = "pause"
+	ToolToggle    = "toggle"
+	ToolNext      = "next"
+	ToolPrevious  = "previous"
+
+	ToolStatusNone    = "none"
+	ToolStatusPlaying = "playing"
+	ToolStatusPaused  = "paused"
+	ToolStatusStopped = "stopped"
+	ToolStatusUnknown = "unknown"
 
 	mediaControlPlay     = "play"
 	mediaControlPause    = "pause"
@@ -62,9 +76,11 @@ func init() {
 }
 
 type MediaPlayerPlugin struct {
-	api             plugin.API
-	pluginDirectory string
-	retriever       MediaRetriever
+	api                      plugin.API
+	pluginDirectory          string
+	retriever                MediaRetriever
+	playbackIndicatorEnabled atomic.Bool
+	widgetCover              atomic.Pointer[widgetCover]
 
 	// Track results that need periodic refresh
 	trackedResults *util.HashMap[string, mediaTrackedResult]
@@ -102,12 +118,13 @@ func (m *MediaPlayerPlugin) GetMetadata() plugin.Metadata {
 		Id:            PluginID,
 		Name:          "i18n:plugin_media_player_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/mediaplayer.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
 		Description:   "i18n:plugin_media_player_plugin_description",
 		Icon:          mediaIcon.String(),
+		Widgets:       []widget.Declaration{{Id: nowPlayingWidget, Name: "i18n:plugin_media_player_widget_now_playing", Icon: mediaIcon.String(), Template: widget.Media, RefreshIntervalSeconds: 10}},
 		Entry:         "",
 		TriggerKeywords: []string{
 			"*",
@@ -118,32 +135,86 @@ func (m *MediaPlayerPlugin) GetMetadata() plugin.Metadata {
 			"Macos",
 			"Linux",
 		},
-		Features: []plugin.MetadataFeature{},
+		SettingDefinitions: definition.PluginSettingDefinitions{{
+			Type: definition.PluginSettingDefinitionTypeCheckBox,
+			Value: &definition.PluginSettingValueCheckBox{
+				Key: showPlaybackIndicatorSetting, DefaultValue: "true",
+				Label: "i18n:plugin_media_player_show_playback_indicator",
+			},
+		}},
 	}
 }
 
 func (m *MediaPlayerPlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	m.api = initParams.API
 	m.pluginDirectory = initParams.PluginDirectory
-	m.retriever = mediaRetriever
-	m.retriever.UpdateAPI(m.api)
-	m.trackedResults = util.NewHashMap[string, mediaTrackedResult]()
-
-	// Handle plugin-to-plugin commands for media control (e.g. dictation
-	// pauses media during voice input and resumes afterwards).
-	m.api.OnHandlePluginCommand(ctx, func(ctx context.Context, request plugin.PluginCommandRequest) plugin.PluginCommandResult {
-		switch request.Command {
-		case PluginCommandPauseIfPlaying:
-			return m.pauseIfPlaying(ctx)
-		case mediaControlPause, mediaControlPlay, mediaControlToggle, mediaControlNext, mediaControlPrevious:
-			if err := m.retriever.ControlMedia(ctx, request.Command); err != nil {
-				return plugin.PluginCommandResult{Handled: false, Message: err.Error()}
-			}
-			return plugin.PluginCommandResult{Handled: true}
-		default:
-			return plugin.PluginCommandResult{Handled: false, Message: "unknown command: " + request.Command}
+	mediaRetriever.UpdateAPI(m.api)
+	if m.retriever == nil {
+		m.retriever = &compositeMediaRetriever{system: mediaRetriever}
+	}
+	// Setting callbacks run concurrently. Read the latest saved preference even if notifications arrive out of order.
+	var preferenceMu sync.Mutex
+	refreshIndicatorSetting := func(ctx context.Context) {
+		preferenceMu.Lock()
+		defer preferenceMu.Unlock()
+		m.playbackIndicatorEnabled.Store(initParams.API.GetSetting(ctx, showPlaybackIndicatorSetting) != "false")
+	}
+	m.api.OnSettingChanged(ctx, func(ctx context.Context, key, _ string) {
+		if key == showPlaybackIndicatorSetting {
+			refreshIndicatorSetting(ctx)
 		}
 	})
+	refreshIndicatorSetting(ctx)
+	m.trackedResults = util.NewHashMap[string, mediaTrackedResult]()
+
+	// First SMTC/MediaRemote lookup is the expensive one; warm it so entering
+	// the plugin does not pay that cost on the query path.
+	util.Go(ctx, "warm media retriever", func() {
+		_, _ = m.retriever.GetCurrentMedia(util.NewTraceContext())
+	})
+
+	emptyObject := map[string]any{"type": "object"}
+	registerControl := func(name string, description string, idempotent bool, command string) {
+		m.api.RegisterPluginTool(ctx, plugin.RegisterPluginToolOption{
+			Tool: plugin.PluginToolDescriptor{
+				Name:         name,
+				Description:  description,
+				InputSchema:  emptyObject,
+				OutputSchema: emptyObject,
+				Annotations:  plugin.PluginToolAnnotations{Idempotent: idempotent},
+			},
+			Handler: func(ctx context.Context, _ plugin.InvokePluginToolHandlerOption) plugin.InvokePluginToolHandlerResult {
+				if err := m.retriever.ControlMedia(ctx, command); err != nil {
+					return plugin.InvokePluginToolHandlerResult{Error: &plugin.PluginToolError{Code: plugin.PluginToolErrorExecutionFailed, Message: err.Error()}}
+				}
+				return plugin.InvokePluginToolHandlerResult{Output: map[string]any{}}
+			},
+		})
+	}
+	m.api.RegisterPluginTool(ctx, plugin.RegisterPluginToolOption{
+		Tool: plugin.PluginToolDescriptor{
+			Name:        ToolGetStatus,
+			Description: "i18n:plugin_media_player_tool_get_status",
+			InputSchema: emptyObject,
+			OutputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{
+						"type": "string",
+						"enum": []any{ToolStatusNone, ToolStatusPlaying, ToolStatusPaused, ToolStatusStopped, ToolStatusUnknown},
+					},
+				},
+				"required": []any{"status"},
+			},
+			Annotations: plugin.PluginToolAnnotations{ReadOnly: true, Idempotent: true},
+		},
+		Handler: m.getStatusTool,
+	})
+	registerControl(ToolPlay, "i18n:plugin_media_player_tool_play", true, mediaControlPlay)
+	registerControl(ToolPause, "i18n:plugin_media_player_tool_pause", true, mediaControlPause)
+	registerControl(ToolToggle, "i18n:plugin_media_player_tool_toggle", false, mediaControlToggle)
+	registerControl(ToolNext, "i18n:plugin_media_player_tool_next", false, mediaControlNext)
+	registerControl(ToolPrevious, "i18n:plugin_media_player_tool_previous", false, mediaControlPrevious)
 
 	// Start global refresh timer
 	util.Go(ctx, "refresh media player", func() {
@@ -155,24 +226,24 @@ func (m *MediaPlayerPlugin) Init(ctx context.Context, initParams plugin.InitPara
 	})
 }
 
-// pauseIfPlaying only sends a pause command when the active media session is
-// currently playing, allowing callers to restore playback only when they
-// actually changed it.
-func (m *MediaPlayerPlugin) pauseIfPlaying(ctx context.Context) plugin.PluginCommandResult {
+// PlaybackIndicatorVisible skips native media lookups when the shortcut is disabled.
+func (m *MediaPlayerPlugin) PlaybackIndicatorVisible(ctx context.Context) bool {
+	if !m.playbackIndicatorEnabled.Load() {
+		return false
+	}
+	info, err := m.retriever.GetCurrentMedia(ctx)
+	return err == nil && info != nil && info.State == PlaybackStatePlaying && m.playbackIndicatorEnabled.Load()
+}
+
+func (m *MediaPlayerPlugin) getStatusTool(ctx context.Context, _ plugin.InvokePluginToolHandlerOption) plugin.InvokePluginToolHandlerResult {
 	mediaInfo, err := m.retriever.GetCurrentMedia(ctx)
 	if err != nil {
-		return plugin.PluginCommandResult{Handled: true, Message: err.Error()}
+		return plugin.InvokePluginToolHandlerResult{Error: &plugin.PluginToolError{Code: plugin.PluginToolErrorExecutionFailed, Message: err.Error()}}
 	}
 	if mediaInfo == nil {
-		return plugin.PluginCommandResult{Handled: true, Message: PluginCommandResultNoActiveMedia}
+		return plugin.InvokePluginToolHandlerResult{Output: map[string]any{"status": ToolStatusNone}}
 	}
-	if mediaInfo.State != PlaybackStatePlaying {
-		return plugin.PluginCommandResult{Handled: true, Message: PluginCommandResultNotPlaying}
-	}
-	if err := m.retriever.ControlMedia(ctx, mediaControlPause); err != nil {
-		return plugin.PluginCommandResult{Handled: true, Message: err.Error()}
-	}
-	return plugin.PluginCommandResult{Handled: true, Message: PluginCommandResultPaused}
+	return plugin.InvokePluginToolHandlerResult{Output: map[string]any{"status": mediaInfo.State.String()}}
 }
 
 func (m *MediaPlayerPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
@@ -180,29 +251,16 @@ func (m *MediaPlayerPlugin) Query(ctx context.Context, query plugin.Query) plugi
 		return plugin.NewQueryResponse(m.queryGlobalControls(ctx, query))
 	}
 
-	var results []plugin.QueryResult
-
-	// Get current media information
 	mediaInfo, err := m.retriever.GetCurrentMedia(ctx)
 	if err != nil {
-		m.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to get media info: %s", err.Error()))
-		return plugin.NewQueryResponse(results)
+		m.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to get media info: %s", diagnostic.ErrorKind(err)))
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_mediaplayer_read_failed"}}
 	}
-
-	// No media playing
 	if mediaInfo == nil {
-		result := plugin.QueryResult{
-			Title: "i18n:plugin_mediaplayer_no_media",
-			Icon:  mediaIcon,
-		}
-		results = append(results, result)
-		return plugin.NewQueryResponse(results)
+		return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{Title: "i18n:plugin_mediaplayer_no_media"}}
 	}
 
-	result := m.buildMediaResult(mediaInfo, false, "")
-
-	results = append(results, result)
-	response := plugin.NewQueryResponse(results)
+	response := plugin.NewQueryResponse([]plugin.QueryResult{m.buildMediaResult(mediaInfo, false, "")})
 	fullPreviewWidthRatio := 0.0
 	response.Layout.ResultPreviewWidthRatio = &fullPreviewWidthRatio
 	return response
@@ -215,9 +273,19 @@ func (m *MediaPlayerPlugin) queryGlobalControls(ctx context.Context, query plugi
 		return nil
 	}
 
+	// Play/pause is a command, not one track. Keep it available when nothing is playing
+	// so an alias or hotkey can still toggle the active session later.
+	var results []plugin.QueryResult
+	if exactMediaToggle(query.RawQuery) {
+		results = append(results, m.buildToggleCommandResult())
+	}
+	if m.retriever == nil {
+		return results
+	}
+
 	mediaInfo, err := m.retriever.GetCurrentMedia(ctx)
 	if err != nil || mediaInfo == nil {
-		return nil
+		return results
 	}
 
 	// When the user types a specific command (e.g. "next"/"prev"), the result's
@@ -225,7 +293,29 @@ func (m *MediaPlayerPlugin) queryGlobalControls(ctx context.Context, query plugi
 	preferredDefault := resolvePreferredDefaultCommand(query.RawQuery, actions)
 	result := m.buildMediaResult(mediaInfo, true, preferredDefault)
 	result.Score = mediaControlGlobalResultScore
-	return []plugin.QueryResult{result}
+	return append(results, result)
+}
+
+// exactMediaToggle reports a search that means play/pause rather than a track prefix.
+func exactMediaToggle(search string) bool {
+	switch strings.ToLower(strings.TrimSpace(search)) {
+	case mediaControlToggle, "playpause", "play/pause":
+		return true
+	}
+	return false
+}
+
+// buildToggleCommandResult is the durable play/pause row. Its identity stays the same
+// when the current track changes, and restore does not require media to be active.
+func (m *MediaPlayerPlugin) buildToggleCommandResult() plugin.QueryResult {
+	action := m.buildMediaCommandAction(mediaControlToggle, "i18n:plugin_mediaplayer_toggle", true)
+	return plugin.QueryResult{
+		Title:       "i18n:plugin_mediaplayer_toggle",
+		Icon:        mediaIcon,
+		IdentityKey: common.MediaPlayerToggleIdentity,
+		Actions:     []plugin.QueryResultAction{action},
+		Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"command": mediaControlToggle}},
+	}
 }
 
 // resolvePreferredDefaultCommand picks the most specific matched command so a
@@ -288,13 +378,21 @@ func (m *MediaPlayerPlugin) buildMediaResult(mediaInfo *MediaInfo, showOpenMedia
 	}
 
 	result := plugin.QueryResult{
-		Id:       uuid.NewString(),
-		Title:    mediaInfo.Title,
-		SubTitle: m.formatSubTitle(mediaInfo),
-		Icon:     m.formatIcon(mediaInfo),
-		Preview:  m.formatPreview(mediaInfo),
-		Tails:    plugin.NewQueryResultTailTexts(m.formatProgress(mediaInfo)),
-		Actions:  actions,
+		Id:          uuid.NewString(),
+		Title:       mediaInfo.Title,
+		SubTitle:    m.formatSubTitle(mediaInfo),
+		Icon:        m.formatIcon(mediaInfo),
+		IdentityKey: mediaMRUIdentityKey(mediaInfo),
+		Preview:     m.formatPreview(mediaInfo),
+		Tails:       plugin.NewQueryResultTailTexts(m.formatProgress(mediaInfo)),
+		Actions:     actions,
+		Restore: &plugin.QueryResultRestore{
+			Data: common.ContextData{
+				"title":  mediaInfo.Title,
+				"artist": mediaInfo.Artist,
+				"app":    mediaInfo.AppName,
+			},
+		},
 	}
 	m.trackMediaResult(result.Id, mediaTrackedResult{
 		playbackState:          mediaInfo.State,
@@ -346,16 +444,31 @@ func (m *MediaPlayerPlugin) buildMediaActions(mediaInfo *MediaInfo, preferredDef
 	}
 }
 
+// Query results and widget actions use the same outlined transport glyphs.
+func mediaCommandActionIconName(command string) string {
+	switch command {
+	case mediaControlPause:
+		return icons.ActionPause
+	case mediaControlNext:
+		return icons.ActionSkipNext
+	case mediaControlPrevious:
+		return icons.ActionSkipPrevious
+	default:
+		return icons.ActionRun
+	}
+}
+
 // buildMediaCommandAction captures the command value so every action invokes its own playback operation.
 func (m *MediaPlayerPlugin) buildMediaCommandAction(command string, name string, isDefault bool) plugin.QueryResultAction {
 	return plugin.QueryResultAction{
 		Id:                     "media-control-" + command,
 		Name:                   name,
+		Icon:                   icons.Get(mediaCommandActionIconName(command)),
 		IsDefault:              isDefault,
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 			if err := m.retriever.ControlMedia(ctx, command); err != nil && m.api != nil {
-				m.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to run media control %s: %s", command, err.Error()))
+				m.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to run media control %s: %s", command, diagnostic.ErrorKind(err)))
 			}
 		},
 	}
@@ -366,7 +479,7 @@ func (m *MediaPlayerPlugin) buildOpenMediaAction() plugin.QueryResultAction {
 	return plugin.QueryResultAction{
 		Id:                     "media-open-player",
 		Name:                   "i18n:plugin_mediaplayer_open",
-		Icon:                   mediaIcon,
+		Icon:                   icons.Get(icons.ActionOpen),
 		Hotkey:                 util.PrimaryHotkey("enter"),
 		PreventHideAfterAction: true,
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -401,7 +514,7 @@ func (m *MediaPlayerPlugin) formatSubTitle(mediaInfo *MediaInfo) string {
 func (m *MediaPlayerPlugin) formatIcon(mediaInfo *MediaInfo) common.WoxImage {
 	if len(mediaInfo.Artwork) == 0 {
 		if mediaInfo.State == PlaybackStatePlaying {
-			return common.MediaPlayingIcon
+			return icons.Get(icons.StatusPlaying)
 		}
 		return mediaIcon
 	}
@@ -409,7 +522,7 @@ func (m *MediaPlayerPlugin) formatIcon(mediaInfo *MediaInfo) common.WoxImage {
 	coverDataURI, ok := formatRecordArtworkDataURI(mediaInfo.Artwork)
 	if !ok {
 		if mediaInfo.State == PlaybackStatePlaying {
-			return common.MediaPlayingIcon
+			return icons.Get(icons.StatusPlaying)
 		}
 		return mediaIcon
 	}
@@ -418,6 +531,14 @@ func (m *MediaPlayerPlugin) formatIcon(mediaInfo *MediaInfo) common.WoxImage {
 
 // formatRecordArtworkDataURI keeps the result icon small and gives its artwork a clean circular edge.
 func formatRecordArtworkDataURI(artwork []byte) (string, bool) {
+	return artworkThumbnail(artwork, recordArtworkSize, true)
+}
+
+// artworkThumbnail bounds cached covers and applies the record mask only for search results.
+func artworkThumbnail(artwork []byte, size int, record bool) (string, bool) {
+	if len(artwork) == 0 {
+		return "", false
+	}
 	decodedArtwork, err := decodeArtworkImageData(artwork)
 	if err != nil {
 		return "", false
@@ -427,9 +548,11 @@ func formatRecordArtworkDataURI(artwork []byte) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	scaled := image.NewNRGBA(image.Rect(0, 0, recordArtworkSize, recordArtworkSize))
+	scaled := image.NewNRGBA(image.Rect(0, 0, size, size))
 	xdraw.CatmullRom.Scale(scaled, scaled.Bounds(), source, centerSquare(source.Bounds()), xdraw.Src, nil)
-	applyCircleAlpha(scaled)
+	if record {
+		applyCircleAlpha(scaled)
+	}
 
 	var output bytes.Buffer
 	if err := png.Encode(&output, scaled); err != nil {
@@ -474,10 +597,11 @@ func centerSquare(bounds image.Rectangle) image.Rectangle {
 
 // applyCircleAlpha masks the thumbnail because the artwork sits inside a round record label.
 func applyCircleAlpha(img *image.NRGBA) {
-	center := (float64(recordArtworkSize) - 1) / 2
-	radius := float64(recordArtworkSize) / 2
-	for y := 0; y < recordArtworkSize; y++ {
-		for x := 0; x < recordArtworkSize; x++ {
+	size := img.Bounds().Dx()
+	center := (float64(size) - 1) / 2
+	radius := float64(size) / 2
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
 			dx := float64(x) - center
 			dy := float64(y) - center
 			distance := math.Sqrt(dx*dx + dy*dy)
@@ -637,4 +761,32 @@ func (m *MediaPlayerPlugin) refreshMediaPlayer(ctx context.Context) {
 	for _, resultId := range toRemove {
 		m.trackedResults.Delete(resultId)
 	}
+}
+
+func mediaMRUIdentityKey(mediaInfo *MediaInfo) string {
+	return strings.Join([]string{mediaInfo.AppName, mediaInfo.Title, mediaInfo.Artist}, "\x1f")
+}
+
+// RestoreQueryResult rebuilds the toggle command or the now-playing result when the same track is still active.
+func (m *MediaPlayerPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	if strings.TrimSpace(request.Data["command"]) == mediaControlToggle || request.IdentityKey == common.MediaPlayerToggleIdentity {
+		result := m.buildToggleCommandResult()
+		return &result, nil
+	}
+	title := strings.TrimSpace(request.Data["title"])
+	if title == "" {
+		return nil, fmt.Errorf("empty media title in restore data")
+	}
+	mediaInfo, err := m.retriever.GetCurrentMedia(ctx)
+	if err != nil || mediaInfo == nil {
+		return nil, fmt.Errorf("no active media")
+	}
+	if mediaInfo.Title != title {
+		return nil, fmt.Errorf("media is no longer playing: %s", title)
+	}
+	if artist := strings.TrimSpace(request.Data["artist"]); artist != "" && mediaInfo.Artist != artist {
+		return nil, fmt.Errorf("media is no longer playing: %s", title)
+	}
+	result := m.buildMediaResult(mediaInfo, false, "")
+	return &result, nil
 }

@@ -10,6 +10,8 @@ import (
 	"time"
 	"wox/util"
 	"wox/util/clipboard"
+	"wox/util/diagnostic"
+	"wox/util/sqlitememory"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -21,21 +23,22 @@ type ClipboardDB struct {
 
 // ClipboardRecord represents a clipboard history record in the database
 type ClipboardRecord struct {
-	ID         string
-	Type       string
-	Content    string // For text content or metadata
-	FilePath   string // For image files
-	FilePaths  []string
-	ImageHash  *string // For image deduplication hash, nullable
-	IconData   *string // For storing icon data (base64 or file path), nullable
-	Width      *int    // For image width, nullable
-	Height     *int    // For image height, nullable
-	FileSize   *int64  // For file size in bytes, nullable
-	Alias      *string // For user-defined alias, nullable
-	OCRText    *string // For local OCR text extracted from image records, nullable
-	Timestamp  int64
-	IsFavorite bool
-	CreatedAt  time.Time
+	ID           string
+	Type         string
+	Content      string // For text content or metadata
+	FilePath     string // For image files
+	SyncDataPath string // Relative synced DataFolder path for cloud-backed favorite images
+	FilePaths    []string
+	ImageHash    *string // For image deduplication hash, nullable
+	IconData     *string // For storing icon data (base64 or file path), nullable
+	Width        *int    // For image width, nullable
+	Height       *int    // For image height, nullable
+	FileSize     *int64  // For file size in bytes, nullable
+	Alias        *string // For user-defined alias, nullable
+	OCRText      *string // For local OCR text extracted from image records, nullable
+	Timestamp    int64
+	IsFavorite   bool
+	CreatedAt    time.Time
 }
 
 // NewClipboardDB creates a new clipboard database instance
@@ -72,7 +75,7 @@ func NewClipboardDB(ctx context.Context, pluginId string) (*ClipboardDB, error) 
 
 	for _, pragma := range pragmas {
 		if _, err := db.Exec(pragma); err != nil {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to execute pragma %s: %v", pragma, err))
+			util.GetLogger().Warn(ctx, fmt.Sprintf("failed to execute pragma %s: %s", pragma, diagnostic.ErrorKind(err)))
 		}
 	}
 
@@ -81,8 +84,9 @@ func NewClipboardDB(ctx context.Context, pluginId string) (*ClipboardDB, error) 
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize tables: %w", err)
 	}
+	sqlitememory.Register(db, "clipboard")
 
-	util.GetLogger().Info(ctx, fmt.Sprintf("clipboard database initialized at %s with DELETE journal mode enabled", dbPath))
+	util.GetLogger().Info(ctx, fmt.Sprintf("clipboard database initialized at %s with DELETE journal mode enabled", diagnostic.PathKind(dbPath)))
 	return clipboardDB, nil
 }
 
@@ -138,7 +142,7 @@ func (c *ClipboardDB) initTables(ctx context.Context) error {
 		// Ignore error if column already exists
 		if alterErr != nil && !strings.Contains(alterErr.Error(), "duplicate column name") {
 			// Log the error but don't fail initialization
-			util.GetLogger().Info(ctx, fmt.Sprintf("Failed to add column (likely already exists): %s", alterErr.Error()))
+			util.GetLogger().Info(ctx, fmt.Sprintf("Failed to add column (likely already exists): %s", diagnostic.ErrorKind(alterErr)))
 		}
 	}
 
@@ -146,7 +150,7 @@ func (c *ClipboardDB) initTables(ctx context.Context) error {
 	// existing databases gain ocr_text before SQLite validates the indexed
 	// column. Keeping it outside the CREATE TABLE block avoids startup failure.
 	if _, err := c.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ocr_text ON clipboard_history(ocr_text)`); err != nil {
-		util.GetLogger().Info(ctx, fmt.Sprintf("Failed to add OCR text index: %s", err.Error()))
+		util.GetLogger().Info(ctx, fmt.Sprintf("Failed to add OCR text index: %s", diagnostic.ErrorKind(err)))
 	}
 
 	return nil
@@ -445,6 +449,7 @@ func (c *ClipboardDB) GetStats(ctx context.Context) (map[string]int, error) {
 // Close closes the database connection
 func (c *ClipboardDB) Close() error {
 	if c.db != nil {
+		sqlitememory.Unregister(c.db)
 		return c.db.Close()
 	}
 	return nil

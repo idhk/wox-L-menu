@@ -1,56 +1,97 @@
 package launcher
 
 import (
-	"log"
+	"context"
+
+	"wox/plugin"
+	"wox/util"
+	"wox/util/diagnostic"
 )
 
 // reconcileSelectedPreview keeps stateful preview resources aligned with the selected render target.
-func (a *App) reconcileSelectedPreview() {
+func (a *previewController) reconcileSelectedPreview() {
 	if err := a.runOnUI("reconcile selected preview", a.reconcileSelectedPreviewOnUI); err != nil {
-		log.Printf("dispatch selected preview reconciliation: %v", err)
+		util.GetLogger().Warn(context.Background(), "dispatch selected preview reconciliation failed: "+diagnostic.ErrorKind(err))
 	}
 }
 
 // reconcileSelectedPreviewOnUI serializes resource transitions after native thread ownership is established.
-func (a *App) reconcileSelectedPreviewOnUI() {
+func (a *previewController) reconcileSelectedPreviewOnUI() {
+	a.reconcilePreviewVisibility()
 	result, preview, visible := a.selectedPreviewForLifecycle()
+	if a.reconcileShell != nil {
+		if visible && preview.PreviewType == plugin.WoxPreviewTypeShell {
+			a.reconcileShell(result)
+		} else {
+			a.reconcileShell(queryResult{})
+		}
+	}
+	if a.window() != nil {
+		key, html := a.inlineWebViewScriptTarget(preview, visible)
+		a.window().RetainWebViewScriptTarget(key, html)
+	}
+
 	if !visible {
+		a.releasePinnedPreviewImage()
+		a.filePreview.cancelScheduledFilePreview()
 		hideWebView := a.deactivatePreviewTypes("")
 		if hideWebView {
-			a.hideWebView()
+			a.webView.hideWebView()
 		}
 		return
 	}
-	a.prepareRemotePreview(preview)
-	preview = a.resolvePreview(preview)
-	fileWebViewData := ""
+	if a.resultList.resultsQueryID != a.querySession.query.QueryID {
+		// Retained results still paint the old preview. Leave it in place
+		// without starting obsolete work during the query transition.
+		return
+	}
+	a.remotePreview.prepareRemotePreview(preview)
+	preview = a.remotePreview.resolvePreview(preview)
+	if a.woxView != nil && (preview.PreviewType != "woxview" || a.woxViewKey != result.QueryID+"\x00"+result.ID+"\x00woxview" || a.woxViewID != preview.WoxViewID) {
+		a.clearWoxViewPreview()
+	}
+	// Release the old image even when the next surface bypasses buildPreviewBody.
+	var imageSource woxImage
+	if preview.PreviewType == "image" {
+		imageSource, _ = parsePreviewImage(preview.PreviewData)
+	}
+	var media filePreviewContent
 	nativeFilePath := ""
 	nativeFileAutoLoad := false
 	if preview.PreviewType == "file" {
-		a.prepareFilePreview(preview.PreviewData)
-		filePreview := a.filePreviewFor(preview.PreviewData)
-		if filePreview.Kind == "webview" {
-			fileWebViewData = filePreview.WebViewData
+		a.filePreview.prepareFilePreview(preview.PreviewData)
+		filePreview := a.filePreview.filePreviewFor(preview.PreviewData)
+		if filePreview.Kind == filePreviewImage {
+			imageSource = filePreview.Image
 		}
-		if filePreview.Kind == "native_file" {
+		if filePreview.Kind == filePreviewMedia {
+			media = filePreview
+		}
+		if filePreview.Kind == filePreviewNative {
 			nativeFilePath = filePreview.NativeFilePath
 			nativeFileAutoLoad = filePreview.NativeFileAutoLoad
 		}
+	} else {
+		a.filePreview.cancelScheduledFilePreview()
+	}
+
+	if imageSource != a.pinnedPreview.source {
+		a.releasePinnedPreviewImage()
 	}
 
 	previewType := preview.PreviewType
-	if fileWebViewData != "" {
-		previewType = "webview"
+	if media.Path != "" {
+		previewType = "local_media"
 	}
 	if nativeFilePath != "" {
 		previewType = "native_file"
 	}
-	if nativeFilePath != "" && a.nativeFilePreviewTargetPath() != "" && a.nativeFilePreviewTargetPath() != nativeFilePath {
+	if nativeFilePath != "" && a.nativeFile.nativeFilePreviewTargetPath() != "" && a.nativeFile.nativeFilePreviewTargetPath() != nativeFilePath {
 		// The native preview is an external child window, so replacing its controller path is not enough to remove the old HWND.
-		a.deactivateNativeFilePreview()
+		a.nativeFile.deactivateNativeFilePreview()
 	}
 	hideWebView := a.deactivatePreviewTypes(previewType)
-	resetWebView := false
+	webViewURLChanged := false
 	switch preview.PreviewType {
 	case "query_requirement_settings":
 		if a.activateRequirementPreview(result, preview) != nil {
@@ -61,80 +102,141 @@ func (a *App) reconcileSelectedPreviewOnUI() {
 			a.deactivateTriggerConflictPreview()
 		}
 	case "chat":
-		if a.activateChatPreview(result, preview) != nil {
-			a.deactivateChatPreview()
+		if a.chat.activateChatPreview(result, preview) != nil {
+			a.chat.deactivateChatPreview()
 		}
-	case "terminal":
-		a.activateTerminalPreview(preview)
-	case "dictation_history":
-		a.reconcileDictationAudioPreview(preview)
 	case "webview":
-		resetWebView = a.activateWebViewPreview(preview.PreviewData)
+		webViewURLChanged = a.webView.activateWebViewPreview(preview.PreviewData)
 	}
-	if fileWebViewData != "" {
-		resetWebView = a.activateWebViewPreview(fileWebViewData)
+	if media.Path != "" {
+		a.filePreview.activateMedia(media)
 	}
 	if nativeFilePath != "" {
-		if nativeFileAutoLoad || a.nativeFilePreviewManualPath == nativeFilePath {
-			a.scheduleNativeFilePreview(nativeFilePath)
+		if nativeFileAutoLoad || a.nativeFile.nativeFilePreviewManualPath == nativeFilePath {
+			a.nativeFile.scheduleNativeFilePreview(nativeFilePath)
 		}
 	}
-	if resetWebView {
-		a.resetWebView()
-	} else if hideWebView {
-		a.hideWebView()
+	if webViewURLChanged || hideWebView {
+		// Detach before switching URLs: native Hide releases ephemeral pages but
+		// preserves sessions explicitly configured to run in the background.
+		a.webView.hideWebView()
 	}
 }
 
-// selectedPreviewForLifecycle excludes stale query results and layouts that do not render a preview.
-func (a *App) selectedPreviewForLifecycle() (queryResult, queryPreview, bool) {
-	if a.destroyed.Load() || !a.visible || a.resultsQueryID == "" || a.resultsQueryID != a.query.QueryID || a.selected < 0 || a.selected >= len(a.results) {
+// selectedPreviewForLifecycle retains an already active native media session or WebView during the result grace period.
+func (a *previewController) selectedPreviewForLifecycle() (queryResult, queryPreview, bool) {
+	if a.isDestroyed() || !a.visible() {
 		return queryResult{}, queryPreview{}, false
 	}
-	result := a.results[a.selected]
+	if result, ok := a.pluginPreview.result(); ok {
+		return result, result.Preview, launcherPreviewVisible(a.selectedPreviewLayout(), result.Preview)
+	}
+	if a.resultList.resultsQueryID == "" || a.resultList.selected < 0 || a.resultList.selected >= len(a.resultList.results) {
+		return queryResult{}, queryPreview{}, false
+	}
+	result := a.resultList.results[a.resultList.selected]
 	preview := result.Preview
-	if !launcherPreviewVisible(a.layout, preview) {
+	if !launcherPreviewVisible(a.selectedPreviewLayout(), preview) {
 		return queryResult{}, queryPreview{}, false
 	}
-	ratio := float32(0.4)
-	if a.layout.ResultPreviewWidthRatio != nil && *a.layout.ResultPreviewWidthRatio >= 0 && *a.layout.ResultPreviewWidthRatio <= 1 {
-		ratio = float32(*a.layout.ResultPreviewWidthRatio)
-	}
-	if a.chatFullscreen || a.terminalFullscreen {
-		ratio = 0
-	}
-	if ratio >= 1 {
-		return queryResult{}, queryPreview{}, false
+	if a.resultList.resultsQueryID != a.querySession.query.QueryID {
+		if a.querySession.queryTransitionTimer == nil {
+			return queryResult{}, queryPreview{}, false
+		}
+		retained := a.remotePreview.resolvePreview(preview)
+		if retained.PreviewType == plugin.WoxPreviewTypeShell {
+			return result, preview, true
+		}
+		if retained.PreviewType == "file" {
+			active := a.filePreview.media
+			return result, preview, active != nil && active.path == retained.PreviewData
+		}
+		if a.webView.webViewPreviewData == "" || a.webView.webViewPreviewError != "" {
+			return queryResult{}, queryPreview{}, false
+		}
+		if retained.PreviewType != "webview" || retained.PreviewData != a.webView.webViewPreviewData {
+			return queryResult{}, queryPreview{}, false
+		}
 	}
 	return result, preview, true
 }
 
 // deactivatePreviewTypes releases every stateful preview except the selected type.
-func (a *App) deactivatePreviewTypes(keep string) bool {
+func (a *previewController) deactivatePreviewTypes(keep string) bool {
+	if keep != "woxview" && a.woxView != nil {
+		a.clearWoxViewPreview()
+	}
 	if keep != "query_requirement_settings" {
 		a.deactivateRequirementForm()
 	}
 	if keep != "trigger_keyword_conflict" {
 		a.deactivateTriggerConflictPreview()
 	}
-	if keep != "chat" {
-		a.deactivateChatPreview()
+	if !a.keepChatPreview(keep) {
+		a.chat.deactivateChatPreview()
 	}
-	if keep != "terminal" {
-		a.deactivateTerminalPreview()
-	}
-	if keep != "dictation_history" {
-		a.deactivateDictationAudio()
-	}
-	if keep != "webview" {
-		hideWebView := a.deactivateWebViewPreview()
-		if keep != "native_file" {
-			a.deactivateNativeFilePreview()
-		}
-		return hideWebView
+	if keep != "local_media" {
+		a.filePreview.releaseMedia()
 	}
 	if keep != "native_file" {
-		a.deactivateNativeFilePreview()
+		a.nativeFile.deactivateNativeFilePreview()
 	}
-	return false
+	return keep != "webview" && a.webView.deactivateWebViewPreview()
+}
+
+// clearWoxViewPreview revokes queued events before another result is displayed.
+func (a *previewController) clearWoxViewPreview() {
+	if a.woxViewShown && a.woxViewID != "" {
+		a.enqueueWoxViewLifecycle(a.woxViewResult, a.woxViewID, plugin.WoxViewPreviewEventHide, nil)
+	}
+	if a.woxView != nil {
+		a.woxView.CancelPending()
+	}
+	if a.woxViewCancel != nil {
+		a.woxViewCancel()
+	}
+	if a.woxViewEvents != nil {
+		a.woxViewEvents.Close()
+	}
+	a.woxView, a.woxViewKey, a.woxViewData, a.woxViewID, a.woxViewCancel, a.woxViewEvents = nil, "", "", "", nil, nil
+	a.woxViewResult = queryResult{}
+	a.woxViewShown = false
+	a.woxViewReady = nil
+}
+
+// keepChatPreview retains the chat surface when the selected preview is still an
+// unresolved remote wrapper. Chat JSON is often large enough to be deferred, and
+// tearing the surface down would drop fullscreen before the payload loads.
+func (a *previewController) keepChatPreview(keep string) bool {
+	if keep == "chat" {
+		return true
+	}
+	return keep == "remote" && (a.resultList.layout.ChatMode || a.chat.chatFullscreen)
+}
+
+// inlineWebViewScriptTarget resolves core's remote preview envelope before checking
+// document identity. Treating that envelope as a different page reloads the initial
+// HTML on every ordinary result update and discards accepted scripts.
+func (a *previewController) inlineWebViewScriptTarget(preview queryPreview, visible bool) (string, string) {
+	if !visible || a.resultList.resultsQueryID != a.querySession.query.QueryID {
+		return "", ""
+	}
+	preview = a.remotePreview.resolvePreview(preview)
+	if preview.PreviewType == "webview" {
+		if data, err := decodeWebViewPreview(preview.PreviewData); err == nil && data.URL == "" && data.HTML != "" {
+			return a.webView.webViewDocumentKey(), data.HTML
+		}
+	}
+	return "", ""
+}
+
+// hasInlinePreviewToRestore asks plugins for a fresh snapshot after reopening.
+// Script updates deliberately do not replace the cached HTML, and the task may
+// have finished while hidden, so no later heartbeat is guaranteed to repair it.
+func (a *previewController) hasInlinePreviewToRestore() bool {
+	if a.resultList.selected < 0 || a.resultList.selected >= len(a.resultList.results) {
+		return false
+	}
+	key, _ := a.inlineWebViewScriptTarget(a.resultList.results[a.resultList.selected].Preview, true)
+	return key != ""
 }

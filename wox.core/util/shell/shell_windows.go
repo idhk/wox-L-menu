@@ -52,6 +52,7 @@ type shellExecuteInfo struct {
 }
 
 type shellExecuteRequest struct {
+	Owner          uintptr
 	File           string
 	Verb           string
 	Parameters     string
@@ -60,8 +61,14 @@ type shellExecuteRequest struct {
 	NoCloseProcess bool
 }
 
-func Open(path string) error {
+func openSystem(path string) error {
 	return executeShellVerb(path, "open")
+}
+
+// OpenWithOwner associates shell error UI and activation with a caller-supplied HWND.
+func OpenWithOwner(path string, owner uintptr) error {
+	_, err := shellExecute(shellExecuteRequest{Owner: owner, File: path, Verb: "open", Show: shellExecuteShowNormal})
+	return err
 }
 
 // OpenAsAdministrator launches an application through the Windows runas verb.
@@ -95,16 +102,25 @@ func RunElevated(file string, parameters string, directory string) (WaitFunc, er
 
 // executeShellVerb keeps normal and elevated launches on the same ShellExecute path.
 func executeShellVerb(path string, verb string) error {
-	_, err := shellExecute(shellExecuteRequest{
+	req := shellExecuteRequest{
 		File: path,
 		Verb: verb,
 		Show: shellExecuteShowNormal,
-	})
+	}
+	if resolved, ok := shortcutLaunchRequest(path, verb); ok {
+		req = resolved
+	}
+	// Fall back only before launching: retrying after an error could launch twice or repeat a cancelled UAC prompt.
+	_, err := shellExecute(req)
 	return err
 }
 
 // shellExecute invokes ShellExecuteExW and optionally returns a wait callback.
 func shellExecute(req shellExecuteRequest) (WaitFunc, error) {
+	if isControlPanelTaskParsingName(req.File) {
+		return nil, executeControlPanelTask(req)
+	}
+
 	operationPtr, err := windows.UTF16PtrFromString(req.Verb)
 	if err != nil {
 		return nil, fmt.Errorf("encode ShellExecute verb: %w", err)
@@ -136,6 +152,7 @@ func shellExecute(req shellExecuteRequest) (WaitFunc, error) {
 		cbSize: uint32(unsafe.Sizeof(shellExecuteInfo{})),
 		// Keep the direct Shell path handling but let Windows finish DDE/delegate launch work asynchronously.
 		fMask:        mask,
+		hwnd:         req.Owner,
 		lpVerb:       operationPtr,
 		lpFile:       pathPtr,
 		lpParameters: parameterPtr,
@@ -190,9 +207,10 @@ func utf16PtrOrNil(value string) (*uint16, error) {
 }
 
 // shellExecuteMask routes namespace objects through their context-menu handlers so registered verbs are available.
+// Control Panel parsing names start with ::{CLSID} and need the same ID-list invoke path as shell: URLs.
 func shellExecuteMask(path string) uint32 {
 	mask := uint32(seeMaskAsyncOK)
-	if strings.HasPrefix(strings.ToLower(path), "shell:") {
+	if strings.HasPrefix(strings.ToLower(path), "shell:") || strings.HasPrefix(path, "::") {
 		mask |= seeMaskInvokeIDList
 	}
 	return mask
@@ -204,8 +222,8 @@ func Run(name string, arg ...string) (*exec.Cmd, error) {
 
 func RunWithEnv(name string, envs []string, arg ...string) (*exec.Cmd, error) {
 	cmd := BuildCommand(name, envs, arg...)
-	cmd.Stdout = util.GetLogger().GetWriter()
-	cmd.Stderr = util.GetLogger().GetWriter()
+	cmd.Stdout = util.GetLogger().ExternalOutputWriter()
+	cmd.Stderr = util.GetLogger().ExternalOutputWriter()
 	cmd.Dir = getWorkingDirectory(name)
 	cmdErr := cmd.Start()
 	if cmdErr != nil {
@@ -220,7 +238,7 @@ func RunOutput(name string, arg ...string) ([]byte, error) {
 	return cmd.Output()
 }
 
-func OpenFileInFolder(path string) error {
+func revealSystem(path string) error {
 	if _, err := os.Stat(path); err != nil {
 		return err
 	}
@@ -291,7 +309,11 @@ func createShellItemIDList(path string) (uintptr, error) {
 	return itemIDList, nil
 }
 
-// HideWindowCmd sets the SysProcAttr to hide the console window on Windows
+// HideWindowCmd configures a Windows command to run without allocating or showing a console window.
 func HideWindowCmd(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }

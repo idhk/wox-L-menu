@@ -11,11 +11,14 @@ import (
 	"image"
 	"image/png"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"wox/util"
+	"wox/util/gnomeshell"
 )
 
 const (
@@ -23,6 +26,8 @@ const (
 	portalMimeTextPlain             = "text/plain"
 	portalMimeURIList               = "text/uri-list"
 	portalMimePNG                   = "image/png"
+	linuxSensitiveMimeType          = "x-kde-passwordManagerHint"
+	linuxSensitiveFingerprint       = "sensitive"
 	linuxClipboardNoDataLogInterval = 30 * time.Second
 	dataControlCacheDuration        = 100 * time.Millisecond
 )
@@ -34,11 +39,12 @@ type linuxClipboard interface {
 	readContentType() Type
 	readText() (string, error)
 	readFilePaths() ([]string, error)
-	readImage() (image.Image, error)
+	readImageSnapshot() (*ImageSnapshot, error)
 	writeText(text string) error
 	writeFilePaths(paths []string) error
 	writeImageBytes(pngData []byte) error
 	isChanged() bool
+	isSensitive() bool
 	watchSnapshot() string
 }
 
@@ -67,13 +73,13 @@ func selectLinuxClipboard() linuxClipboard {
 	return selectLinuxClipboardFor(
 		util.IsLinuxWaylandSession(),
 		util.IsKDEDesktopSession(),
-		util.IsGnomeDesktopSession(),
+		util.IsGnomeDesktopSession() || gnomeshell.Present(),
 		util.IsHyprlandSession(),
 	)
 }
 
-// selectLinuxClipboardFor picks a backend from session facts. GNOME/KDE Wayland
-// keep the portal path; every X11 desktop uses the X11 backend.
+// selectLinuxClipboardFor picks a backend from session facts without probing
+// protocols or requesting desktop permissions. Every X11 desktop uses X11.
 func selectLinuxClipboardFor(wayland, kde, gnome, hyprland bool) linuxClipboard {
 	if wayland {
 		if kde {
@@ -102,16 +108,77 @@ func readFilePaths() ([]string, error) {
 	return linuxClipboardBackend().readFilePaths()
 }
 
-func readImage() (image.Image, error) {
-	return linuxClipboardBackend().readImage()
+func readImageSnapshot() (*ImageSnapshot, error) {
+	return linuxClipboardBackend().readImageSnapshot()
+}
+
+func readWatchImageSnapshot() (*ImageSnapshot, error) {
+	return readImageSnapshot()
+}
+
+// Linux has no OS-level clipboard sequence counter (expectedSeq == 0), so conditional
+// writers delegate directly to the unconditional platform writers.
+func writeTextDataIfSequence(text string, _ uint64) error {
+	return writeTextData(text)
+}
+
+func writeFilePathsIfSequence(filePaths []string, _ uint64) error {
+	return writeFilePaths(filePaths)
+}
+
+func writeImageDataIfSequence(img image.Image, _ uint64) error {
+	return writeImageData(img)
+}
+
+func writeImageBytesIfSequence(pngData []byte, dibData []byte, _ uint64) error {
+	return writeImageBytes(pngData, dibData)
+}
+
+func writeAnimatedGIFFileIfSequence(filePath string, _ uint64) error {
+	return writeAnimatedGIFFile(filePath)
 }
 
 func writeTextData(text string) error {
-	return linuxClipboardBackend().writeText(text)
+	if err := linuxClipboardBackend().writeText(text); err != nil {
+		return err
+	}
+	invalidateDataControlCache()
+	return nil
 }
 
 func writeFilePaths(filePaths []string) error {
-	return linuxClipboardBackend().writeFilePaths(filePaths)
+	if err := linuxClipboardBackend().writeFilePaths(filePaths); err != nil {
+		return err
+	}
+	invalidateDataControlCache()
+	return nil
+}
+
+// A focused image writer transfers ownership through the active UI window.
+type focusedImageWriter interface {
+	writeFocusedImageFile(path string) error
+}
+
+// ImageWriteRequiresFocus follows the selected backend, including X11 sessions on Wayland-capable desktops.
+func ImageWriteRequiresFocus() bool {
+	_, focused := linuxClipboardBackend().(focusedImageWriter)
+	return focused
+}
+
+// writePNGFile gives window-owned backends the existing file and byte transports the original PNG.
+func writePNGFile(path string, _ []byte) error {
+	if writer, ok := linuxClipboardBackend().(focusedImageWriter); ok {
+		if err := writer.writeFocusedImageFile(path); err != nil {
+			return err
+		}
+		invalidateDataControlCache()
+		return nil
+	}
+	payload, err := loadEncodedPNG(path)
+	if err != nil {
+		return err
+	}
+	return writeImageBytes(payload.png, nil)
 }
 
 func writeImageData(img image.Image) error {
@@ -129,19 +196,90 @@ func writeImageBytes(pngData []byte, dibData []byte) error {
 	if len(pngData) == 0 {
 		return errors.New("clipboard: PNG data is empty")
 	}
-	return linuxClipboardBackend().writeImageBytes(pngData)
+	if err := linuxClipboardBackend().writeImageBytes(pngData); err != nil {
+		return err
+	}
+	invalidateDataControlCache()
+	return nil
+}
+
+func writeAnimatedGIFFile(filePath string) error {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return errors.New("clipboard: gif file path is empty")
+	}
+
+	gifData, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("clipboard: read gif file: %w", err)
+	}
+	if !isGIFBytes(gifData) {
+		return errors.New("clipboard: file is not a GIF")
+	}
+
+	if bin, lookErr := exec.LookPath("wl-copy"); lookErr == nil {
+		cmd := exec.Command(bin, "--type", "image/gif", "--")
+		cmd.Stdin = bytes.NewReader(gifData)
+		if runErr := cmd.Run(); runErr == nil {
+			invalidateDataControlCache()
+			return nil
+		}
+	}
+
+	if bin, lookErr := exec.LookPath("xclip"); lookErr == nil {
+		cmd := exec.Command(bin, "-selection", "clipboard", "-t", "image/gif", "-i", filePath)
+		if runErr := cmd.Run(); runErr == nil {
+			invalidateDataControlCache()
+			return nil
+		}
+	}
+
+	return writeFilePaths([]string{filePath})
+}
+
+// invalidateDataControlCache prevents a successful local write from being hidden by an earlier snapshot.
+func invalidateDataControlCache() {
+	dataControlMu.Lock()
+	linuxDataControl.capturedAt = time.Time{}
+	dataControlMu.Unlock()
 }
 
 func isClipboardChanged() bool {
 	return linuxClipboardBackend().isChanged()
 }
 
+func isClipboardSensitive() bool {
+	return linuxClipboardBackend().isSensitive()
+}
+
+func isLinuxSensitiveMimeTypes(mimeTypes []string) bool {
+	return portalMimeTypesContain(mimeTypes, linuxSensitiveMimeType)
+}
+
+func readClipboardSequenceNumber() uint64 {
+	return 0
+}
+
+func platformRevisionSupported() bool {
+	return linuxClipboardBackend() != nil
+}
+
 func buildWatchSnapshot() string {
 	return linuxClipboardBackend().watchSnapshot()
 }
 
+func checkPlatformAfterWake() {
+	if wakeable, ok := linuxClipboardBackend().(interface{ checkAfterWake() }); ok {
+		wakeable.checkAfterWake()
+	}
+}
+
+func defaultIgnoredApplications() []DefaultIgnoredApp {
+	return nil
+}
+
 func dataControlReadContentType() Type {
-	selection, err := readDataControlSelectionLocked(false)
+	selection, err := readDataControlSelectionLocked(true, false)
 	if err != nil {
 		return ""
 	}
@@ -149,7 +287,7 @@ func dataControlReadContentType() Type {
 }
 
 func dataControlReadText() (string, error) {
-	selection, err := readDataControlSelectionLocked(false)
+	selection, err := readDataControlSelectionLocked(true, false)
 	if err != nil {
 		return "", err
 	}
@@ -164,7 +302,7 @@ func dataControlReadText() (string, error) {
 }
 
 func dataControlReadFilePaths() ([]string, error) {
-	selection, err := readDataControlSelectionLocked(false)
+	selection, err := readDataControlSelectionLocked(true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -178,28 +316,28 @@ func dataControlReadFilePaths() ([]string, error) {
 	return paths, nil
 }
 
-func dataControlReadImage() (image.Image, error) {
-	selection, err := readDataControlSelectionLocked(false)
+func dataControlReadImageSnapshot() (*ImageSnapshot, error) {
+	selection, err := readDataControlSelectionLocked(true, false)
 	if err != nil {
 		return nil, err
 	}
 	if dataControlSelectionContentType(selection) != ClipboardTypeImage {
 		return nil, noDataErr
 	}
-	img, decodeErr := png.Decode(bytes.NewReader(selection.data))
-	if decodeErr != nil {
-		return nil, fmt.Errorf("clipboard: failed to decode data-control PNG: %w", decodeErr)
-	}
-	return img, nil
+	return encodedImageSnapshot(selection.data)
 }
 
 func dataControlIsChanged() bool {
-	selection, err := readDataControlSelectionLocked(true)
+	skipSensitive := IsIgnoreSensitiveContentEnabled()
+	selection, err := readDataControlSelectionLocked(true, skipSensitive)
 	if err != nil {
 		logLinuxDataControlNoDataLocked(err)
 		return false
 	}
-	fingerprint := selection.mimeType + ":" + hashLinuxClipboardBytes(selection.data)
+	fingerprint := linuxSensitiveFingerprint
+	if !(skipSensitive && selection.sensitive) {
+		fingerprint = selection.mimeType + ":" + hashLinuxClipboardBytes(selection.data)
+	}
 	dataControlMu.Lock()
 	defer dataControlMu.Unlock()
 	if fingerprint == linuxDataControl.fingerprint {
@@ -210,13 +348,21 @@ func dataControlIsChanged() bool {
 		linuxDataControl.activeLog = true
 		util.GetLogger().Info(util.NewTraceContext(), "clipboard: Linux ext-data-control-v1 backend active")
 	}
-	return dataControlSelectionContentType(selection) != ""
+	return (skipSensitive && selection.sensitive) || dataControlSelectionContentType(selection) != ""
+}
+
+func dataControlIsSensitive() bool {
+	sensitive, err := isDataControlSelectionSensitive()
+	return err == nil && sensitive
 }
 
 func dataControlWatchSnapshot() string {
-	selection, err := readDataControlSelectionLocked(false)
+	selection, err := readDataControlSelectionLocked(false, true)
 	if err != nil {
 		return fmt.Sprintf("backend=ext-data-control-v1 error=%s", err.Error())
+	}
+	if selection.sensitive {
+		return "backend=ext-data-control-v1 sensitive=true"
 	}
 	return fmt.Sprintf(
 		"backend=ext-data-control-v1 type=%s mime=%s bytes=%d",
@@ -226,20 +372,25 @@ func dataControlWatchSnapshot() string {
 	)
 }
 
-// readDataControlSelectionLocked caches one short-lived snapshot so Read can inspect
-// its type and payload without opening two independent Wayland selections.
-func readDataControlSelectionLocked(force bool) (dataControlSelection, error) {
+// readDataControlSelectionLocked only reuses snapshots for diagnostics. Clipboard
+// reads must refresh because another process can change the selection at any time.
+func readDataControlSelectionLocked(force bool, skipSensitive bool) (dataControlSelection, error) {
 	dataControlMu.Lock()
 	defer dataControlMu.Unlock()
 
 	if !force && !linuxDataControl.capturedAt.IsZero() && time.Since(linuxDataControl.capturedAt) < dataControlCacheDuration {
-		if linuxDataControl.latest.mimeType == "" {
+		if linuxDataControl.latest.sensitive {
+			if skipSensitive {
+				return dataControlSelection{sensitive: true}, nil
+			}
+		} else if linuxDataControl.latest.mimeType == "" {
 			return dataControlSelection{}, noDataErr
+		} else {
+			return linuxDataControl.latest, nil
 		}
-		return linuxDataControl.latest, nil
 	}
 
-	selection, err := readDataControlSelection()
+	selection, err := readDataControlSelectionSkipSensitive(skipSensitive)
 	linuxDataControl.capturedAt = time.Now()
 	if err != nil {
 		linuxDataControl.latest = dataControlSelection{}
@@ -358,4 +509,12 @@ func buildPortalURIListPayload(filePaths []string) ([]byte, error) {
 func hashLinuxClipboardBytes(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// Backends with revision-bound transfers can guard the complete history read.
+func readPlatformHistory() (Data, error) {
+	if reader, ok := linuxClipboardBackend().(interface{ readHistory() (Data, error) }); ok {
+		return reader.readHistory()
+	}
+	return readClipboardData(true)
 }

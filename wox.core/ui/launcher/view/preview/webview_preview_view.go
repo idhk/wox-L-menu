@@ -2,6 +2,7 @@ package preview
 
 import (
 	woxcomponent "wox/ui/launcher/component"
+	"wox/ui/previewcontent"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
@@ -9,41 +10,24 @@ import (
 // WebViewPreviewFocusKey identifies the native browser as a Host focus owner.
 const WebViewPreviewFocusKey woxwidget.Key = "webview-preview-focus"
 
-// WebViewPreviewCornerRadius keeps the inset native surface concentric with the preview shell.
-const WebViewPreviewCornerRadius = previewSurfaceRadius - previewSurfaceBorderWidth
-
 // WebViewPreviewProps contains the native surface placement callback.
 type WebViewPreviewProps struct {
-	Width     float32
-	Height    float32
-	Theme     woxcomponent.Theme
-	OnBounds  func(woxui.Rect)
-	OnPointer func(woxui.PointerEvent) bool
-	OnEscape  func()
+	Width        float32
+	Height       float32
+	CornerRadius float32
+	Theme        woxcomponent.Theme
+	OnBounds     func(woxui.Rect)
+	OnPointer    func(woxui.PointerEvent) bool
+	OnEscape     func()
 }
 
 // WebViewPreview paints the portable backdrop and reports native content bounds.
 func WebViewPreview(props WebViewPreviewProps) woxwidget.Widget {
-	return woxwidget.Focusable{
-		Key: WebViewPreviewFocusKey, SkipTraversal: true,
-		OnKey: func(event woxui.KeyEvent) bool {
-			if !event.Down || event.Repeat || event.Composing || event.Modifiers != 0 || event.Key != woxui.KeyEscape {
-				return false
-			}
-			if props.OnEscape == nil {
-				return false
-			}
-			props.OnEscape()
-			return true
-		},
-		Child: woxwidget.Gesture{ID: "webview-preview-input", OnPointer: props.OnPointer, Child: woxwidget.Painter{Width: props.Width, Height: props.Height, Paint: func(displayList *woxui.DisplayList, bounds woxui.Rect) {
-			displayList.FillRoundedRect(bounds, WebViewPreviewCornerRadius, props.Theme.QueryBackground)
-			displayList.BeginEmbeddedSurfaceOverlay(bounds)
-			if props.OnBounds != nil && bounds.Width > 0 && bounds.Height > 0 {
-				props.OnBounds(bounds)
-			}
-		}}},
-	}
+	return previewcontent.WebViewSurface(previewcontent.WebViewSurfaceProps{
+		Key: WebViewPreviewFocusKey, Width: props.Width, Height: props.Height,
+		CornerRadius: props.CornerRadius, Background: props.Theme.QueryBackground,
+		OnBounds: props.OnBounds, OnPointer: props.OnPointer, OnEscape: props.OnEscape,
+	})
 }
 
 // WebViewPreviewMessage builds a portable WebView error or unavailable-state surface.

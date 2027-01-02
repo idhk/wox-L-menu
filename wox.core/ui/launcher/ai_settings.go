@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"slices"
+	"sort"
 	"strings"
 	"time"
+	"wox/common"
+	"wox/util/diagnostic"
 
+	woxcomponent "wox/ui/launcher/component"
 	launcherview "wox/ui/launcher/view"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -21,29 +25,55 @@ type aiProviderInfo struct {
 }
 
 // buildAISettingsPage converts core-backed table values into the pure settings view.
-func (a *App) buildAISettingsPage(snapshot settingsSnapshot, width, height, imageScale float32) woxwidget.Widget {
+func (c *aiSettingsController) buildAISettingsPage(snapshot settingsSnapshot, width, height, imageScale float32) woxwidget.Widget {
 	aiForm := snapshot.ai.Form
 	props := launcherview.AISettingsProps{
-		Width: width, Height: height, Theme: snapshot.palette.componentTheme(), Available: aiForm != nil,
-		Title: a.translate("i18n:ui_ai"), Description: a.translate("i18n:ui_ai_description"),
+		Width: width, Height: height, Theme: snapshot.palette,
+		Title: c.language.translate("i18n:ui_ai"), Description: c.language.translate("i18n:ui_ai_description"),
 	}
 	if aiForm == nil {
+		props.Error = c.language.translate("i18n:ui_ai_unavailable")
 		return launcherview.AISettingsView(props)
 	}
 	props.Selected = -1
 	if aiForm.active {
 		props.Selected = aiForm.focused
 	}
-	callbacks := formFieldCallbacks{idPrefix: "ai-settings", imageScale: imageScale, focus: a.selectAISettingsTable, openTable: a.openAISettingsTable}
+	callbacks := formFieldCallbacks{idPrefix: "ai-settings", imageScale: imageScale, focus: c.selectAISettingsTable, openTable: c.openAISettingsTable}
 	contentWidth := launcherview.SettingsPageContentWidth(width)
 	props.Tables = make([]launcherview.AISettingsTable, 0, len(aiForm.definitions))
 	for index, definition := range aiForm.definitions {
-		field := a.formTableFieldProps(*aiForm, callbacks, snapshot.palette, index, definition, contentWidth, 0)
-		field.OnAdd = func() { a.addAISettingsTableRow(index) }
-		if definition.Value.Key == "AISkills" {
+		field := c.formTables.formTableFieldProps(*aiForm, callbacks, snapshot.palette, index, definition, contentWidth, 0)
+		field.OperationLabel = c.language.translate("i18n:ui_actions")
+		prepareAISettingsTable(&field)
+		switch definition.Value.Key {
+		case "AIProviders":
+			field.Columns[0].Label = c.language.translate("i18n:ui_ai_model_selector_name")
+			field.OnAdd = func() { c.addAISettingsTableRow(index) }
+			c.addAIProviderTestActions(&field, aiForm.values[definition.Value.Key], snapshot.ai.ProviderTests, imageScale)
+		case "AIBuiltinTools":
+			field.ReadOnly = true
+			field.OnAdd = nil
+			c.addAIBuiltinToolSwitches(&field, aiForm.values[definition.Value.Key])
+		case "AIMCPServers":
+			if len(field.Rows) == 0 && !field.Invalid {
+				field.Description = c.language.translate("i18n:ui_ai_mcp_empty")
+			}
+			field.OnAdd = func() { c.addAISettingsTableRow(index) }
+			field.SecondaryLabel = c.language.translate("i18n:ui_ai_mcp_import_json")
+			mcpIconColor := snapshot.palette.Text
+			field.SecondaryIcon = c.imageForTint(settingControlIconSource("code"), &mcpIconColor, physicalImageSize(15, imageScale))
+			field.OnSecondary = c.formTables.openAIMCPJSONImport
+		case "AISkills":
+			if len(field.Rows) > 0 {
+				field.Description = ""
+			}
+			field.OnAdd = func() { c.addAISettingsTableRow(index) }
 			field.HideEditAction = true
 			field.HideCloneAction = true
-			a.addAISkillTableActions(&field, aiForm.values[definition.Value.Key], imageScale)
+			c.addAISkillTableActions(&field, aiForm.values[definition.Value.Key], imageScale)
+		default:
+			field.OnAdd = func() { c.addAISettingsTableRow(index) }
 		}
 		props.Tables = append(props.Tables, launcherview.AISettingsTable{
 			Index: index, Field: field, Highlighted: snapshot.highlight == "built-in:"+definition.Value.Key,
@@ -55,14 +85,136 @@ func (a *App) buildAISettingsPage(snapshot settingsSnapshot, width, height, imag
 	return launcherview.AISettingsView(props)
 }
 
-// addAISkillTableActions adds Flutter's folder action after the standard delete action.
-func (a *App) addAISkillTableActions(field *launcherview.FormTableFieldProps, value string, imageScale float32) {
+// prepareAISettingsTable adjusts only display columns. Editor definitions and source row indices stay intact.
+func prepareAISettingsTable(field *launcherview.FormTableFieldProps) {
+	// Walk backwards so removing a display column keeps the remaining cell indices valid.
+	for i := len(field.Columns) - 1; i >= 0; i-- {
+		column := &field.Columns[i]
+		switch column.Key {
+		case "Host", "Description":
+			column.Secondary = true
+			for j := range field.Rows {
+				cell := &field.Rows[j].Cells[i]
+				// Keep the full description for the tooltip when the single-line label clips.
+				if cell.SearchText != "" {
+					cell.Text = strings.Join(strings.Fields(cell.SearchText), " ")
+				}
+			}
+			continue
+		case "Enabled":
+			column.Centered = true
+			column.Width = field.Theme.Scaled(column.Width)
+			continue
+		case "Alias":
+			// Keep the alias column only when it distinguishes configured providers.
+			if slices.ContainsFunc(field.Rows, func(row launcherview.FormTableRow) bool { return row.Cells[i].Text != "" }) {
+				continue
+			}
+		case "Source":
+			for j := range field.Rows {
+				row := &field.Rows[j]
+				name := &row.Cells[0]
+				name.Tag = row.Cells[i].Text
+				if name.SearchText != "" {
+					name.Text = name.SearchText
+				}
+				row.HideDeleteAction = row.ReadOnly
+			}
+		default:
+			continue
+		}
+		field.Columns = slices.Delete(field.Columns, i, i+1)
+		for j := range field.Rows {
+			row := &field.Rows[j]
+			row.Cells = slices.Delete(row.Cells, i, i+1)
+		}
+	}
+}
+
+// addAIBuiltinToolSwitches replaces the Enabled column with an inline switch.
+func (c *aiSettingsController) addAIBuiltinToolSwitches(field *launcherview.FormTableFieldProps, value string) {
 	rows, err := decodeFormTableRows(value)
 	if err != nil {
 		return
 	}
-	iconTint := field.Theme.ResultSubtitle
-	folderIcon := a.imageForTint(settingControlIconSource("folder-open"), &iconTint, physicalImageSize(16, imageScale))
+	enabledColumn := slices.IndexFunc(field.Columns, func(column launcherview.FormTableColumn) bool { return column.Key == "Enabled" })
+	if enabledColumn < 0 {
+		return
+	}
+	for viewIndex := range field.Rows {
+		sourceIndex := field.Rows[viewIndex].Index
+		if sourceIndex < 0 || sourceIndex >= len(rows) || enabledColumn >= len(field.Rows[viewIndex].Cells) {
+			continue
+		}
+		name := strings.TrimSpace(fmt.Sprint(rows[sourceIndex]["Name"]))
+		if name == "" {
+			continue
+		}
+		enabled, _ := rows[sourceIndex]["Enabled"].(bool)
+		toolName := name
+		field.Rows[viewIndex].Cells[enabledColumn] = launcherview.FormTableCell{Child: woxcomponent.WoxSwitch(woxcomponent.SwitchProps{
+			ID: fmt.Sprintf("ai-builtin-tool-%s", toolName), Label: toolName, Value: enabled, Theme: field.Theme,
+			OnChange: func(next bool) { c.setAIBuiltinToolEnabled(toolName, next) },
+		})}
+	}
+}
+
+// setAIBuiltinToolEnabled persists the disable list without opening the table editor.
+func (c *aiSettingsController) setAIBuiltinToolEnabled(name string, enabled bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	disabled := append([]string(nil), c.generalSettings().Snapshot().Data.AIDisabledBuiltinTools...)
+	next := make([]string, 0, len(disabled)+1)
+	seen := map[string]bool{}
+	for _, current := range disabled {
+		current = strings.TrimSpace(current)
+		if current == "" || current == name || seen[current] {
+			continue
+		}
+		seen[current] = true
+		next = append(next, current)
+	}
+	if !enabled && !seen[name] {
+		next = append(next, name)
+	}
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return
+	}
+	catalog := c.generalSettings().Snapshot().Data.AIConfigurableBuiltinTools
+	previousDisabled := append([]string(nil), c.generalSettings().Snapshot().Data.AIDisabledBuiltinTools...)
+	if form := c.Form(); form != nil {
+		form.values["AIBuiltinTools"] = builtinToolRowsJSON(catalog, next)
+	}
+	c.generalSettings().Update(func(d *settingsData) { d.AIDisabledBuiltinTools = next })
+	c.settings.invalidateSettingsWindow()
+	c.settings.runSave(c.lifecycleCtx, "save AI builtin tool enabled", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := c.services.UpdateGeneralSetting(ctx, c.sessionID, "AIDisabledBuiltinTools", string(encoded))
+		cancel()
+		if err == nil {
+			return
+		}
+		_ = c.runOnUI("restore AI builtin tool enabled", func() {
+			c.generalSettings().Update(func(d *settingsData) { d.AIDisabledBuiltinTools = previousDisabled })
+			if form := c.Form(); form != nil {
+				form.values["AIBuiltinTools"] = builtinToolRowsJSON(catalog, previousDisabled)
+			}
+			c.settings.invalidateSettingsWindow()
+		})
+	})
+}
+
+// addAISkillTableActions adds Flutter's folder action after the standard delete action.
+func (c *aiSettingsController) addAISkillTableActions(field *launcherview.FormTableFieldProps, value string, imageScale float32) {
+	rows, err := decodeFormTableRows(value)
+	if err != nil {
+		return
+	}
+	iconTint := field.Theme.TextSecondary
+	folderIcon := c.imageForTint(settingControlIconSource("folder-open"), &iconTint, physicalImageSize(16, imageScale))
 	for viewIndex := range field.Rows {
 		sourceIndex := field.Rows[viewIndex].Index
 		if sourceIndex < 0 || sourceIndex >= len(rows) {
@@ -73,41 +225,69 @@ func (a *App) addAISkillTableActions(field *launcherview.FormTableFieldProps, va
 			continue
 		}
 		field.Rows[viewIndex].TrailingActions = append(field.Rows[viewIndex].TrailingActions, launcherview.FormTableRowAction{
-			ID: "open-folder", Label: a.translate("i18n:plugin_file_open"), Icon: folderIcon,
-			OnTap: func() { a.openAISkillPath(skillPath) },
+			ID: "open-folder", Label: c.language.translate("i18n:plugin_file_open"), Icon: folderIcon,
+			OnTap: func() { c.openAISkillPath(skillPath) },
 		})
 	}
 }
 
 // openAISkillPath delegates folder opening to the same cross-platform service used by Flutter.
-func (a *App) openAISkillPath(path string) {
+func (c *aiSettingsController) openAISkillPath(path string) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return
 	}
-	util.Go(a.lifecycleCtx, "open AI skill path", func() {
+	util.Go(c.lifecycleCtx, "open AI skill path", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		err := a.services.OpenPath(ctx, a.sessionID, path)
+		err := c.services.OpenPath(ctx, c.sessionID, path)
 		cancel()
 		if err != nil {
-			log.Printf("open AI skill path: %v", err)
+			util.GetLogger().Warn(c.lifecycleCtx, "open AI skill path failed: "+diagnostic.ErrorKind(err))
 		}
 	})
 }
 
 // newAISettingsForm maps the core settings arrays onto the shared portable table editor.
 func newAISettingsForm(data settingsData) formFieldsState {
+	installed := formTableColumnVisibleWhen{Key: "Name", Values: []string{"antigravity-cli", "claude-cli", "codex-cli", "opencode-cli", "grok-cli"}}
+	api := installed
+	api.Not = true
+	openAI := formTableColumnVisibleWhen{Key: "Name", Values: []string{"openai"}}
+	formats := []formOption{
+		{Label: "i18n:ui_ai_format_auto", Value: string(common.AIProtocolAuto)},
+		{Label: "i18n:ui_ai_format_responses", Value: string(common.AIProtocolResponses)},
+		{Label: "i18n:ui_ai_format_chat", Value: string(common.AIProtocolChatCompletions)},
+	}
+	efforts := []formOption{{Label: "i18n:ui_ai_cli_effort_default", Value: ""}}
+	for _, value := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"} {
+		efforts = append(efforts, formOption{Label: value, Value: value})
+	}
+	const nameWidth = 230
 	definitions := []formDefinition{
 		{
 			Type: "table",
 			Value: formDefinitionValue{
 				Key: "AIProviders", Title: "i18n:ui_ai_model", SortColumnKey: "Name", InlineTable: true,
 				Columns: []formTableColumn{
-					{Key: "Status", Label: "i18n:ui_ai_providers_status", Width: 40, Type: "aiModelStatus", HideInUpdate: true},
-					{Key: "Name", Label: "i18n:ui_ai_providers_name", Tooltip: "i18n:ui_ai_providers_name_tooltip", Width: 100, Type: "select", Validators: []formValidator{{Type: "not_empty"}}},
+					{Key: "Name", Label: "i18n:ui_ai_providers_name", Tooltip: "i18n:ui_ai_providers_name_tooltip", Width: nameWidth, Type: "select", Filterable: true, Validators: []formValidator{{Type: "not_empty"}}},
 					{Key: "Alias", Label: "i18n:ui_ai_providers_alias", Tooltip: "i18n:ui_ai_providers_alias_tooltip", Width: 120, Type: "text"},
-					{Key: "Host", Label: "i18n:ui_ai_providers_host", Tooltip: "i18n:ui_ai_providers_host_tooltip", Width: 160, Type: "text"},
-					{Key: "ApiKey", Label: "i18n:ui_ai_providers_api_key", Tooltip: "i18n:ui_ai_providers_api_key_tooltip", Type: "text"},
+					{Key: "Host", Label: "i18n:ui_ai_providers_host", Tooltip: "i18n:ui_ai_providers_host_tooltip", Width: 160, Type: "text", VisibleWhen: api},
+					{Key: "APIFormat", Label: "i18n:ui_ai_format", Tooltip: "i18n:ui_ai_format_hint", Type: "select", HideInTable: true, VisibleWhen: openAI, SelectOptions: formats},
+					{Key: "ApiKey", Label: "i18n:ui_ai_providers_api_key", Tooltip: "i18n:ui_ai_providers_api_key_tooltip", Type: "password", HideInTable: true, VisibleWhen: api},
+					{Key: "TestModel", Label: "i18n:ui_ai_test_model", Tooltip: "i18n:ui_ai_test_model_hint", Type: "text", HideInTable: true, VisibleWhen: openAI, Transient: true},
+					{Key: "Executable", Label: "i18n:ui_ai_cli_executable", Tooltip: "i18n:ui_ai_cli_executable_tooltip", Type: "text", HideInTable: true, VisibleWhen: installed},
+					{Key: "ReasoningEffort", Label: "i18n:ui_ai_cli_effort", Tooltip: "i18n:ui_ai_cli_effort_tooltip", Type: "select", SelectOptions: efforts, HideInTable: true, VisibleWhen: installed},
+				},
+			},
+		},
+		{
+			Type: "table",
+			Value: formDefinitionValue{
+				Key: "AIBuiltinTools", Title: "i18n:ui_ai_builtin_tools", Tooltip: "i18n:ui_ai_builtin_tools_tooltip", SortColumnKey: "Name", InlineTable: true,
+				Columns: []formTableColumn{
+					{Key: "Name", Label: "i18n:ui_ai_builtin_tool_name", Width: nameWidth, Type: "text", HideInUpdate: true},
+					{Key: "Description", Label: "i18n:ui_ai_builtin_tool_description", Type: "text", HideInUpdate: true},
+					{Key: "Enabled", Label: "i18n:ui_ai_builtin_tool_enabled", Width: 90, Type: "aiBuiltinToolEnabled", HideInUpdate: true},
 				},
 			},
 		},
@@ -116,13 +296,14 @@ func newAISettingsForm(data settingsData) formFieldsState {
 			Value: formDefinitionValue{
 				Key: "AIMCPServers", Title: "i18n:ui_ai_mcp_servers", Tooltip: "i18n:ui_ai_mcp_servers_tooltip", SortColumnKey: "Name", InlineTable: true,
 				Columns: []formTableColumn{
-					{Key: "Name", Label: "i18n:plugin_ai_chat_mcp_server_name", Tooltip: "i18n:plugin_ai_chat_mcp_server_name_tooltip", Width: 100, Type: "text", Validators: []formValidator{{Type: "not_empty"}}},
-					{Key: "Tools", Label: "i18n:plugin_ai_chat_mcp_server_tools", Tooltip: "i18n:plugin_ai_chat_mcp_server_tools_tooltip", Width: 50, Type: "aiMCPServerTools", HideInUpdate: true},
+					{Key: "Name", Label: "i18n:plugin_ai_chat_mcp_server_name", Tooltip: "i18n:plugin_ai_chat_mcp_server_name_tooltip", Width: nameWidth, Type: "text", Validators: []formValidator{{Type: "not_empty"}}},
+					{Key: "Tools", Label: "i18n:plugin_ai_chat_mcp_server_tools", Tooltip: "i18n:plugin_ai_chat_mcp_server_tools_tooltip", Type: "aiMCPServerTools", HideInUpdate: true},
 					{Key: "Disabled", Label: "i18n:plugin_ai_chat_mcp_server_disabled", Width: 80, Type: "checkbox"},
-					{Key: "Type", Label: "i18n:plugin_ai_chat_mcp_server_type", Tooltip: "i18n:plugin_ai_chat_mcp_server_type_tooltip", Width: 80, Type: "select", SelectOptions: []formOption{{Label: "STDIO", Value: "stdio"}, {Label: "Streamable HTTP", Value: "streamable-http"}}, Validators: []formValidator{{Type: "not_empty"}}},
-					{Key: "Command", Label: "i18n:plugin_ai_chat_mcp_server_command", Tooltip: "i18n:plugin_ai_chat_mcp_server_command_tooltip", Width: 100, Type: "text"},
-					{Key: "EnvironmentVariables", Label: "i18n:plugin_ai_chat_mcp_server_environment_variables", Tooltip: "i18n:plugin_ai_chat_mcp_server_environment_variables_tooltip", Width: 160, Type: "textList", TextMaxLines: 6},
-					{Key: "Url", Label: "i18n:plugin_ai_chat_mcp_server_url", Tooltip: "i18n:plugin_ai_chat_mcp_server_url_tooltip", Width: 120, Type: "text", TextMaxLines: 10},
+					{Key: "Type", Label: "i18n:plugin_ai_chat_mcp_server_type", HideInTable: true, Tooltip: "i18n:plugin_ai_chat_mcp_server_type_tooltip", Width: 80, Type: "select", SelectOptions: []formOption{{Label: "STDIO", Value: "stdio"}, {Label: "Streamable HTTP", Value: "streamable-http"}}, Validators: []formValidator{{Type: "not_empty"}}},
+					{Key: "Command", Label: "i18n:plugin_ai_chat_mcp_server_command", HideInTable: true, Tooltip: "i18n:plugin_ai_chat_mcp_server_command_tooltip", Width: 100, Type: "text", VisibleWhen: formTableColumnVisibleWhen{Key: "Type", Values: []string{"stdio"}}},
+					{Key: "Args", Label: "i18n:plugin_ai_chat_mcp_server_args", HideInTable: true, Tooltip: "i18n:plugin_ai_chat_mcp_server_args_tooltip", Width: 160, Type: "textList", TextMaxLines: 6, VisibleWhen: formTableColumnVisibleWhen{Key: "Type", Values: []string{"stdio"}}},
+					{Key: "EnvironmentVariables", Label: "i18n:plugin_ai_chat_mcp_server_environment_variables", HideInTable: true, Tooltip: "i18n:plugin_ai_chat_mcp_server_environment_variables_tooltip", Width: 160, Type: "textList", TextMaxLines: 6, VisibleWhen: formTableColumnVisibleWhen{Key: "Type", Values: []string{"stdio"}}},
+					{Key: "Url", Label: "i18n:plugin_ai_chat_mcp_server_url", HideInTable: true, Tooltip: "i18n:plugin_ai_chat_mcp_server_url_tooltip", Width: 120, Type: "text", TextMaxLines: 1, VisibleWhen: formTableColumnVisibleWhen{Key: "Type", Values: []string{"streamable-http"}}},
 				},
 			},
 		},
@@ -131,9 +312,9 @@ func newAISettingsForm(data settingsData) formFieldsState {
 			Value: formDefinitionValue{
 				Key: "AISkills", Title: "i18n:ui_ai_skills", Tooltip: "i18n:ui_ai_skills_tooltip", SortColumnKey: "Name", MaxHeight: 360, InlineTable: true,
 				Columns: []formTableColumn{
-					{Key: "Name", Label: "i18n:plugin_ai_chat_skill_name", Width: 200, Type: "text", HideInUpdate: true},
+					{Key: "Name", Label: "i18n:plugin_ai_chat_skill_name", Width: nameWidth, Type: "text", HideInUpdate: true},
 					{Key: "Source", Label: "i18n:plugin_ai_chat_skill_type", Width: 100, Type: "aiSkillSource", HideInUpdate: true},
-					{Key: "Description", Label: "i18n:plugin_ai_chat_skill_description", Width: 400, Type: "text", HideInUpdate: true},
+					{Key: "Description", Label: "i18n:plugin_ai_chat_skill_description", Type: "text", HideInUpdate: true},
 					{Key: "SourceUrl", Label: "i18n:plugin_ai_chat_skill_source_url", Width: 200, Type: "text", HideInUpdate: true, HideInTable: true},
 					{Key: "SourceName", Type: "text", HideInUpdate: true, HideInTable: true},
 					{Key: "ManifestPath", Type: "text", HideInUpdate: true, HideInTable: true},
@@ -145,11 +326,32 @@ func newAISettingsForm(data settingsData) formFieldsState {
 		},
 	}
 	values := map[string]string{
-		"AIProviders":  settingsJSONArray(data.AIProviders),
-		"AIMCPServers": settingsJSONArray(data.AIMCPServers),
-		"AISkills":     settingsJSONArray(data.AISkills),
+		"AIProviders":    settingsJSONArray(data.AIProviders),
+		"AIBuiltinTools": builtinToolRowsJSON(data.AIConfigurableBuiltinTools, data.AIDisabledBuiltinTools),
+		"AIMCPServers":   attachMCPServerToolNames(settingsJSONArray(data.AIMCPServers)),
+		"AISkills":       settingsJSONArray(data.AISkills),
 	}
 	return newFormFieldsState(definitions, values, true)
+}
+
+func builtinToolRowsJSON(catalog []aiBuiltinToolInfo, disabled []string) string {
+	disabledSet := map[string]bool{}
+	for _, name := range disabled {
+		disabledSet[name] = true
+	}
+	rows := make([]map[string]any, 0, len(catalog))
+	for _, tool := range catalog {
+		rows = append(rows, map[string]any{
+			"Name":        tool.Name,
+			"Description": tool.Description,
+			"Enabled":     !disabledSet[tool.Name],
+		})
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
 }
 
 func settingsJSONArray(value json.RawMessage) string {
@@ -161,15 +363,13 @@ func settingsJSONArray(value json.RawMessage) string {
 }
 
 // loadAIProviderCatalog hydrates provider choices without coupling the widget package to core types.
-// Delegates the fetch+cache to the AI settings controller and applies the App-side side effects
-// (refreshing the AI settings form dropdown and any open AIProviders row editor) through the
-// onLoaded callback so the controller stays free of *App references.
-func (a *App) loadAIProviderCatalog() {
-	a.aiSettings.ReloadProviders(context.Background(), a.services, a.sessionID, func(providers []aiProviderInfo) {
-		if form := a.aiSettings.Form(); form != nil {
+// After the fetch it refreshes the AI settings form dropdown and any open AIProviders row editor.
+func (c *aiSettingsController) loadAIProviderCatalog() {
+	c.ReloadProviders(context.Background(), c.services, c.sessionID, func(providers []aiProviderInfo) {
+		if form := c.Form(); form != nil {
 			applyAIProviderCatalogLocked(form, providers)
 		}
-		if state := a.settingsTableEditor; state != nil && state.target == a.aiSettings.Form() && state.definition.Value.Key == "AIProviders" {
+		if state := c.formTables.settingsEditor; state != nil && state.target == c.Form() && state.definition.Value.Key == "AIProviders" {
 			state.definition = state.target.definitions[state.fieldIndex]
 			applyAIProviderOptionsToRowFormLocked(state.rowForm, state.definition)
 			applyAIProviderDefaultHostLocked(state, false, providers)
@@ -190,17 +390,26 @@ func applyAIProviderCatalogLocked(fields *formFieldsState, providers []aiProvide
 			continue
 		}
 		seen[name] = true
-		options = append(options, formOption{Label: name, Value: name, Icon: provider.Icon})
+		options = append(options, formOption{Label: name, Value: name, Icon: provider.Icon, Group: aiProviderOptionGroup(name)})
 	}
 	if rows, err := decodeFormTableRows(fields.values["AIProviders"]); err == nil {
 		for _, row := range rows {
 			name := strings.TrimSpace(fmt.Sprint(row["Name"]))
 			if name != "" && !seen[name] {
 				seen[name] = true
-				options = append(options, formOption{Label: name, Value: name})
+				options = append(options, formOption{Label: name, Value: name, Group: aiProviderOptionGroup(name)})
 			}
 		}
 	}
+	for index := range options {
+		if label := aiProviderDisplayNames[common.ProviderName(options[index].Value)]; label != "" {
+			options[index].Label = label
+		}
+		if common.ProviderName(options[index].Value).IsInstalledCLI() {
+			options[index].GroupTooltip = "i18n:ui_ai_providers_group_cli_tooltip"
+		}
+	}
+	sortAIProviderOptions(options)
 	for definitionIndex := range fields.definitions {
 		definition := &fields.definitions[definitionIndex]
 		if definition.Type != "table" || definition.Value.Key != "AIProviders" {
@@ -213,6 +422,46 @@ func applyAIProviderCatalogLocked(fields *formFieldsState, providers []aiProvide
 			}
 		}
 	}
+}
+
+// Provider identifiers remain stable in saved settings and provider lookups.
+var aiProviderDisplayNames = map[common.ProviderName]string{
+	"antigravity-cli":           "Antigravity CLI",
+	"claude-cli":                "Claude Code",
+	"codex-cli":                 "Codex CLI",
+	"deepseek":                  "DeepSeek",
+	"google":                    "Google",
+	"grok-cli":                  "Grok CLI",
+	"groq":                      "Groq",
+	common.ProviderNameLMStudio: "LM Studio",
+	"magpie":                    "Magpie",
+	"minimax":                   "MiniMax",
+	"ollama":                    "Ollama",
+	"ollama cloud":              "Ollama Cloud",
+	"openai":                    "OpenAI",
+	"opencode-cli":              "OpenCode",
+	"openrouter":                "OpenRouter",
+	"siliconflow":               "SiliconFlow",
+}
+
+// aiProviderOptionGroup classifies a provider as an API host or a locally installed CLI.
+func aiProviderOptionGroup(name string) string {
+	if common.ProviderName(name).IsInstalledCLI() {
+		return "i18n:ui_ai_providers_group_cli"
+	}
+	return "i18n:ui_ai_providers_group_api"
+}
+
+// sortAIProviderOptions keeps API providers first, then installed CLIs, each group alphabetical.
+func sortAIProviderOptions(options []formOption) {
+	sort.SliceStable(options, func(i, j int) bool {
+		iCLI := common.ProviderName(options[i].Value).IsInstalledCLI()
+		jCLI := common.ProviderName(options[j].Value).IsInstalledCLI()
+		if iCLI != jCLI {
+			return !iCLI
+		}
+		return strings.ToLower(options[i].Label) < strings.ToLower(options[j].Label)
+	})
 }
 
 // applyAIProviderOptionsToRowFormLocked refreshes a row editor that opened before the provider request completed.
@@ -239,6 +488,15 @@ func applyAIProviderDefaultHostLocked(state *formTableEditorState, overwrite boo
 	if state == nil || state.definition.Value.Key != "AIProviders" || state.rowForm == nil {
 		return
 	}
+	if state.rowForm.values["Name"] != "openai" {
+		state.rowForm.values["APIFormat"] = ""
+		state.rowForm.values["TestModel"] = ""
+	}
+	if common.ProviderName(state.rowForm.values["Name"]).IsInstalledCLI() {
+		state.rowForm.values["Host"] = ""
+		state.rowForm.values["ApiKey"] = ""
+		return
+	}
 	if !overwrite && strings.TrimSpace(state.rowForm.values["Host"]) != "" {
 		return
 	}
@@ -252,81 +510,90 @@ func applyAIProviderDefaultHostLocked(state *formTableEditorState, overwrite boo
 }
 
 // onAISettingsKey keeps table selection portable while the modal editor owns row-level input.
-func (a *App) onAISettingsKey(event woxui.KeyEvent) bool {
-	active := a.settingsOpen && a.settingTab == "ai" && a.aiSettings.Form() != nil && a.settingsTableEditor == nil
+func (c *aiSettingsController) onAISettingsKey(event woxui.KeyEvent) bool {
+	active := c.settings.open && c.settings.tab == "ai" && c.Form() != nil && c.formTables.settingsEditor == nil
 	if !active {
 		return false
 	}
 	switch event.Key {
 	case woxui.KeyArrowUp:
-		a.moveAISettingsTable(-1)
+		c.moveAISettingsTable(-1)
 	case woxui.KeyArrowDown:
-		a.moveAISettingsTable(1)
+		c.moveAISettingsTable(1)
 	case woxui.KeyEnter, woxui.KeySpace, woxui.KeyArrowRight:
-		a.openSelectedAISettingsTable()
+		c.openSelectedAISettingsTable()
 	default:
 		return false
 	}
 	return true
 }
 
-// selectAISettingsTable moves keyboard focus between the three table cards.
-func (a *App) selectAISettingsTable(index int) {
-	if form := a.aiSettings.Form(); form != nil && index >= 0 && index < len(form.definitions) {
-		a.settingRow = index
+// selectAISettingsTable moves keyboard focus between the AI table cards.
+func (c *aiSettingsController) selectAISettingsTable(index int) {
+	if form := c.Form(); form != nil && index >= 0 && index < len(form.definitions) {
+		c.settings.row = index
 		setFormFieldsFocusLocked(form, index)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // moveAISettingsTable wraps table-card selection without entering the modal editor.
-func (a *App) moveAISettingsTable(delta int) {
-	if form := a.aiSettings.Form(); form != nil && len(form.definitions) > 0 {
-		a.settingRow = (a.settingRow + delta + len(form.definitions)) % len(form.definitions)
-		setFormFieldsFocusLocked(form, a.settingRow)
+func (c *aiSettingsController) moveAISettingsTable(delta int) {
+	if form := c.Form(); form != nil && len(form.definitions) > 0 {
+		c.settings.row = (c.settings.row + delta + len(form.definitions)) % len(form.definitions)
+		setFormFieldsFocusLocked(form, c.settings.row)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) openSelectedAISettingsTable() {
-	index := a.settingRow
-	a.openAISettingsTable(index)
+func (c *aiSettingsController) openSelectedAISettingsTable() {
+	index := c.settings.row
+	c.openAISettingsTable(index)
 }
 
 // openAISettingsTable opens a settings-owned target in the same modal table editor used by plugin forms.
-func (a *App) openAISettingsTable(index int) {
-	form := a.aiSettings.Form()
-	if a.settingsOpen && a.settingTab == "ai" && form != nil {
-		a.settingRow = index
-		a.openFormTableLocked(form, index)
+func (c *aiSettingsController) openAISettingsTable(index int) {
+	form := c.Form()
+	if c.settings.open && c.settings.tab == "ai" && form != nil {
+		c.settings.row = index
+		c.formTables.openFormTableLocked(form, index)
 	}
-	a.finishOpeningFormTable()
+	c.formTables.finishOpeningFormTable()
 }
 
 // addAISettingsTableRow opens the shared editor directly at its create flow. The
 // skills table uses Flutter's tabbed add dialog instead of the generic row editor.
-func (a *App) addAISettingsTableRow(index int) {
-	a.openAISettingsTable(index)
-	if index < 2 {
-		a.beginAddFormTableRowDirect()
+func (c *aiSettingsController) addAISettingsTableRow(index int) {
+	form := c.Form()
+	if form == nil || index < 0 || index >= len(form.definitions) {
 		return
 	}
-	a.openFormTableSkillAdd()
+	key := form.definitions[index].Value.Key
+	if key == "AIBuiltinTools" {
+		return
+	}
+	c.openAISettingsTable(index)
+	if key == "AISkills" {
+		c.formTables.openFormTableSkillAdd()
+		return
+	}
+	c.formTables.beginAddFormTableRowDirect()
 }
 
 // openAISettingsTableRow carries the inline row selection into the shared table editor.
-func (a *App) openAISettingsTableRow(tableIndex, rowIndex int) {
-	form := a.aiSettings.Form()
-	if a.settingsOpen && a.settingTab == "ai" && form != nil {
-		a.settingRow = tableIndex
-		a.openFormTableLocked(form, tableIndex)
-		if a.settingsTableEditor != nil && rowIndex >= 0 && rowIndex < len(a.settingsTableEditor.rows) {
-			a.settingsTableEditor.selected = rowIndex
-		}
+func (c *aiSettingsController) openAISettingsTableRow(tableIndex, rowIndex int) {
+	form := c.Form()
+	if c.settings.open && c.settings.tab == "ai" && form != nil {
+		c.settings.row = tableIndex
+		c.formTables.openFormTableLocked(form, tableIndex)
+		c.formTables.selectFormTableRow(rowIndex)
 	}
-	a.finishOpeningFormTable()
-	if tableIndex < 2 {
-		a.beginEditFormTableRowDirect()
+	c.formTables.finishOpeningFormTable()
+	if tableIndex < 0 || form == nil || tableIndex >= len(form.definitions) {
+		return
+	}
+	if key := form.definitions[tableIndex].Value.Key; key != "AISkills" && key != "AIBuiltinTools" {
+		c.formTables.beginEditFormTableRowDirect()
 	}
 }
 
@@ -334,7 +601,7 @@ func (a *App) openAISettingsTableRow(tableIndex, rowIndex int) {
 func validateAISettingsTableRow(definition formDefinition, fields *formFieldsState) map[string]string {
 	switch definition.Value.Key {
 	case "AIProviders":
-		if fields.values["Name"] != "ollama" && strings.TrimSpace(fields.values["ApiKey"]) == "" {
+		if !common.ProviderName(fields.values["Name"]).IsInstalledCLI() && fields.values["Name"] != "ollama" && fields.values["Name"] != "magpie" && common.ProviderName(fields.values["Name"]) != common.ProviderNameLMStudio && strings.TrimSpace(fields.values["ApiKey"]) == "" {
 			return map[string]string{"ApiKey": "API key is required for this provider."}
 		}
 	case "AIMCPServers":
@@ -352,68 +619,47 @@ func validateAISettingsTableRow(definition formDefinition, fields *formFieldsSta
 	return nil
 }
 
-// saveSettingsTable persists one settings-owned table and rolls the editor back if core rejects it.
-func (a *App) saveSettingsTable(state *formTableEditorState, key, value, previousValue string) {
-	coreValue := value
-	if key == "IgnoredHotkeyApps" {
-		var err error
-		coreValue, err = settingsIgnoredHotkeyAppsCoreJSON(value)
-		if err != nil {
-			_ = a.runOnUI("apply invalid settings table value", func() {
-				a.settingSaving = false
-				state.target.values[key] = previousValue
-				if a.settingsTableEditor == state {
-					state.saving = false
-					state.status = "Could not save: " + err.Error()
-				}
-				a.invalidateSettingsWindow()
-			})
-			return
+// refreshAIMCPServerToolsLocked copies discovered MCP tool names onto the settings table.
+func (c *aiSettingsController) refreshAIMCPServerToolsLocked() {
+	form := c.Form()
+	if form == nil {
+		return
+	}
+	form.values["AIMCPServers"] = attachMCPServerToolNames(form.values["AIMCPServers"])
+	if state := c.formTables.settingsEditor; state != nil && state.target == form && state.definition.Value.Key == "AIMCPServers" {
+		if rows, err := decodeFormTableRows(form.values["AIMCPServers"]); err == nil {
+			overlayMCPServerToolNames(rows)
+			state.rows = rows
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err := a.services.UpdateGeneralSetting(ctx, a.sessionID, key, coreValue)
-	cancel()
-
-	_ = a.runOnUI("apply settings table save", func() {
-		a.settingSaving = false
-		if err != nil {
-			state.target.values[key] = previousValue
-			if a.settingsTableEditor == state {
-				if rows, decodeErr := decodeFormTableRows(previousValue); decodeErr == nil {
-					state.rows = rows
-					state.selected = min(state.selected, len(rows)-1)
-				}
-				state.saving = false
-				state.status = "Could not save: " + err.Error()
-			}
-		} else {
-			if state.target == a.aiSettings.Form() {
-				a.applyAISettingsRawLocked(key, value)
-			} else if state.target == a.hotkeySettings.Form() {
-				a.applyHotkeySettingsRawLocked(key, coreValue)
-			}
-			if a.settingsTableEditor == state {
-				state.saving = false
-				state.status = ""
-			}
-		}
-		a.invalidateSettingsWindow()
-	})
+	c.settings.invalidateSettingsWindow()
 }
 
 // applyAISettingsRawLocked keeps the settings snapshot and dependent chat catalogs coherent after a save.
-func (a *App) applyAISettingsRawLocked(key, value string) {
+func (c *aiSettingsController) applyAISettingsRawLocked(key, value string) {
 	raw := json.RawMessage(append([]byte(nil), value...))
 	switch key {
 	case "AIProviders":
-		a.generalSettings.Update(func(d *settingsData) { d.AIProviders = raw })
-		a.aiSettings.ResetModels()
+		c.providerTests = nil
+		c.providerTestHover = nil
+		c.generalSettings().Update(func(d *settingsData) { d.AIProviders = raw })
+		c.ResetModels()
 	case "AIMCPServers":
-		a.generalSettings.Update(func(d *settingsData) { d.AIMCPServers = raw })
+		c.generalSettings().Update(func(d *settingsData) { d.AIMCPServers = raw })
+		if form := c.Form(); form != nil {
+			form.values["AIMCPServers"] = attachMCPServerToolNames(value)
+		}
+	case "AIDisabledBuiltinTools":
+		var names []string
+		if json.Unmarshal([]byte(value), &names) == nil {
+			c.generalSettings().Update(func(d *settingsData) { d.AIDisabledBuiltinTools = names })
+			if form := c.Form(); form != nil {
+				form.values["AIBuiltinTools"] = builtinToolRowsJSON(c.generalSettings().Snapshot().Data.AIConfigurableBuiltinTools, names)
+			}
+		}
 	case "AISkills":
-		a.generalSettings.Update(func(d *settingsData) { d.AISkills = raw })
-		a.aiSettings.ResetSkills()
+		c.generalSettings().Update(func(d *settingsData) { d.AISkills = raw })
+		c.ResetSkills()
 	}
 }
 

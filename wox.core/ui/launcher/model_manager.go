@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"wox/network"
+	woxcomponent "wox/ui/launcher/component"
 
 	"wox/ui/contract"
 	launcherview "wox/ui/launcher/view"
@@ -30,10 +32,13 @@ type modelManagerState struct {
 	selectedRow int
 	engine      modelEngineStatus
 	loading     bool
-	busy        string
-	error       string
-	anchor      woxui.Rect
-	anchored    bool
+	// refreshing is an in-flight status fetch. It must not be treated as UI
+	// loading, or progress polls disable sibling Download buttons and make them flash.
+	refreshing bool
+	busy       string
+	error      string
+	anchor     woxui.Rect
+	anchored   bool
 }
 
 type modelManagerSnapshot struct {
@@ -56,20 +61,14 @@ type modelManagerOptionAction struct {
 }
 
 // buildModelManagerOverlay converts controller state into the pure modal view.
-func (a *App) buildModelManagerOverlay(snapshot *modelManagerSnapshot, palette uiPalette, width, height, imageScale float32) woxwidget.Widget {
-	title := "Dictation models"
-	downloadLabel := a.translate("i18n:plugin_dictation_model_download")
-	retryLabel := a.translate("i18n:plugin_dictation_model_retry")
-	deleteLabel := a.translate("i18n:plugin_dictation_model_delete")
-	extractingLabel := a.translate("i18n:plugin_dictation_model_extracting")
-	finalizingLabel := a.translate("i18n:plugin_dictation_model_finalizing")
-	recommendedLabel := a.translate("i18n:plugin_dictation_model_recommended")
-	if snapshot.kind == "ocrModel" {
-		title = "OCR models"
-		downloadLabel = a.translate("i18n:plugin_ocr_model_download")
-		retryLabel = a.translate("i18n:plugin_ocr_model_retry")
-		deleteLabel = "Delete"
-	}
+func (c *pluginSettingsController) buildModelManagerOverlay(snapshot *modelManagerSnapshot, palette woxcomponent.ControlTheme, width, height, imageScale float32) woxwidget.Widget {
+	title := "OCR models"
+	downloadLabel := c.language.translate("i18n:plugin_ocr_model_download")
+	retryLabel := c.language.translate("i18n:plugin_ocr_model_retry")
+	deleteLabel := c.language.translate("i18n:ui_delete")
+	extractingLabel := c.language.translate("i18n:plugin_ocr_model_downloading")
+	finalizingLabel := c.language.translate("i18n:plugin_ocr_model_finalizing")
+	recommendedLabel := c.language.translate("i18n:ui_ai_question_recommended")
 	engineLabel := "Checking inference engine…"
 	engineButtonLabel := "Download engine"
 	engineEnabled := false
@@ -83,24 +82,32 @@ func (a *App) buildModelManagerOverlay(snapshot *modelManagerSnapshot, palette u
 			case "failed":
 				engineLabel = "Engine failed"
 				engineButtonLabel = "Retry engine"
-				engineEnabled = snapshot.busy == "" && !snapshot.loading
+				engineEnabled = snapshot.busy == ""
 			default:
 				engineLabel = "Inference engine is not installed"
-				engineEnabled = snapshot.busy == "" && !snapshot.loading
+				engineEnabled = snapshot.busy == ""
 			}
 		}
 	}
 	if snapshot.engine.Error != "" {
 		engineLabel += " · " + snapshot.engine.Error
 	}
+	if network.IsOffline() && !snapshot.engine.Ready {
+		engineEnabled = false
+		engineLabel = c.language.translate("i18n:ui_offline_paused")
+	}
 	options := make([]launcherview.ModelManagerOption, 0, len(snapshot.options))
 	for index, option := range snapshot.options {
 		selected := modelOptionID(option) == snapshot.selected
 		usable := modelOptionUsable(snapshot.kind, option)
-		actionState := resolveModelManagerOptionAction(snapshot.kind, option, selected, snapshot.busy != "" || snapshot.loading, downloadLabel, retryLabel, extractingLabel, finalizingLabel)
-		action := func() { a.runModelManagerAction(actionState.operation, index) }
+		actionState := resolveModelManagerOptionAction(snapshot.kind, option, selected, snapshot.busy != "", downloadLabel, retryLabel, extractingLabel, finalizingLabel)
+		if network.IsOffline() && !usable {
+			actionState.enabled = false
+			actionState.label = c.language.translate("i18n:ui_offline_title")
+		}
+		action := func() { c.runModelManagerAction(actionState.operation, index) }
 		if actionState.operation == "select" {
-			action = func() { a.chooseManagedModel(index) }
+			action = func() { c.chooseManagedModel(index) }
 		}
 		detail := strings.TrimSpace(option.Description)
 		if option.Languages != "" {
@@ -116,35 +123,32 @@ func (a *App) buildModelManagerOverlay(snapshot *modelManagerSnapshot, palette u
 		converted := launcherview.ModelManagerOption{
 			Name: name, Detail: detail, Status: modelStatusLabel(option), State: option.Status, Progress: option.DownloadProgress, Languages: option.Languages, Description: option.Description, SizeMB: option.SizeMB, Recommended: option.Recommended, SelectedRow: index == snapshot.selectedRow,
 			PrimaryAction: usable, ActionLabel: actionState.label, ActionEnabled: actionState.enabled, OnAction: action,
-			OnSelect: func() { a.selectModelManagerRow(index) },
+			OnSelect: func() { c.selectModelManagerRow(index) },
 		}
 		if usable {
-			converted.OnChoose = func() { a.chooseManagedModel(index) }
-		}
-		if snapshot.kind == "dictationModel" && option.Status == "downloaded" {
-			converted.OnDelete = func() { a.runModelManagerAction("delete", index) }
+			converted.OnChoose = func() { c.chooseManagedModel(index) }
 		}
 		options = append(options, converted)
 	}
-	iconTint := palette.resultSubtitle
-	errorTint := palette.componentTheme().ErrorText
+	iconTint := palette.TextSecondary
+	errorTint := palette.Error
 	return launcherview.ModelManagerView(launcherview.ModelManagerProps{
-		Width: width, Height: height, Theme: palette.componentTheme(), Title: title,
+		Width: width, Height: height, Theme: palette, Title: title,
 		Anchor: snapshot.anchor, Anchored: snapshot.anchored,
 		Loading: snapshot.loading, Busy: snapshot.busy != "", Error: snapshot.error,
 		EngineLabel: engineLabel, EngineButtonLabel: engineButtonLabel, EngineEnabled: engineEnabled, EngineKnown: snapshot.engine.Known, EngineReady: snapshot.engine.Ready,
 		RecommendedLabel: recommendedLabel, DeleteLabel: deleteLabel,
-		DownloadIcon: a.imageForTint(settingControlIconSource("download"), &iconTint, physicalImageSize(14, imageScale)), DeleteIcon: a.imageForTint(settingControlIconSource("delete"), &iconTint, physicalImageSize(16, imageScale)), ErrorIcon: a.imageForTint(settingControlIconSource("error"), &errorTint, physicalImageSize(14, imageScale)), Options: options,
-		OnEngine: func() { a.runModelManagerAction("engine", -1) },
+		DownloadIcon: c.imageForTint(settingControlIconSource("download"), &iconTint, physicalImageSize(14, imageScale)), DeleteIcon: c.imageForTint(settingControlIconSource("delete"), &iconTint, physicalImageSize(16, imageScale)), ErrorIcon: c.imageForTint(settingControlIconSource("error"), &errorTint, physicalImageSize(14, imageScale)), Options: options,
+		OnEngine: func() { c.runModelManagerAction("engine", -1) },
 		OnRefresh: func() {
-			state := a.aiSettings.ModelManager()
+			state := c.ModelManager()
 			if state != nil {
-				util.Go(a.lifecycleCtx, "refresh model manager", func() {
-					a.refreshModelManager(state)
+				util.Go(c.lifecycleCtx, "refresh model manager", func() {
+					c.refreshModelManager(state)
 				})
 			}
 		},
-		OnClose: a.closeModelManager,
+		OnClose: c.closeModelManager,
 	})
 }
 
@@ -244,14 +248,14 @@ func modelManagerNeedsPoll(state *modelManagerState) bool {
 }
 
 // openPluginModelManager binds the overlay to the current plugin form without exposing model routes to widgets.
-func (a *App) openPluginModelManager(index int, anchor woxui.Rect) {
-	a.stopHotkeyRecording()
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) openPluginModelManager(index int, anchor woxui.Rect) {
+	c.stopHotkeyRecording()
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
 	definition := state.definitions[index]
-	if definition.Type != "dictationModel" && definition.Type != "ocrModel" {
+	if definition.Type != "ocrModel" {
 		return
 	}
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
@@ -267,42 +271,34 @@ func (a *App) openPluginModelManager(index int, anchor woxui.Rect) {
 		kind: definition.Type, target: &state.formFieldsState, fieldIndex: index, options: append([]formOption(nil), definition.Value.Options...),
 		selected: selected, selectedRow: selectedRow, anchor: anchor, anchored: true,
 	}
-	a.aiSettings.SetModelManager(manager)
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
-	util.Go(a.lifecycleCtx, "open model manager", func() {
-		a.refreshModelManager(manager)
+	c.SetModelManager(manager)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
+	util.Go(c.lifecycleCtx, "open model manager", func() {
+		c.refreshModelManager(manager)
 	})
 }
 
-func (a *App) modelManagerCurrentLocked(state *modelManagerState) bool {
-	pluginForm := a.pluginSettings.Form()
-	return state != nil && a.aiSettings.ModelManager() == state && a.settingTab == "plugins" && pluginForm != nil && state.target == &pluginForm.formFieldsState
+func (c *pluginSettingsController) modelManagerCurrentLocked(state *modelManagerState) bool {
+	pluginForm := c.Form()
+	return state != nil && c.ModelManager() == state && c.settings.tab == "plugins" && pluginForm != nil && state.target == &pluginForm.formFieldsState
 }
 
 // refreshModelManager merges runtime-only progress into translated definition metadata.
-func (a *App) refreshModelManager(state *modelManagerState) {
+func (c *pluginSettingsController) refreshModelManager(state *modelManagerState) {
 	shouldLoad := false
-	kind := ""
-	if err := a.runOnUI("start refreshing model manager", func() {
-		if !a.modelManagerCurrentLocked(state) || state.loading {
+	if err := c.runOnUI("start refreshing model manager", func() {
+		if !c.modelManagerCurrentLocked(state) || !beginModelManagerRefresh(state) {
 			return
 		}
-		state.loading = true
-		state.error = ""
-		kind = state.kind
 		shouldLoad = true
-		a.invalidateSettingsWindow()
 	}); err != nil || !shouldLoad {
 		return
 	}
 
-	modelKind := contract.ManagedModelDictation
-	if kind == "ocrModel" {
-		modelKind = contract.ManagedModelOCR
-	}
+	modelKind := contract.ManagedModelOCR
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	loadedStatuses, statusErr := a.services.ManagedModelStatuses(ctx, a.sessionID, modelKind)
+	loadedStatuses, statusErr := c.services.ManagedModelStatuses(ctx, c.sessionID, modelKind)
 	statuses := make([]formOption, len(loadedStatuses))
 	for index, status := range loadedStatuses {
 		statuses[index] = formOption{
@@ -310,33 +306,40 @@ func (a *App) refreshModelManager(state *modelManagerState) {
 			Recommended: status.Recommended, Status: status.Status, DownloadProgress: status.DownloadProgress, SizeMB: status.SizeMB, Error: status.Error,
 		}
 	}
-	loadedEngine, engineErr := a.services.ManagedModelEngineStatus(ctx, a.sessionID, modelKind)
+	loadedEngine, engineErr := c.services.ManagedModelEngineStatus(ctx, c.sessionID, modelKind)
 	engine := modelEngineStatus{
 		State: loadedEngine.State, Progress: loadedEngine.Progress, Error: loadedEngine.Error, Ready: loadedEngine.Ready,
 	}
 	cancel()
 	engine.Known = engineErr == nil
 
-	_ = a.runOnUI("apply model manager refresh", func() {
-		if !a.modelManagerCurrentLocked(state) {
+	_ = c.runOnUI("apply model manager refresh", func() {
+		// Always drop the latch, even when the user left Plugins mid-fetch.
+		// Otherwise later Refresh clicks see refreshing=true and do nothing.
+		finishModelManagerRefresh(state)
+		if !c.modelManagerCurrentLocked(state) {
 			return
 		}
-		state.loading = false
+		changed := false
 		if statusErr == nil {
-			mergeModelStatuses(state.options, statuses)
+			if mergeModelStatuses(state.options, statuses) {
+				changed = true
+			}
 			if state.selected == "" {
 				for _, option := range state.options {
 					if modelOptionUsable(state.kind, option) {
 						state.selected = modelOptionID(option)
 						key := state.target.definitions[state.fieldIndex].Value.Key
 						state.target.values[key] = state.selected
+						changed = true
 						break
 					}
 				}
 			}
 		}
-		if engineErr == nil {
+		if engineErr == nil && state.engine != engine {
 			state.engine = engine
+			changed = true
 		}
 		errors := make([]string, 0, 2)
 		if statusErr != nil {
@@ -345,61 +348,100 @@ func (a *App) refreshModelManager(state *modelManagerState) {
 		if engineErr != nil {
 			errors = append(errors, "engine: "+engineErr.Error())
 		}
-		state.error = strings.Join(errors, " · ")
-		state.target.definitions[state.fieldIndex].Value.Options = append([]formOption(nil), state.options...)
+		if nextError := strings.Join(errors, " · "); state.error != nextError {
+			state.error = nextError
+			changed = true
+		}
+		if changed {
+			state.target.definitions[state.fieldIndex].Value.Options = append([]formOption(nil), state.options...)
+			c.settings.invalidateSettingsWindow()
+		}
 		poll := modelManagerNeedsPoll(state)
-		a.invalidateSettingsWindow()
 		if poll {
 			time.AfterFunc(time.Second, func() {
-				util.Go(a.lifecycleCtx, "poll model manager", func() {
-					a.refreshModelManager(state)
+				util.Go(c.lifecycleCtx, "poll model manager", func() {
+					c.refreshModelManager(state)
 				})
 			})
 		}
 	})
 }
 
-func mergeModelStatuses(options []formOption, statuses []formOption) {
+func mergeModelStatuses(options []formOption, statuses []formOption) bool {
+	changed := false
 	for _, status := range statuses {
 		id := modelOptionID(status)
 		for index := range options {
 			if modelOptionID(options[index]) != id {
 				continue
 			}
-			options[index].Status = status.Status
-			options[index].DownloadProgress = status.DownloadProgress
-			options[index].SizeMB = status.SizeMB
-			options[index].Error = status.Error
+			if options[index].Status != status.Status || options[index].DownloadProgress != status.DownloadProgress || options[index].SizeMB != status.SizeMB || options[index].Error != status.Error {
+				options[index].Status = status.Status
+				options[index].DownloadProgress = status.DownloadProgress
+				options[index].SizeMB = status.SizeMB
+				options[index].Error = status.Error
+				changed = true
+			}
 			break
 		}
 	}
+	return changed
 }
 
-func (a *App) closeModelManager() {
-	state := a.aiSettings.ModelManager()
+// beginModelManagerRefresh claims the in-flight fetch without disabling row actions.
+func beginModelManagerRefresh(state *modelManagerState) bool {
+	if state == nil || state.refreshing {
+		return false
+	}
+	state.refreshing = true
+	return true
+}
+
+// finishModelManagerRefresh clears the in-flight fetch so the next poll can start.
+func finishModelManagerRefresh(state *modelManagerState) {
+	if state != nil {
+		state.refreshing = false
+	}
+}
+
+func (c *pluginSettingsController) closeModelManager() {
+	state := c.ModelManager()
 	if state == nil {
 		return
 	}
-	pluginForm := a.pluginSettings.Form()
+	finishModelManagerRefresh(state)
+	pluginForm := c.Form()
 	if pluginForm != nil && state.target == &pluginForm.formFieldsState {
 		pluginForm.active = true
 		setFormFieldsFocusLocked(&pluginForm.formFieldsState, state.fieldIndex)
 	}
-	a.aiSettings.SetModelManager(nil)
-	a.invalidateSettingsWindow()
+	c.SetModelManager(nil)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) selectModelManagerRow(index int) {
-	state := a.aiSettings.ModelManager()
+// abandonModelManager closes the overlay and clears an in-flight refresh latch
+// so leaving Plugins cannot permanently disable Refresh.
+func (c *pluginSettingsController) abandonModelManager() {
+	if c == nil {
+		return
+	}
+	if state := c.ModelManager(); state != nil {
+		finishModelManagerRefresh(state)
+		c.SetModelManager(nil)
+	}
+}
+
+func (c *pluginSettingsController) selectModelManagerRow(index int) {
+	state := c.ModelManager()
 	if state == nil || index < 0 || index >= len(state.options) {
 		return
 	}
 	state.selectedRow = index
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) chooseManagedModel(index int) {
-	state := a.aiSettings.ModelManager()
+func (c *pluginSettingsController) chooseManagedModel(index int) {
+	state := c.ModelManager()
 	if state == nil || state.busy != "" || index < 0 || index >= len(state.options) || !modelOptionUsable(state.kind, state.options[index]) {
 		return
 	}
@@ -407,17 +449,17 @@ func (a *App) chooseManagedModel(index int) {
 	key := state.target.definitions[state.fieldIndex].Value.Key
 	state.target.values[key] = modelOptionID(option)
 	state.selected = modelOptionID(option)
-	pluginForm := a.pluginSettings.Form()
+	pluginForm := c.Form()
 	pluginTarget := pluginForm != nil && state.target == &pluginForm.formFieldsState
-	a.closeModelManager()
+	c.closeModelManager()
 	if pluginTarget {
-		a.submitPluginSettings()
+		c.submitPluginSettings()
 	}
 }
 
 // runModelManagerAction starts core-owned downloads or deletion and leaves progress polling in the shared overlay.
-func (a *App) runModelManagerAction(action string, index int) {
-	state := a.aiSettings.ModelManager()
+func (c *pluginSettingsController) runModelManagerAction(action string, index int) {
+	state := c.ModelManager()
 	if state == nil || state.busy != "" {
 		return
 	}
@@ -430,14 +472,10 @@ func (a *App) runModelManagerAction(action string, index int) {
 	}
 	state.busy = action + ":" + modelID
 	state.error = ""
-	kind := state.kind
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 
-	util.Go(a.lifecycleCtx, "run model manager action", func() {
-		modelKind := contract.ManagedModelDictation
-		if kind == "ocrModel" {
-			modelKind = contract.ManagedModelOCR
-		}
+	util.Go(c.lifecycleCtx, "run model manager action", func() {
+		modelKind := contract.ManagedModelOCR
 		operation := contract.ManagedModelOperationDownload
 		if action == "delete" {
 			operation = contract.ManagedModelOperationDelete
@@ -445,10 +483,11 @@ func (a *App) runModelManagerAction(action string, index int) {
 			operation = contract.ManagedModelOperationDownloadEngine
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := a.services.OperateManagedModel(ctx, a.sessionID, modelKind, operation, modelID)
+		err := c.services.OperateManagedModel(ctx, c.sessionID, modelKind, operation, modelID)
 		cancel()
-		_ = a.runOnUI("apply model manager action", func() {
-			if !a.modelManagerCurrentLocked(state) {
+		_ = c.runOnUI("apply model manager action", func() {
+			if !c.modelManagerCurrentLocked(state) {
+				state.busy = ""
 				return
 			}
 			state.busy = ""
@@ -465,15 +504,15 @@ func (a *App) runModelManagerAction(action string, index int) {
 				key := state.target.definitions[state.fieldIndex].Value.Key
 				state.target.values[key] = ""
 			}
-			a.invalidateSettingsWindow()
+			c.settings.invalidateSettingsWindow()
 			if err == nil {
 				delay := time.Duration(0)
 				if action == "download" || action == "engine" {
 					delay = 500 * time.Millisecond
 				}
 				time.AfterFunc(delay, func() {
-					util.Go(a.lifecycleCtx, "refresh model manager after action", func() {
-						a.refreshModelManager(state)
+					util.Go(c.lifecycleCtx, "refresh model manager after action", func() {
+						c.refreshModelManager(state)
 					})
 				})
 			}
@@ -481,8 +520,8 @@ func (a *App) runModelManagerAction(action string, index int) {
 	})
 }
 
-func (a *App) onModelManagerKey(event woxui.KeyEvent) bool {
-	state := a.aiSettings.ModelManager()
+func (c *pluginSettingsController) onModelManagerKey(event woxui.KeyEvent) bool {
+	state := c.ModelManager()
 	selected := -1
 	count := 0
 	if state != nil {
@@ -494,35 +533,30 @@ func (a *App) onModelManagerKey(event woxui.KeyEvent) bool {
 	}
 	switch event.Key {
 	case woxui.KeyEscape:
-		a.closeModelManager()
+		c.closeModelManager()
 	case woxui.KeyArrowUp, woxui.KeyArrowDown:
 		if count > 0 {
 			delta := 1
 			if event.Key == woxui.KeyArrowUp {
 				delta = -1
 			}
-			a.selectModelManagerRow((selected + delta + count) % count)
+			c.selectModelManagerRow((selected + delta + count) % count)
 		}
 	case woxui.KeyEnter, woxui.KeySpace:
-		if a.aiSettings.ModelManager() == state && selected >= 0 && selected < len(state.options) {
+		if c.ModelManager() == state && selected >= 0 && selected < len(state.options) {
 			option := state.options[selected]
 			usable := modelOptionUsable(state.kind, option)
 			status := option.Status
 			if usable {
-				a.chooseManagedModel(selected)
+				c.chooseManagedModel(selected)
 			} else if status == "not_downloaded" || status == "failed" || status == "" {
-				a.runModelManagerAction("download", selected)
+				c.runModelManagerAction("download", selected)
 			}
-		}
-	case woxui.KeyDelete:
-		canDelete := a.aiSettings.ModelManager() == state && state.kind == "dictationModel" && selected >= 0 && selected < len(state.options) && state.options[selected].Status == "downloaded"
-		if canDelete {
-			a.runModelManagerAction("delete", selected)
 		}
 	default:
 		if event.Modifiers.HasPrimary() && event.Key == woxui.Key("r") {
-			util.Go(a.lifecycleCtx, "refresh model manager from keyboard", func() {
-				a.refreshModelManager(state)
+			util.Go(c.lifecycleCtx, "refresh model manager from keyboard", func() {
+				c.refreshModelManager(state)
 			})
 			return true
 		}

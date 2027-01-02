@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
+#include "file_dialog_detect_windows.h"
+#include "window_thread_input_windows.h"
 
 typedef struct
 {
@@ -43,12 +45,9 @@ typedef struct
 // FileDialogNavigationDiagnosticC captures the attempted native route without changing navigation behavior.
 typedef struct
 {
-    int route; // 0=none, 1=direct edit, 2=CDM, 3=UIA, 4=keyboard fallback
+    int route; // 0=none, 1=direct edit, 3=UIA, 4=keyboard fallback, 5=browse-for-folder
     int directControlFound;
     int directSetResult;
-    int cdmSetResult;
-    int cdmGetSpecChars;
-    int cdmMatched;
     int uiaStage; // 1=COM, 2=automation, 3=root, 4=condition, 5=find, 6=enumerate, 7=pattern, 8=write check, 9=set value, 10=focus
     long uiaLastHr;
     int uiaElementCount;
@@ -766,53 +765,9 @@ int minimizeWindowForManagement(const char *windowId, int pid)
     return 1;
 }
 
-typedef struct
-{
-    BOOL found;
-} FindChildClassData;
-
-BOOL CALLBACK EnumChildClassProc(HWND hwnd, LPARAM lParam)
-{
-    FindChildClassData *data = (FindChildClassData *)lParam;
-    WCHAR className[256];
-    if (GetClassNameW(hwnd, className, 256) == 0)
-    {
-        return TRUE;
-    }
-
-    // Generic TaskDialogs can contain DirectUIHWND too. SHELLDLL_DefView is
-    // the actual file view that distinguishes open/save dialogs.
-    if (wcscmp(className, L"SHELLDLL_DefView") == 0)
-    {
-        data->found = TRUE;
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
 static int isOpenSaveDialogWindow(HWND hwnd)
 {
-    if (!hwnd)
-    {
-        return 0;
-    }
-
-    WCHAR className[256];
-    if (GetClassNameW(hwnd, className, 256) == 0)
-    {
-        return 0;
-    }
-
-    if (wcscmp(className, L"#32770") != 0)
-    {
-        return 0;
-    }
-
-    FindChildClassData data;
-    data.found = FALSE;
-    EnumChildWindows(hwnd, EnumChildClassProc, (LPARAM)&data);
-    return data.found ? 1 : 0;
+    return woxIsOpenSaveDialogWindow(hwnd);
 }
 
 typedef struct
@@ -860,80 +815,6 @@ int isOpenSaveDialogByPid(int pid)
     return data.found;
 }
 
-// wideContainsInsensitive reports whether haystack contains needle ignoring case.
-static int wideContainsInsensitive(const WCHAR *haystack, const WCHAR *needle)
-{
-    if (!haystack || !needle || needle[0] == L'\0')
-    {
-        return 0;
-    }
-
-    size_t hayLen = wcslen(haystack);
-    size_t needleLen = wcslen(needle);
-    if (needleLen > hayLen)
-    {
-        return 0;
-    }
-
-    for (size_t i = 0; i + needleLen <= hayLen; i++)
-    {
-        if (_wcsnicmp(haystack + i, needle, needleLen) == 0)
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-// dialogLooksLikeSelectFolder uses title/default-button heuristics when no filename edit exists.
-// Uncertain dialogs return false so ordinary Open/Save keep showing files.
-static int dialogLooksLikeSelectFolder(HWND hwnd)
-{
-    if (!hwnd)
-    {
-        return 0;
-    }
-
-    WCHAR title[512];
-    ZeroMemory(title, sizeof(title));
-    GetWindowTextW(hwnd, title, sizeof(title) / sizeof(title[0]));
-
-    WCHAR buttonText[256];
-    ZeroMemory(buttonText, sizeof(buttonText));
-    HWND hOk = GetDlgItem(hwnd, IDOK);
-    if (hOk)
-    {
-        GetWindowTextW(hOk, buttonText, sizeof(buttonText) / sizeof(buttonText[0]));
-    }
-
-    // Match localized and English folder-picker chrome without treating "Open File" as folder-only.
-    // Require stronger phrases than a bare "Open" so uncertain dialogs stay false.
-    static const WCHAR *folderHints[] = {
-        L"open folder",
-        L"open directory",
-        L"select folder",
-        L"choose folder",
-        L"browse for folder",
-        L"select directory",
-        L"choose directory",
-        L"\x6253\x5f00\x6587\x4ef6\x5939", // Simplified Chinese: Open Folder
-        L"\x6253\x5f00\x76ee\x5f55", // Simplified Chinese: Open Directory
-        L"\x9009\x62e9\x6587\x4ef6\x5939", // Simplified Chinese: Select Folder
-        L"\x9009\x62e9\x76ee\x5f55", // Simplified Chinese: Select Directory
-        L"\x30d5\x30a9\x30eb\x30c0\x3092\x9078\x629e", // Japanese: Select Folder
-        L"\x30d5\x30a9\x30eb\x30c0\x3092\x958b\x304f", // Japanese: Open Folder
-    };
-
-    for (size_t i = 0; i < sizeof(folderHints) / sizeof(folderHints[0]); i++)
-    {
-        if (wideContainsInsensitive(title, folderHints[i]) || wideContainsInsensitive(buttonText, folderHints[i]))
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 // isOpenSaveDialogSelectFolderWindow is true only for confirmed folder-only dialogs.
 static int isOpenSaveDialogSelectFolderWindow(HWND hwnd)
 {
@@ -941,10 +822,7 @@ static int isOpenSaveDialogSelectFolderWindow(HWND hwnd)
     {
         return 0;
     }
-
-    // Folder-picker chrome takes precedence because Windows folder dialogs can
-    // expose the selected folder path through the same edit control as filenames.
-    return dialogLooksLikeSelectFolder(hwnd);
+    return woxDialogLooksLikeSelectFolder(hwnd);
 }
 
 typedef struct
@@ -992,22 +870,54 @@ int isOpenSaveDialogSelectFolderByPid(int pid)
     return data.found;
 }
 
-static int activateWindowForManagementHwnd(HWND hwnd);
+static HWND fileDialogWindowById(const char *windowId, int pid);
+
+int isBrowseForFolderDialogByWindowId(const char *windowId, int pid)
+{
+    HWND hwnd = fileDialogWindowById(windowId, pid);
+    if (!hwnd)
+    {
+        return 0;
+    }
+    return woxIsBrowseForFolderWindow(hwnd);
+}
+
+static int activateWindowForManagementHwnd(HWND hwnd, BOOL confirmForeground);
 
 // Resolves the captured dialog HWND and rejects stale or cross-process handles.
 static HWND fileDialogWindowById(const char *windowId, int pid)
 {
     HWND hwnd = parseWindowIdForManagement(windowId);
-    if (!hwnd || !IsWindow(hwnd) || !isOpenSaveDialogWindow(hwnd))
+    if (!hwnd || !IsWindow(hwnd))
     {
         return NULL;
     }
 
-    if (pid > 0 && getWindowPidForManagement(hwnd) != (DWORD)pid)
+    // Keep the captured hwnd when it is already the file dialog. Office 2016
+    // Save As is often a child #32770 whose GA_ROOT is WINWORD's OpusApp.
+    HWND candidate = NULL;
+    if (isOpenSaveDialogWindow(hwnd))
+    {
+        candidate = hwnd;
+    }
+    else
+    {
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (root && root != hwnd && isOpenSaveDialogWindow(root))
+        {
+            candidate = root;
+        }
+    }
+    if (!candidate)
     {
         return NULL;
     }
-    return hwnd;
+
+    if (pid > 0 && getWindowPidForManagement(candidate) != (DWORD)pid)
+    {
+        return NULL;
+    }
+    return candidate;
 }
 
 static char *dupEmptyString()
@@ -1884,37 +1794,6 @@ static int copyParentDirectoryPath(const WCHAR *fullPath, WCHAR *out, size_t out
     return out[0] != L'\0';
 }
 
-static int copyDialogDirectoryPathFromCdm(HWND hwnd, WCHAR *out, size_t outLen)
-{
-    if (!hwnd || !out || outLen == 0)
-    {
-        return 0;
-    }
-
-    WCHAR folderPath[32768];
-    ZeroMemory(folderPath, sizeof(folderPath));
-    LRESULT folderLen = SendMessageW(hwnd, CDM_GETFOLDERPATH, (WPARAM)(sizeof(folderPath) / sizeof(folderPath[0])), (LPARAM)folderPath);
-    if (folderLen > 0 && copyExistingDirectoryPathCandidate(folderPath, out, outLen))
-    {
-        return 1;
-    }
-
-    WCHAR selectedPath[32768];
-    ZeroMemory(selectedPath, sizeof(selectedPath));
-    LRESULT selectedLen = SendMessageW(hwnd, CDM_GETFILEPATH, (WPARAM)(sizeof(selectedPath) / sizeof(selectedPath[0])), (LPARAM)selectedPath);
-    if (selectedLen > 0 && selectedPath[0] != L'\0')
-    {
-        WCHAR parentPath[32768];
-        ZeroMemory(parentPath, sizeof(parentPath));
-        if (copyParentDirectoryPath(selectedPath, parentPath, sizeof(parentPath) / sizeof(parentPath[0])) && copyExistingDirectoryPathCandidate(parentPath, out, outLen))
-        {
-            return 1;
-        }
-    }
-
-    return 0;
-}
-
 typedef struct
 {
     WCHAR path[32768];
@@ -1933,15 +1812,6 @@ static BOOL CALLBACK EnumDialogPathChildProc(HWND child, LPARAM lParam)
     WCHAR className[256];
     className[0] = L'\0';
     GetClassNameW(child, className, sizeof(className) / sizeof(className[0]));
-
-    // Some hosted dialogs wrap the real common dialog in a child #32770; CDM
-    // messages must be sent to that child instead of the top-level wrapper.
-    if (wcscmp(className, L"#32770") == 0 && copyDialogDirectoryPathFromCdm(child, data->path, sizeof(data->path) / sizeof(data->path[0])))
-    {
-        data->found = 1;
-        snprintf(data->source, sizeof(data->source), "child_cdm hwnd=0x%p", child);
-        return FALSE;
-    }
 
     WCHAR text[32768];
     ZeroMemory(text, sizeof(text));
@@ -1980,6 +1850,159 @@ static int copyDialogDirectoryPathFromChildren(HWND hwnd, WCHAR *out, size_t out
     return 1;
 }
 
+// findBrowseForFolderTree locates the SHBrowseForFolder tree without walking ShellNameSpace internals.
+static HWND findBrowseForFolderTree(HWND hwnd)
+{
+    HWND tree = GetDlgItem(hwnd, WOX_BROWSE_FOLDER_TREE_ID);
+    if (woxChildHasClass(tree, L"SysTreeView32"))
+    {
+        return tree;
+    }
+    return FindWindowExW(hwnd, NULL, L"SysTreeView32", NULL);
+}
+
+// findBrowseForFolderEdit locates the folder name edit shown as "Folder:" in Move Items.
+static HWND findBrowseForFolderEdit(HWND hwnd)
+{
+    HWND edit = GetDlgItem(hwnd, WOX_BROWSE_FOLDER_EDIT_ID);
+    if (woxChildHasClass(edit, L"Edit"))
+    {
+        return edit;
+    }
+    return FindWindowExW(hwnd, NULL, L"Edit", NULL);
+}
+
+// copyBrowseForFolderPath reads the Folder edit. WM_GETTEXT is marshalled; TVM_GETITEM
+// with a local TVITEM pointer is not and crashes explorer.exe when sent cross-process.
+static int copyBrowseForFolderPath(HWND hwnd, WCHAR *out, size_t outLen)
+{
+    if (!hwnd || !out || outLen == 0)
+    {
+        return 0;
+    }
+
+    HWND edit = findBrowseForFolderEdit(hwnd);
+    if (!edit)
+    {
+        return 0;
+    }
+
+    WCHAR text[32768];
+    ZeroMemory(text, sizeof(text));
+    LRESULT n = SendMessageW(edit, WM_GETTEXT, (WPARAM)(sizeof(text) / sizeof(text[0])), (LPARAM)text);
+    if (n <= 0)
+    {
+        return 0;
+    }
+    return copyExistingDirectoryPathCandidate(text, out, outLen);
+}
+
+static HANDLE gBrowseRemoteProcess = NULL;
+static LPVOID gBrowseRemotePath = NULL;
+
+static void freeBrowseRemotePath()
+{
+    if (gBrowseRemoteProcess && gBrowseRemotePath)
+    {
+        VirtualFreeEx(gBrowseRemoteProcess, gBrowseRemotePath, 0, MEM_RELEASE);
+    }
+    if (gBrowseRemoteProcess)
+    {
+        CloseHandle(gBrowseRemoteProcess);
+        gBrowseRemoteProcess = NULL;
+    }
+    gBrowseRemotePath = NULL;
+}
+
+// copyPathIntoTargetProcess writes a UTF-16 path into the dialog process so WM_USER
+// BFFM_SETSELECTION can dereference it. Local pointers are not marshalled.
+static int copyPathIntoTargetProcess(DWORD pid, const WCHAR *wpath)
+{
+    if (pid == 0 || !wpath || wpath[0] == L'\0')
+    {
+        return 0;
+    }
+
+    freeBrowseRemotePath();
+
+    HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!process)
+    {
+        return 0;
+    }
+
+    SIZE_T bytes = (wcslen(wpath) + 1) * sizeof(WCHAR);
+    LPVOID remote = VirtualAllocEx(process, NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote)
+    {
+        CloseHandle(process);
+        return 0;
+    }
+
+    SIZE_T written = 0;
+    if (!WriteProcessMemory(process, remote, wpath, bytes, &written) || written != bytes)
+    {
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        CloseHandle(process);
+        return 0;
+    }
+
+    gBrowseRemoteProcess = process;
+    gBrowseRemotePath = remote;
+    return 1;
+}
+
+// navigateBrowseForFolderWindow selects a folder in SHBrowseForFolder without confirming the dialog.
+// Pressing IDOK here would immediately Move/Copy the original items. BFFM_SETSELECTION is WM_USER
+// and must point at memory in the target process; a local path/PIDL pointer crashes explorer.exe.
+static int navigateBrowseForFolderWindow(HWND hwnd, const WCHAR *wpath, FileDialogNavigationDiagnosticC *diagnostic)
+{
+    if (!hwnd || !wpath || wpath[0] == L'\0')
+    {
+        return 0;
+    }
+
+    if (diagnostic)
+    {
+        diagnostic->route = 5;
+        diagnostic->directControlFound = findBrowseForFolderTree(hwnd) != NULL || findBrowseForFolderEdit(hwnd) != NULL;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    int remote = copyPathIntoTargetProcess(pid, wpath);
+    HWND edit = findBrowseForFolderEdit(hwnd);
+    if (diagnostic)
+    {
+        diagnostic->directControlFound = edit != NULL || diagnostic->directControlFound;
+        diagnostic->directSetResult = remote;
+    }
+
+    // The browse dialog may still be initializing on first focus. Retry selection
+    // without clicking Move/OK. Enter is sent to the Folder edit only.
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        if (attempt > 0)
+        {
+            Sleep(80);
+        }
+        if (remote)
+        {
+            SendMessageW(hwnd, BFFM_SETEXPANDED, TRUE, (LPARAM)gBrowseRemotePath);
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, (LPARAM)gBrowseRemotePath);
+        }
+        if (edit)
+        {
+            SendMessageW(edit, WM_SETTEXT, 0, (LPARAM)wpath);
+            SendMessageW(edit, WM_CHAR, VK_RETURN, 0);
+        }
+    }
+
+    int ok = remote || edit != NULL;
+    freeBrowseRemotePath();
+    return ok;
+}
+
 static char *getDialogDirectoryPathByWindow(HWND hwnd)
 {
     if (!isOpenSaveDialogWindow(hwnd))
@@ -1987,11 +2010,17 @@ static char *getDialogDirectoryPathByWindow(HWND hwnd)
         return dupEmptyString();
     }
 
-    WCHAR cdmPath[32768];
-    ZeroMemory(cdmPath, sizeof(cdmPath));
-    if (copyDialogDirectoryPathFromCdm(hwnd, cdmPath, sizeof(cdmPath) / sizeof(cdmPath[0])))
+    if (woxIsBrowseForFolderWindow(hwnd))
     {
-        return copyUtf8FromWide(cdmPath);
+        WCHAR browsePath[32768];
+        ZeroMemory(browsePath, sizeof(browsePath));
+        if (copyBrowseForFolderPath(hwnd, browsePath, sizeof(browsePath) / sizeof(browsePath[0])))
+        {
+            return copyUtf8FromWide(browsePath);
+        }
+        // Never EnumChildWindows or UIA-walk SHBrowseForFolder. Those recurse into
+        // ShellNameSpace and crash explorer.exe.
+        return dupEmptyString();
     }
 
     WCHAR childPath[32768];
@@ -2001,8 +2030,8 @@ static char *getDialogDirectoryPathByWindow(HWND hwnd)
         return copyUtf8FromWide(childPath);
     }
 
-    // Modern Common Item Dialogs do not always respond to CDM_GETFOLDERPATH.
-    // UI Automation can still expose the address edit value without changing focus.
+    // UI Automation can expose the address edit value without changing focus. It is
+    // the last resort because it is by far the slowest probe here.
     WCHAR uiaPath[32768];
     ZeroMemory(uiaPath, sizeof(uiaPath));
     if (copyUiaDialogDirectoryPath(hwnd, uiaPath, sizeof(uiaPath) / sizeof(uiaPath[0])))
@@ -2030,6 +2059,12 @@ char *getFileDialogPathByWindowId(const char *windowId, int pid)
 	if (!hwnd || !IsWindow(hwnd))
 	{
 		return dupEmptyString();
+	}
+
+	HWND root = GetAncestor(hwnd, GA_ROOT);
+	if (root)
+	{
+		hwnd = root;
 	}
 
 	DWORD hwndPid = 0;
@@ -2179,28 +2214,6 @@ static HWND findFileNameEdit(HWND hDialog)
     return NULL;
 }
 
-// setCommonDialogFileName asks the dialog manager to update edt1 and records its observable response.
-static int setCommonDialogFileName(HWND hwnd, const WCHAR *value, FileDialogNavigationDiagnosticC *diagnostic)
-{
-    if (!hwnd || !value || value[0] == L'\0')
-    {
-        return 0;
-    }
-
-    LRESULT setResult = SendMessageW(hwnd, CDM_SETCONTROLTEXT, 0x0480, (LPARAM)value);
-    WCHAR current[32768];
-    ZeroMemory(current, sizeof(current));
-    LRESULT currentChars = SendMessageW(hwnd, CDM_GETSPEC, (WPARAM)(sizeof(current) / sizeof(current[0])), (LPARAM)current);
-    int matched = _wcsicmp(current, value) == 0;
-    if (diagnostic)
-    {
-        diagnostic->cdmSetResult = (int)setResult;
-        diagnostic->cdmGetSpecChars = (int)currentChars;
-        diagnostic->cdmMatched = matched;
-    }
-    return matched;
-}
-
 static int navigateFileDialogWindow(HWND hwnd, const char *path, FileDialogNavigationDiagnosticC *diagnostic)
 {
     ULONGLONG startedAt = GetTickCount64();
@@ -2216,13 +2229,6 @@ static int navigateFileDialogWindow(HWND hwnd, const char *path, FileDialogNavig
     }
 
     if (!hwnd || !isOpenSaveDialogWindow(hwnd))
-    {
-        if (diagnostic)
-            diagnostic->totalElapsedMs = GetTickCount64() - startedAt;
-        return 0;
-    }
-
-    if (!activateWindowForManagementHwnd(hwnd))
     {
         if (diagnostic)
             diagnostic->totalElapsedMs = GetTickCount64() - startedAt;
@@ -2245,47 +2251,31 @@ static int navigateFileDialogWindow(HWND hwnd, const char *path, FileDialogNavig
     }
     MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
 
-    ULONGLONG directStartedAt = GetTickCount64();
-    HWND hEdit = findFileNameEdit(hwnd);
-    int directFileNameSet = 0;
-    if (diagnostic)
-        diagnostic->directControlFound = hEdit != NULL;
-    if (hEdit)
+    // Browse-for-folder navigation uses SendMessage (BFFM_SETSELECTION) and must
+    // not depend on winning the foreground; clicking IDOK would confirm Move/Copy.
+    if (woxIsBrowseForFolderWindow(hwnd))
     {
-        LRESULT setResult = SendMessageW(hEdit, WM_SETTEXT, 0, (LPARAM)wpath);
+        ULONGLONG browseStartedAt = GetTickCount64();
+        int ok = navigateBrowseForFolderWindow(hwnd, wpath, diagnostic);
         if (diagnostic)
-            diagnostic->directSetResult = (int)setResult;
-        directFileNameSet = 1;
-    }
-    else
-    {
-        directFileNameSet = setCommonDialogFileName(hwnd, wpath, diagnostic);
-    }
-    if (diagnostic)
-        diagnostic->directElapsedMs = GetTickCount64() - directStartedAt;
-
-    if (directFileNameSet)
-    {
-        if (diagnostic)
-            diagnostic->route = hEdit ? 1 : 2;
-        // Trigger command
-        HWND hButton = GetDlgItem(hwnd, IDOK);
-        if (hButton)
         {
-            SendMessage(hwnd, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)hButton);
+            diagnostic->directElapsedMs = GetTickCount64() - browseStartedAt;
+            diagnostic->totalElapsedMs = GetTickCount64() - startedAt;
         }
-        else
-        {
-            PostMessage(hEdit, WM_KEYDOWN, VK_RETURN, 0);
-            PostMessage(hEdit, WM_KEYUP, VK_RETURN, 0);
-        }
-
         free(wpath);
+        return ok;
+    }
+
+    if (!activateWindowForManagementHwnd(hwnd, TRUE))
+    {
         if (diagnostic)
             diagnostic->totalElapsedMs = GetTickCount64() - startedAt;
-        return 1;
+        free(wpath);
+        return 0;
     }
 
+    // Submitting the filename/folder field can accept and close a folder
+    // picker. Navigation must use the address bar, never IDOK.
     if (setUiaDialogAddress(hwnd, wpath, diagnostic))
     {
         if (diagnostic)
@@ -2361,7 +2351,7 @@ static int setFileDialogFileName(HWND hwnd, const char *path)
 		return 0;
 	}
 
-	if (!activateWindowForManagementHwnd(hwnd))
+	if (!activateWindowForManagementHwnd(hwnd, TRUE))
 	{
 		return 0;
 	}
@@ -2448,8 +2438,8 @@ typedef struct
     HWND foundWindow;
 } FindWindowData;
 
-// Raises one exact top-level window and reports whether Windows accepted it as foreground.
-static int activateWindowForManagementHwnd(HWND hwnd)
+// Raises one exact top-level window. A foreground request can complete asynchronously.
+static int activateWindowForManagementHwnd(HWND hwnd, BOOL confirmForeground)
 {
     if (!hwnd || !IsWindow(hwnd))
     {
@@ -2466,39 +2456,20 @@ static int activateWindowForManagementHwnd(HWND hwnd)
         ShowWindow(hwnd, SW_SHOW);
     }
 
-    HWND foreground = GetForegroundWindow();
-    DWORD currentThreadId = GetCurrentThreadId();
-    DWORD foregroundThreadId = foreground ? GetWindowThreadProcessId(foreground, NULL) : 0;
-    DWORD targetThreadId = GetWindowThreadProcessId(hwnd, NULL);
-    BOOL attachedForeground = FALSE;
-    BOOL attachedTarget = FALSE;
-
-    if (foregroundThreadId != 0 && foregroundThreadId != currentThreadId)
-    {
-        attachedForeground = AttachThreadInput(currentThreadId, foregroundThreadId, TRUE);
-    }
-    if (targetThreadId != 0 && targetThreadId != currentThreadId && targetThreadId != foregroundThreadId)
-    {
-        attachedTarget = AttachThreadInput(currentThreadId, targetThreadId, TRUE);
-    }
+    WoxWindowThreadInputAttachment attachment = wox_window_attach_thread_input((uintptr_t)hwnd, WOX_THREAD_INPUT_CURRENT_TO_QUEUES);
 
     SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    SetForegroundWindow(hwnd);
+    BOOL requested = SetForegroundWindow(hwnd);
     BringWindowToTop(hwnd);
     SetActiveWindow(hwnd);
-    SetFocus(hwnd);
+    // Activation lets the application restore its editor focus. Focusing the
+    // top-level HWND here steals Ctrl+V from child controls such as Scintilla.
 
-    if (attachedTarget)
-    {
-        AttachThreadInput(currentThreadId, targetThreadId, FALSE);
-    }
-    if (attachedForeground)
-    {
-        AttachThreadInput(currentThreadId, foregroundThreadId, FALSE);
-    }
+    wox_window_detach_thread_input(&attachment);
 
     HWND actualForeground = GetForegroundWindow();
-    return actualForeground && rootWindowForManagement(actualForeground) == hwnd;
+    return (!confirmForeground && requested) ||
+           (actualForeground && rootWindowForManagement(actualForeground) == hwnd);
 }
 
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
@@ -2537,7 +2508,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
     return TRUE; // Continue enumeration
 }
 
-int activateWindowByPid(int pid)
+static int activateWindowByPidWithConfirmation(int pid, BOOL confirmForeground)
 {
     if (pid <= 0)
     {
@@ -2556,13 +2527,36 @@ int activateWindowByPid(int pid)
         return 0; // Window not found
     }
 
-    return activateWindowForManagementHwnd(data.foundWindow);
+    return activateWindowForManagementHwnd(data.foundWindow, confirmForeground);
+}
+
+int activateWindowByPid(int pid)
+{
+    return activateWindowByPidWithConfirmation(pid, TRUE);
+}
+
+static int activateWindowForManagementWithConfirmation(const char *windowId, int pid, BOOL confirmForeground)
+{
+    if (!windowId || !*windowId)
+    {
+        return activateWindowByPidWithConfirmation(pid, confirmForeground);
+    }
+    HWND hwnd = parseWindowIdForManagement(windowId);
+    if (!isManageableWindowForManagement(hwnd) || (pid > 0 && getWindowPidForManagement(hwnd) != (DWORD)pid))
+    {
+        return 0;
+    }
+    return activateWindowForManagementHwnd(hwnd, confirmForeground);
 }
 
 int activateWindowForManagement(const char *windowId, int pid)
 {
-    HWND hwnd = resolveWindowForManagement(windowId, pid);
-    return activateWindowForManagementHwnd(hwnd);
+    return activateWindowForManagementWithConfirmation(windowId, pid, TRUE);
+}
+
+int requestCapturedWindowActivation(const char *windowId, int pid)
+{
+    return activateWindowForManagementWithConfirmation(windowId, pid, FALSE);
 }
 
 typedef struct

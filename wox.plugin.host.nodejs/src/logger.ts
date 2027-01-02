@@ -1,12 +1,12 @@
 import winston from "winston"
-import WebSocket from "ws"
+import type { HostConnection } from "./ipc"
 import { PluginJsonRpcTypeSystemLog } from "./jsonrpc"
 import crypto from "crypto"
 import { TraceIdKey } from "./trace"
 import { Context } from "@wox-launcher/wox-plugin"
 
 const logDirectory = process.argv[3]
-let ws: WebSocket | undefined = undefined
+let ws: HostConnection | undefined = undefined
 
 const winstonLogger = winston.createLogger({
   level: "info",
@@ -14,7 +14,14 @@ const winstonLogger = winston.createLogger({
     winston.format.timestamp({ format: "YYYY-MM-DD HH:mm:ss.SSS" }),
     winston.format.printf(info => `${info.timestamp} ${info.message}`)
   ),
-  transports: [new winston.transports.File({ filename: "node.log", dirname: logDirectory })]
+  transports: [
+    new winston.transports.File({
+      filename: "node.log",
+      dirname: logDirectory,
+      maxsize: 5 * 1024 * 1024,
+      maxFiles: 2
+    })
+  ]
 })
 
 function log(ctx: Context, level: string, msg: string) {
@@ -34,6 +41,9 @@ function log(ctx: Context, level: string, msg: string) {
 }
 
 export const logger = {
+  warn: (ctx: Context, msg: string) => {
+    log(ctx, "warn", msg)
+  },
   debug: (ctx: Context, msg: string) => {
     log(ctx, "debug", msg)
   },
@@ -43,7 +53,7 @@ export const logger = {
   error: (ctx: Context, msg: string) => {
     log(ctx, "error", msg)
   },
-  updateWebSocket: (newWs: WebSocket | undefined) => {
+  updateConnection: (newWs: HostConnection | undefined) => {
     ws = newWs
   }
 }

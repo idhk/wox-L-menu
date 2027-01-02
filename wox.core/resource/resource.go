@@ -1,6 +1,7 @@
 package resource
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"fmt"
@@ -10,30 +11,48 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"wox/internal/assetfs"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 //go:embed hosts
-var HostFS embed.FS
+var rawHostFS embed.FS
 
-//go:embed lang
-var LangFS embed.FS
+var HostFS = assetfs.New(rawHostFS)
+
+//go:embed lang/en_US.json lang/zh_CN.json
+var rawLangFS embed.FS
+
+var LangFS = assetfs.New(rawLangFS)
 
 //go:embed themes
-var ThemeFS embed.FS
+var rawThemeFS embed.FS
 
-//go:embed app.png
-var appIcon []byte
+var ThemeFS = assetfs.New(rawThemeFS)
 
-//go:embed app.ico
-var appIconWindows []byte
+//go:embed app.png app.ico
+var rawIconFS embed.FS
+
+var iconFS = assetfs.New(rawIconFS)
+var appIcon = sync.OnceValue(func() []byte { return iconFS.MustReadFile("app.png") })
+var appIconWindows = sync.OnceValue(func() []byte { return iconFS.MustReadFile("app.ico") })
 
 //go:embed others
-var OthersFS embed.FS
+var rawOthersFS embed.FS
+
+var OthersFS = assetfs.New(rawOthersFS)
+
+//go:embed ai
+var rawAIFS embed.FS
+
+var AIFS = assetfs.New(rawAIFS)
 
 var embedThemes = []string{}
 
-func Extract(ctx context.Context) error {
+// Extract installs embedded resources, excluding other entries managed by a feature.
+func Extract(ctx context.Context, skipOther func(string) bool) error {
 	start := util.GetSystemTimestamp()
 
 	// hosts
@@ -44,23 +63,30 @@ func Extract(ctx context.Context) error {
 			return rmErr
 		}
 	}
-	extractHostErr := extractFiles(ctx, HostFS, hostDirectory, "hosts", false)
+
+	extractHostErr := extractFiles(HostFS, hostDirectory, "hosts", nil)
 	if extractHostErr != nil {
 		return extractHostErr
 	}
 
-	// others
-	othersDirectory := util.GetLocation().GetOthersDirectory()
-	if util.IsDirExists(othersDirectory) {
-		rmErr := os.RemoveAll(othersDirectory)
-		if rmErr != nil {
-			return rmErr
-		}
-	}
-	// Enable recursive extraction for nested directories such as others/dictation and others/woxmr.
-	othersErr := extractFiles(ctx, OthersFS, othersDirectory, "others", true)
+	othersErr := extractOtherFiles(util.GetLocation().GetOthersDirectory(), skipOther)
 	if othersErr != nil {
 		return othersErr
+	}
+
+	// Built-in skills must be available in installed builds, not only in the source tree.
+	for _, name := range []string{"wox-plugin-creator", "wox-theme-creator"} {
+		if _, err := AIFS.ReadFile("ai/skills/" + name + "/SKILL.md"); err != nil {
+			return fmt.Errorf("embedded %s skill is missing; run make sync-ai-skills: %w", name, err)
+		}
+		builtinSkillDirectory := path.Join(util.GetLocation().GetAISkillsDirectory(), name)
+		if err := os.RemoveAll(builtinSkillDirectory); err != nil {
+			return err
+		}
+	}
+	aiErr := extractFiles(AIFS, filepath.Dir(util.GetLocation().GetAISkillsDirectory()), "ai", nil)
+	if aiErr != nil {
+		return aiErr
 	}
 
 	// themes
@@ -73,7 +99,30 @@ func Extract(ctx context.Context) error {
 	return nil
 }
 
-func extractFiles(ctx context.Context, fs embed.FS, extractDirectory string, filePath string, recursive bool) error {
+// extractOtherFiles leaves feature-managed entries available for their own cleanup.
+func extractOtherFiles(directory string, skip func(string) bool) error {
+	if skip == nil {
+		if err := os.RemoveAll(directory); err != nil {
+			return err
+		}
+	} else {
+		entries, err := os.ReadDir(directory)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, entry := range entries {
+			if !skip(entry.Name()) {
+				if err := os.RemoveAll(filepath.Join(directory, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return extractFiles(OthersFS, directory, "others", skip)
+}
+
+// extractFiles mirrors one embedded tree and applies skip only to its immediate entries.
+func extractFiles(fs assetfs.FS, extractDirectory string, filePath string, skip func(string) bool) error {
 	dir, err := fs.ReadDir(filePath)
 	if err != nil {
 		return err
@@ -89,8 +138,11 @@ func extractFiles(ctx context.Context, fs embed.FS, extractDirectory string, fil
 	}
 
 	for _, entry := range dir {
-		if entry.IsDir() && recursive {
-			extractErr := extractFiles(ctx, fs, extractDirectory, path.Join(filePath, entry.Name()), recursive)
+		if skip != nil && skip(entry.Name()) {
+			continue
+		}
+		if entry.IsDir() {
+			extractErr := extractFiles(fs, extractDirectory, path.Join(filePath, entry.Name()), nil)
 			if extractErr != nil {
 				return extractErr
 			}
@@ -152,57 +204,66 @@ func GetEmbedThemes(ctx context.Context) []string {
 	return embedThemes
 }
 
-// GetDictationFile returns the embedded dictation resource bytes by name.
-func GetDictationFile(name string) ([]byte, error) {
-	return OthersFS.ReadFile(path.Join("others", "dictation", name))
-}
-
-// GetDictationResourcePath returns the extracted path for a dictation resource.
-func GetDictationResourcePath(name string) string {
-	return filepath.Join(util.GetLocation().GetOthersDirectory(), "dictation", filepath.FromSlash(name))
-}
-
 func GetAppIcon() []byte {
 	if util.IsWindows() {
-		return appIconWindows
+		return appIconWindows()
 	}
 
-	return appIcon
+	return appIcon()
 }
 
 // GetAppIconPNG returns the cross-platform PNG used by application UI surfaces.
 func GetAppIconPNG() []byte {
-	return appIcon
+	return appIcon()
+}
+
+// InstallLinuxDesktopIcon writes the user icon before GTK starts. gtk_init loads
+// this path and prints a warning when the file is missing, and the production
+// bootstrap process exits before EnsureLinuxDesktopIcon can run. This write does
+// not refresh the icon cache or open the process logger.
+func InstallLinuxDesktopIcon() {
+	_ = installLinuxDesktopIconFile()
 }
 
 // EnsureLinuxDesktopIcon installs Wox's icon into the user icon theme so the
 // generated desktop entry resolves correctly for AppImage and manual binaries.
 func EnsureLinuxDesktopIcon(ctx context.Context) {
+	if err := installLinuxDesktopIconFile(); err != nil {
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to install Linux desktop icon: %s", err.Error()))
+		return
+	}
 	if !util.IsLinux() {
-		return
-	}
-
-	iconPath, err := util.LinuxDesktopIconPath()
-	if err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to get Linux desktop icon path: %s", err.Error()))
-		return
-	}
-
-	if err := os.MkdirAll(filepath.Dir(iconPath), 0755); err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to create Linux desktop icon directory: %s", err.Error()))
-		return
-	}
-	if err := os.WriteFile(iconPath, appIcon, 0644); err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to write Linux desktop icon: %s", err.Error()))
 		return
 	}
 
 	iconThemePath, err := util.LinuxIconThemePath()
 	if err != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to get Linux icon theme path: %s", err.Error()))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to get Linux icon theme path: %s", diagnostic.ErrorKind(err)))
 		return
 	}
 	if err := exec.Command("gtk-update-icon-cache", "-q", "-t", "-f", iconThemePath).Run(); err != nil {
 		util.GetLogger().Warn(ctx, fmt.Sprintf("failed to update Linux icon cache: %s", err.Error()))
 	}
+}
+
+// installLinuxDesktopIconFile writes the hicolor PNG when it is missing or stale.
+func installLinuxDesktopIconFile() error {
+	if !util.IsLinux() {
+		return nil
+	}
+
+	iconPath, err := util.LinuxDesktopIconPath()
+	if err != nil {
+		return fmt.Errorf("failed to get Linux desktop icon path: %w", err)
+	}
+	if existing, readErr := os.ReadFile(iconPath); readErr == nil && bytes.Equal(existing, appIcon()) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(iconPath), 0755); err != nil {
+		return fmt.Errorf("failed to create Linux desktop icon directory: %w", err)
+	}
+	if err := os.WriteFile(iconPath, appIcon(), 0644); err != nil {
+		return fmt.Errorf("failed to write Linux desktop icon: %w", err)
+	}
+	return nil
 }

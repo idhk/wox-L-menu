@@ -8,10 +8,11 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
-	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
 	"wox/plugin"
 	"wox/util"
+	"wox/util/diagnostic"
 	shellutil "wox/util/shell"
 
 	"github.com/google/uuid"
@@ -36,7 +37,7 @@ func (s *ShellPlugin) buildExecuteAsAdministratorAction(data shellContextData) p
 	return plugin.QueryResultAction{
 		Id:                     "execute_as_administrator",
 		Name:                   "i18n:plugin_shell_execute_as_administrator",
-		Icon:                   common.PermissionIcon,
+		Icon:                   icons.Get(icons.ActionRunAsAdministrator),
 		PreventHideAfterAction: false,
 		ContextData:            s.buildActionContextData("", data.HistoryID, data.Command, data.Interpreter, data.Title, data.WorkingDirectory),
 		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -55,22 +56,22 @@ func (s *ShellPlugin) executeCommandAsAdministrator(ctx context.Context, data sh
 	data.WorkingDirectory = s.resolveExecutionWorkingDirectory(ctx, data.WorkingDirectory, true)
 
 	launch := buildElevatedShellLaunch(data.Interpreter, data.Command, data.WorkingDirectory)
-	s.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("Executing shell command as administrator: %s with interpreter: %s", data.Command, data.Interpreter))
+	s.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("Executing shell command as administrator with interpreter: %s", diagnosticInterpreterLabel(data.Interpreter)))
 
 	wait, err := shellutil.RunElevated(launch.File, launch.Parameters, launch.Directory)
 	if err != nil {
 		if shellutil.IsElevationCancelled(err) {
 			s.api.Log(ctx, plugin.LogLevelInfo, "Administrator elevation cancelled")
-			s.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_cancelled"))
+			s.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_cancelled")})
 			return
 		}
-		s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to start elevated command: %s", err.Error()))
-		s.api.Notify(ctx, fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_failed"), err.Error()))
+		s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to start elevated command: %s", diagnostic.ErrorKind(err)))
+		s.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_failed"), err.Error())})
 		return
 	}
 
 	data.Background = true
-	s.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_started"))
+	s.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: i18n.GetI18nManager().TranslateWox(ctx, "plugin_shell_execute_as_administrator_started")})
 
 	historyID := uuid.NewString()
 	startTime := time.Now()
@@ -87,13 +88,13 @@ func (s *ShellPlugin) executeCommandAsAdministrator(ctx context.Context, data sh
 		StartTime:        startTime.UnixMilli(),
 	}); err != nil {
 		historyCreated = false
-		s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to create elevated shell history: %s", err.Error()))
+		s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to create elevated shell history: %s", diagnostic.ErrorKind(err)))
 	}
 
 	if wait == nil {
 		if historyCreated {
 			if updateErr := s.historyManager.UpdateStatus(ctx, historyID, "completed", 0, time.Now().UnixMilli(), time.Since(startTime).Milliseconds()); updateErr != nil {
-				s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to update elevated shell history: %s", updateErr.Error()))
+				s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to update elevated shell history: %s", diagnostic.ErrorKind(updateErr)))
 			}
 		}
 		return
@@ -104,7 +105,7 @@ func (s *ShellPlugin) executeCommandAsAdministrator(ctx context.Context, data sh
 		endTime := time.Now()
 		status := "completed"
 		if waitErr != nil {
-			s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Elevated command failed: %s", waitErr.Error()))
+			s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Elevated command failed: %s", diagnostic.ErrorKind(waitErr)))
 			status = "failed"
 			if exitCode == 0 {
 				exitCode = 1
@@ -117,7 +118,7 @@ func (s *ShellPlugin) executeCommandAsAdministrator(ctx context.Context, data sh
 		}
 		if historyCreated {
 			if updateErr := s.historyManager.UpdateStatus(ctx, historyID, status, exitCode, endTime.UnixMilli(), endTime.Sub(startTime).Milliseconds()); updateErr != nil {
-				s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to update elevated shell history: %s", updateErr.Error()))
+				s.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to update elevated shell history: %s", diagnostic.ErrorKind(updateErr)))
 			}
 		}
 		s.notifyCommandFinished(ctx, data, status, exitCode)

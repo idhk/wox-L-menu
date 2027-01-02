@@ -48,7 +48,7 @@ class ToolbarMsgAction:
     action: Optional[Callable[[Context, ToolbarMsgActionContext], Awaitable[None] | None]] = None
     #: Unique action id. Wox will backfill one when omitted.
     id: str = field(default="")
-    #: Optional action icon.
+    #: Optional action icon. Defaults to Wox's execute icon when omitted.
     icon: WoxImage = field(default_factory=WoxImage)
     #: Optional hotkey label shown in the toolbar.
     hotkey: str = field(default="")
@@ -76,18 +76,22 @@ class ToolbarMsgAction:
 class ToolbarMsg:
     """Toolbar msg payload sent through PublicAPI.show_toolbar_msg()."""
 
-    #: Unique toolbar msg id within the current plugin. Reusing it updates the msg in place.
+    #: Each plugin has one current message per window; a new message replaces it regardless of id.
     id: str
     #: Primary text shown in the toolbar.
     title: str
     #: Optional icon shown before the title.
     icon: WoxImage = field(default_factory=WoxImage)
-    #: Optional 0-100 progress value for determinate progress.
+    #: Optional determinate progress, clamped to 0-100; indeterminate takes precedence.
     progress: Optional[int] = field(default=None)
     #: Show an indeterminate spinner when progress is ongoing but no percentage is available.
     indeterminate: bool = field(default=False)
     #: Optional actions rendered on the right side of the toolbar.
     actions: List[ToolbarMsgAction] = field(default_factory=list)
+    #: Suppress both an explicit icon and the default plugin icon.
+    hide_icon: bool = field(default=False)
+    #: Keep the message until explicitly cleared or the plugin context is left.
+    is_persist: bool = field(default=False)
 
     def to_json(self) -> str:
         """Serialize the toolbar msg to the host payload format."""
@@ -96,8 +100,10 @@ class ToolbarMsg:
                 "Id": self.id,
                 "Title": self.title,
                 "Icon": json.loads(self.icon.to_json()),
+                "HideIcon": self.hide_icon,
                 "Progress": self.progress,
                 "Indeterminate": self.indeterminate,
+                "IsPersist": self.is_persist,
                 "Actions": [action.to_dict() for action in self.actions],
             }
         )

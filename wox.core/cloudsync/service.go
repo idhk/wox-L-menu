@@ -15,6 +15,7 @@ type Service struct {
 	KeyManager     *KeyManager
 	DeviceProvider CloudSyncDeviceProvider
 	HistoryStore   CloudSyncHistoryStore
+	BlobService    *BlobSyncService
 }
 
 type ServiceStatus struct {
@@ -54,10 +55,15 @@ func GetService() *Service {
 }
 
 func (s *Service) StartManager(ctx context.Context) {
-	if s == nil || s.Manager == nil {
+	if s == nil {
 		return
 	}
-	s.Manager.Start(ctx)
+	if s.BlobService != nil {
+		s.BlobService.StartWorker(ctx)
+	}
+	if s.Manager != nil {
+		s.Manager.Start(ctx)
+	}
 }
 
 // UpdateCurrentDevice refreshes server-side metadata for the local device without requiring a sync pass.
@@ -126,19 +132,22 @@ func (s *Service) ResetLocalState(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	var resetErr error
 	if s.Manager != nil {
-		s.Manager.Stop(ctx)
+		release, err := s.Manager.beginReset(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 	if s.KeyManager != nil {
 		if err := s.KeyManager.ClearLocalKey(ctx); err != nil {
-			resetErr = err
+			return err
 		}
 	}
-	if err := ResetCloudSyncState(ctx); err != nil {
-		return err
+	if s.BlobService != nil {
+		s.BlobService.ResetAccountState()
 	}
-	return resetErr
+	return ResetCloudSyncState(ctx)
 }
 
 func (s *Service) Status(ctx context.Context) ServiceStatus {
@@ -178,4 +187,25 @@ func (s *Service) Status(ctx context.Context) ServiceStatus {
 	}
 
 	return status
+}
+
+func (s *Service) ListPluginBackups(ctx context.Context) ([]CloudSyncPluginBackupSummary, error) {
+	if s == nil || s.Manager == nil {
+		return nil, fmt.Errorf("cloud sync is not configured")
+	}
+	return s.Manager.ListPluginBackups(ctx)
+}
+
+func (s *Service) RestorePluginBackup(ctx context.Context, pluginID string) (CloudSyncPluginBackupRestoreResult, error) {
+	if s == nil || s.Manager == nil {
+		return CloudSyncPluginBackupRestoreResult{}, fmt.Errorf("cloud sync is not configured")
+	}
+	return s.Manager.RestorePluginBackup(ctx, pluginID)
+}
+
+func (s *Service) DeletePluginBackup(ctx context.Context, pluginID string) error {
+	if s == nil || s.Manager == nil {
+		return fmt.Errorf("cloud sync is not configured")
+	}
+	return s.Manager.DeletePluginBackup(ctx, pluginID)
 }

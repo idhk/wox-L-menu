@@ -16,6 +16,7 @@ import (
 // Windows/Darwin implementations that use Cmd+C/Cmd+V.
 const (
 	evKeyLeftCtrlCode  = 29
+	evKeyLeftShiftCode = 42
 	evKeyCodeC         = 46
 	evKeyCodeV         = 47
 	evKeyBackspaceCode = 14
@@ -28,15 +29,18 @@ const (
 // simulateCopy injects Ctrl+C via the uinput virtual keyboard to trigger
 // a system-level copy operation. This requires uinput write access.
 func simulateCopy() error {
-	waitModifiersRelease()
-	return simulateCtrlKeyCombo(evKeyCodeC, "copy")
+	return simulateCtrlKeyCombo(evKeyCodeC, "copy", false, nil)
 }
 
 // simulatePaste injects Ctrl+V via the uinput virtual keyboard to trigger
 // a system-level paste operation. This requires uinput write access.
 func simulatePaste() error {
-	waitModifiersRelease()
-	return simulateCtrlKeyCombo(evKeyCodeV, "paste")
+	return simulateCtrlKeyCombo(evKeyCodeV, "paste", false, nil)
+}
+
+// SimulateWaylandPasteAfterFocus confirms the target after the virtual keyboard is ready.
+func SimulateWaylandPasteAfterFocus(focus func() error) error {
+	return simulateCtrlKeyCombo(evKeyCodeV, "paste", false, func(int) error { return focus() })
 }
 
 // simulateBackspace injects a Backspace key press+release via the uinput
@@ -79,39 +83,51 @@ func waitModifiersRelease() {
 	}
 }
 
-// simulateCtrlKeyCombo injects a Ctrl+key press+release sequence via uinput.
-// The sequence is: Ctrl down → key down → syn → key up → syn → Ctrl up → syn.
-func simulateCtrlKeyCombo(keyCode int, label string) error {
+var uinputCtrlComboMu sync.Mutex
+
+// simulateCtrlKeyCombo keeps concurrent copy and paste chords from interleaving.
+func simulateCtrlKeyCombo(keyCode uint16, label string, shift bool, beforeSend func(int) error) error {
+	waitModifiersRelease()
 	fd, err := ensureUinputDevice()
 	if err != nil {
 		return err
 	}
 
-	// Ctrl down
-	if err := writeUinputEvent(fd, evKeyEventType, uint16(evKeyLeftCtrlCode), int32(evKeyDownValue)); err != nil {
-		return fmt.Errorf("%s: ctrl press failed: %w", label, err)
-	}
-	// key down
-	if err := writeUinputEvent(fd, evKeyEventType, uint16(keyCode), int32(evKeyDownValue)); err != nil {
-		return fmt.Errorf("%s: key press failed: %w", label, err)
-	}
-	// sync (flush the press events)
-	if err := writeUinputEvent(fd, evSynTypeCode, evSynReportCode, 0); err != nil {
-		return fmt.Errorf("%s: syn after press failed: %w", label, err)
-	}
-	// key up
-	if err := writeUinputEvent(fd, evKeyEventType, uint16(keyCode), int32(evKeyUpValue)); err != nil {
-		return fmt.Errorf("%s: key release failed: %w", label, err)
-	}
-	// Ctrl up
-	if err := writeUinputEvent(fd, evKeyEventType, uint16(evKeyLeftCtrlCode), int32(evKeyUpValue)); err != nil {
-		return fmt.Errorf("%s: ctrl release failed: %w", label, err)
-	}
-	// sync (flush the release events)
-	if err := writeUinputEvent(fd, evSynTypeCode, evSynReportCode, 0); err != nil {
-		return fmt.Errorf("%s: syn after release failed: %w", label, err)
+	uinputCtrlComboMu.Lock()
+	defer uinputCtrlComboMu.Unlock()
+	if err := writeCtrlKeyCombo(fd, keyCode, shift, beforeSend); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
 	}
 	return nil
+}
+
+// writeCtrlKeyCombo puts modifiers before the key and releases them in reverse order.
+func writeCtrlKeyCombo(fd int, keyCode uint16, shift bool, beforeSend func(int) error) error {
+	if beforeSend != nil {
+		if err := beforeSend(fd); err != nil {
+			return err
+		}
+	}
+
+	keys := []uint16{evKeyLeftCtrlCode}
+	if shift {
+		keys = append(keys, evKeyLeftShiftCode)
+	}
+	keys = append(keys, keyCode)
+	for _, key := range keys {
+		if err := writeUinputEvent(fd, evKeyEventType, key, evKeyDownValue); err != nil {
+			return fmt.Errorf("key %d press failed: %w", key, err)
+		}
+	}
+	if err := writeUinputEvent(fd, evSynTypeCode, evSynReportCode, 0); err != nil {
+		return fmt.Errorf("sync after press failed: %w", err)
+	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		if err := writeUinputEvent(fd, evKeyEventType, keys[i], evKeyUpValue); err != nil {
+			return fmt.Errorf("key %d release failed: %w", keys[i], err)
+		}
+	}
+	return writeUinputEvent(fd, evSynTypeCode, evSynReportCode, 0)
 }
 
 // evdev LED ioctl: EVIOCGLED(len) = _IOC(_IOC_READ, 'E', 0x19, len)
@@ -178,13 +194,8 @@ func isCapsLockEnabled() bool {
 // currently physically pressed. This is used by the CapsLock combo handler
 // to wait for key release before triggering the callback.
 func isKeyPressed(key Key) bool {
-	if key == KeyCapsLock {
-		// CapsLock is a lock key, not a press-and-hold key. The evdev key
-		// state bitmap tracks the physical press state, not the toggle state.
-		// For CapsLock, we check the LED state instead.
-		return isCapsLockEnabled()
-	}
-
+	// CapsLock must use EVIOCGKEY too: its LED can remain on after release,
+	// which would make combo callbacks wait until the release timeout.
 	code, err := keyToEvdevKeyCode(key)
 	if err != nil {
 		return false
@@ -195,6 +206,12 @@ func isKeyPressed(key Key) bool {
 		return false
 	}
 
+	keyBits, err := readEvdevKeyState(fd)
+	return err == nil && keyBits[code/8]&(1<<(code%8)) != 0
+}
+
+// readEvdevKeyState snapshots the kernel key bitmap for one input device.
+func readEvdevKeyState(fd int) ([128]byte, error) {
 	var keyBits [128]byte // 1024 bits, enough for all key codes
 	_, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
@@ -203,13 +220,16 @@ func isKeyPressed(key Key) bool {
 		uintptr(unsafe.Pointer(&keyBits[0])),
 	)
 	if errno != 0 {
-		return false
+		return keyBits, errno
 	}
-	return keyBits[code/8]&(1<<(code%8)) != 0
+	return keyBits, nil
 }
 
 // keyToEvdevKeyCode maps Wox Key values back to Linux kernel key codes.
 func keyToEvdevKeyCode(key Key) (uint16, error) {
+	if key >= KeyNumpad0 && key <= KeyNumpad9 {
+		return evdevNumpadKeyCodes[key-KeyNumpad0], nil
+	}
 	switch key {
 	case KeyA:
 		return 30, nil
@@ -293,6 +313,8 @@ func keyToEvdevKeyCode(key Key) (uint16, error) {
 		return 15, nil
 	case KeyDelete:
 		return 111, nil
+	case KeyInsert:
+		return 110, nil
 	case KeyLeft:
 		return 105, nil
 	case KeyRight:
@@ -328,7 +350,27 @@ func keyToEvdevKeyCode(key Key) (uint16, error) {
 	case KeyCapsLock:
 		return 58, nil
 	case KeyBackquote:
-		return 87, nil
+		return 41, nil
+	case KeyMinus:
+		return 12, nil
+	case KeyEqual:
+		return 13, nil
+	case KeyLeftBracket:
+		return 26, nil
+	case KeyRightBracket:
+		return 27, nil
+	case KeyBackslash:
+		return 43, nil
+	case KeySemicolon:
+		return 39, nil
+	case KeyApostrophe:
+		return 40, nil
+	case KeyComma:
+		return 51, nil
+	case KeyPeriod:
+		return 52, nil
+	case KeySlash:
+		return 53, nil
 	default:
 		return 0, fmt.Errorf("no evdev key code for key: %d", key)
 	}
@@ -396,12 +438,13 @@ func ensureUinputDevice() (int, error) {
 			return
 		}
 
-		// Enable all keys we need to inject: CapsLock, LeftCtrl, C, V
+		// Enable all keys that the virtual keyboard can inject.
 		// UI_SET_KEYBIT = _IOW('U', 101, int)
 		keybit := uintptr(0x40045565)
 		keysToEnable := []int{
 			58,                 // KEY_CAPSLOCK
 			evKeyLeftCtrlCode,  // KEY_LEFTCTRL
+			evKeyLeftShiftCode, // KEY_LEFTSHIFT
 			evKeyCodeC,         // KEY_C
 			evKeyCodeV,         // KEY_V
 			evKeyBackspaceCode, // KEY_BACKSPACE

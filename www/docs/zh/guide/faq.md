@@ -12,26 +12,30 @@
 | macOS | `~/.wox/log/wox.log` |
 | Linux | `~/.wox/log/wox.log` |
 
-优先看最新的 core 日志。如果 UI 能打开但某个插件失败，再看同一数据目录下的插件日志。
+优先看 `wox.log` 中最新的记录。插件 API 日志也写入这个文件，并带有插件标识。运行时启动或插件 host 出错时，还应检查 `log/hosts` 目录。
+
+> **隐私提示：** 请勿直接把原始 `wox.log` 或 `log/hosts` 文件上传到公开的 GitHub issue（尤其在开启过 `DEBUG` 日志或调试模式后，其中可能包含第三方插件输出或本地路径）。请使用 `feedback` 生成可公开分享的 `summary.json` 摘要包，也可随时通过 `feedback` -> `清理日志` 删除旧日志。详见 [DATA_AND_PRIVACY.md](https://github.com/Wox-launcher/Wox/blob/master/DATA_AND_PRIVACY.md)。
 
 ### 如何重置 Wox？
 
-退出 Wox 后删除用户数据目录：
+先创建[备份](./plugins/system/backup.md)，并复制到待删除目录之外。退出 Wox 前，确认实际用户数据位置，以及下面的本机数据目录：
 
-| 平台 | 数据目录 |
+| 平台 | 本机数据目录 |
 | --- | --- |
 | Windows | `%USERPROFILE%\.wox` |
 | macOS | `~/.wox` |
 | Linux | `~/.wox` |
 
-这会删除设置、已安装插件、插件数据、缓存和日志。
+默认用户数据位于上述目录内的 `wox-user`。如果可执行文件旁存在 `wox-user` 文件夹，会优先使用这份便携数据；否则，`.wox/.userdata.location` 记录实际用户数据路径，该路径也可能指向自定义位置。
+
+退出 Wox，再删除本机数据目录，可以清除其中的日志、缓存、本地备份和默认用户数据。若要完全重置，还需删除位于 `.wox` 之外的实际便携或自定义用户数据目录。只删除 Wox 的数据文件夹，不要删除共用的上级目录。该文件夹中的设置、已安装插件、插件数据和笔记都会丢失。另行配置在外部位置的文件不会随 `.wox` 一起删除。
 
 ## 搜索
 
 ### 为什么应用、文件或书签搜不到？
 
 - 新安装的应用可能需要几秒钟才完成索引。
-- 文件搜索只会返回配置根目录下、且 Wox 有权限读取的路径。
+- 常规文件索引搜索配置的根目录；Windows Fast Index 搜索已索引的 NTFS 卷，不受文件名根目录限制；内容搜索有独立的根目录。请在文件插件设置中检查当前模式和索引状态。
 - 浏览器书签来自受支持的浏览器 profile，浏览器同步可能有延迟。
 - 打开对应插件设置，确认插件处于启用状态。
 
@@ -40,6 +44,12 @@
 明确使用插件关键字。例如 `f report` 搜文件，`cb report` 搜剪贴板。全局查询会让多个插件一起回答，这是预期行为。
 
 ## 插件
+
+### 如何安装下载的 `.wox` 插件？
+
+双击 `.wox` 文件。Wox 会打开插件安装界面，由你确认安装、升级、重装或降级。也可以先选中该文件再按 **选中查询热键**，走的是同一套安装器。
+
+Windows 和 Linux 上，安装或更新 Wox 后需要先启动一次，才会注册 `.wox` 文件关联。
 
 ### 插件安装失败怎么办？
 
@@ -50,13 +60,15 @@
 
 ### 如何更新插件？
 
-运行 `wpm`，选中插件，在有可用更新时执行更新动作。也可以从插件管理器设置中管理已安装插件。
+运行 `wpm update` 列出可用更新，然后单独更新插件，或选择全部更新结果。也可以在 **设置 -> 插件 -> 已安装插件** 中管理插件。
 
 ## 文件搜索
 
 ### Wox 必须安装 Everything 吗？
 
-不必须。Wox 有自己的 File 插件，会索引你在插件设置中配置的根目录。只有当你想在 Wox 之外也使用 Everything 时，才需要安装 [Everything](https://www.voidtools.com/)。
+不必须。Wox 有自己的 File 插件。在 Windows 上可以开启 **Fast Indexing**，技术和 [Everything](https://www.voidtools.com/) 一样，都是读 NTFS 的 MFT 和 USN 日志，因此可以索引整块磁盘，而不必遍历每个文件夹。macOS 和 Linux 仍使用常规的根目录索引。
+
+只有当你想在 Wox 之外也使用 Everything 时，才需要安装 Everything。Fast Index 的设置见 [文件搜索](./plugins/system/file.md#快速索引-windows)。
 
 ### macOS 文件搜索为什么提示权限？
 
@@ -70,7 +82,17 @@ macOS 可能会限制 Desktop、Documents、Downloads、外置磁盘等位置。
 
 ### 如何修改快捷键？
 
-打开 **设置 -> 常规**，编辑快捷键字段。
+打开 **设置 → 热键**，修改主热键、选中查询热键和快捷键查询。支持托盘查询的平台可在 **设置 → 通用** 中配置托盘查询。见[快捷键](./usage/hotkeys.md)。
+
+### Explorer 去哪了？
+
+文件资源管理器搜索已改名为 **快速跳转**，触发关键字是 `jump`。在资源管理器、Finder 或打开/保存对话框中打开 Wox，输入即可跳转。详见 [快速跳转](./plugins/system/explorer.md)。
+
+### 如何反馈问题？
+
+查询 `feedback` 可以生成可分享的诊断摘要、查看崩溃报告、清理日志，或打开 GitHub issue。也可以查询 `doctor` 做常见配置检查。
+
+如果你发现了安全或隐私漏洞，请按 [SECURITY.md](https://github.com/Wox-launcher/Wox/blob/master/SECURITY.md) 指引私密报告，切勿直接提交公开 issue。
 
 ## Wayland
 
@@ -88,7 +110,9 @@ macOS 可能会限制 Desktop、Documents、Downloads、外置磁盘等位置。
 sudo usermod -aG input $USER
 ```
 
-重新登录，然后重启 Wox。
+保存工作后，**重启电脑**，让新增的组成员资格生效，然后打开 Wox。运行 `id -nG`，确认当前会话包含 `input`。
+
+注销并重新登录后，`systemd --user` 仍可能沿用旧的用户组。由这个用户服务管理器启动的桌面和应用，即使在重新登录后也可能继承旧权限。重启电脑可以确保它们使用更新后的组成员资格。
 
 #### CapsLock 组合键（如 `capslock+a`）— 需要 `input` 组，推荐 `uinput` 组
 
@@ -96,52 +120,39 @@ CapsLock 组合键需要 `input` 组（evdev 读取权限）来检测组合键�
 
 当 CapsLock 被用作组合键前缀时，由于 Wox 在 Wayland 下无法拦截原始事件，系统会切换 CapsLock 状态。Wox 通过 uinput 虚拟键盘注入一个 CapsLock 按键事件来撤销这个切换。如果没有 uinput，热键仍会触发，但大小写灯可能被切换，并可能在当前输入框里多输入一个字符。
 
-要启用完整的 CapsLock 状态恢复，请将自己加入 `uinput` 组：
+要启用完整的 CapsLock 状态恢复，以普通用户打开终端，复制并运行下面整个代码块即可。它会添加所需的用户组、配置设备权限、加载 `uinput` 并设置开机自动加载。如果某条命令失败，脚本会停止，请先检查错误再继续。
 
 ```bash
-sudo groupadd -r uinput 2>/dev/null
-sudo usermod -aG input,uinput $USER
+sudo bash -s -- "$USER" <<'EOF'
+set -eu
+getent group uinput >/dev/null || groupadd -r uinput
+usermod -aG input,uinput "$1"
+echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput"' > /etc/udev/rules.d/80-uinput.rules
+echo uinput > /etc/modules-load.d/uinput.conf
+udevadm control --reload-rules
+modprobe uinput
+udevadm trigger --action=change /sys/class/misc/uinput
+udevadm settle
+EOF
 ```
 
-然后确保 `/dev/uinput` 对组可写。许多原版发行版将 `/dev/uinput` 设为 `crw------- root:root`，仅加入组还不够——还需要一条 udev 规则：
+脚本成功执行后，保存工作并**重启电脑**，让新增的组成员资格生效，然后检查：
 
 ```bash
-echo 'KERNEL=="uinput", MODE="0660", GROUP="uinput"' | sudo tee /etc/udev/rules.d/80-uinput.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+id -nG
+ls -l /dev/uinput
+test -w /dev/uinput && echo "uinput writable"
 ```
 
-重新登录，然后重启 Wox。
+`id -nG` 应包含 `input` 和 `uinput`，设备应显示 `crw-rw---- root uinput`，最后一条命令应输出 `uinput writable`。确认后打开 Wox，运行 `doctor` 检查权限。
 
-> **排障：** 如果 Wox doctor 提示你已经在 `uinput` 组里，但 `/dev/uinput` 仍然不可写，说明设备节点缺少组权限。执行上面的 udev 规则并运行 `sudo udevadm trigger /dev/uinput` 即可——设备节点变更不需要重新登录，但需要重启 Wox。
+遇到错误时：
 
-设置完成后，单独按下 CapsLock 时正常切换大小写；将 CapsLock 用作组合键前缀时，系统的 CapsLock 切换会被自动撤销。普通组合键热键（如 `ctrl+space`）不受此设置影响，始终通过 `org.freedesktop.portal.GlobalShortcuts` portal 工作。
+- **`udevadm trigger` 报 `No such device`**：先执行 `sudo modprobe uinput`。检查 `/sys/class/misc/uinput` 是否存在，再触发上面的 udev 命令；仅创建组或写入规则不会加载模块。
+- **`modprobe` 报 `Module uinput not found`**：检查当前内核是否提供该模块。如果刚升级过内核，先重启到新内核再重试。
+- **设备仍是 `root:root` 或没有组写权限**：检查 udev 规则是否保存正确，重新加载规则、触发设备事件并等待 `udevadm settle` 完成。
+- **设备权限正确但仍不可写**：用不带用户名的 `id -nG` 检查当前会话的组。`id -nG "$USER"` 显示的是账户配置中的组，可能与当前会话实际生效的组不同。如果账户配置包含 `input` 和 `uinput`，但当前会话没有，请重启电脑；只重开终端或注销后重新登录仍可能沿用旧的用户组。如果当前会话已包含所需的组，只是修改设备权限，则重启 Wox 即可，无需重启电脑。
 
-> **注意：** 此方案不需要 root 权限或系统守护进程。Wox 只是被动读取 evdev 事件，仅在组合键触发后使用 uinput 注入一个 CapsLock 按键事件来恢复大小写状态。如果没有 uinput，CapsLock 组合键仍然可用——仅跳过状态恢复（会记录一条警告日志）。
+设置完成后，单独按下 CapsLock 时正常切换大小写；将 CapsLock 用作组合键前缀时，系统的 CapsLock 切换会被自动撤销。普通组合键热键（如 `ctrl+space`）使用当前桌面对应的快捷键后端，不需要上述 evdev 配置。各桌面使用的后端见 [Linux 与 Wayland](../features/linux-wayland.md)。
 
-### 如何在 Wayland 下禁用 Wox 窗口动画？ {#wayland-disable-animation}
-
-在 Wayland 下，Wox 的主窗口是 layer-shell 表面（namespace 为 `gtk-layer-shell`），位于 overlay 层，并不是普通的 XDG 顶层窗口。因此，合成器中针对应用窗口（按 app id 或窗口 class 匹配）的动画规则对 Wox 不生效。要去除打开/关闭/调整大小时的过渡动画，需要配置针对 `gtk-layer-shell` namespace 的 layer 规则。
-
-#### Hyprland
-
-在 `~/.config/hypr/hyprland.conf`（或对应的 Lua 配置）中添加 `layer_rule`：
-
-```ini
-layerrule noanim, gtk-layer-shell
-```
-
-使用 Lua 配置（`hyprland.lua`）时：
-
-```lua
-hl.layer_rule({
-    name    = "wox-no-anim",
-    match   = { namespace = "gtk-layer-shell" },
-    no_anim = true,
-})
-```
-
-Hyprland 会热重载配置，修改后立即生效。如果 Wox 当前已显示，切换一次让 layer 表面按新规则重新创建即可。
-
-#### 其他合成器
-
-查阅你所使用的合成器文档中对应的 layer-surface 动画选项，并针对 `gtk-layer-shell` namespace 进行配置。Wox 本身无法从应用内部控制合成器侧的动画。
+> **注意：** 上述系统配置需要 `sudo`，但 Wox 本身以普通用户运行，无需额外的系统守护进程。在 CapsLock 组合键流程中，Wox 被动读取 evdev 事件，并通过 uinput 恢复大小写状态、删除多打的组合字符。没有 uinput 时热键仍能触发，但这些恢复操作无法完成。

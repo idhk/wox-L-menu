@@ -9,9 +9,11 @@ import (
 	"wox/util"
 )
 
-// reserveScreenshotExportFilePath allocates a collision-safe JPEG only after image confirmation.
-func reserveScreenshotExportFilePath() (string, error) {
-	directory := filepath.Join(util.GetLocation().GetWoxDataDirectory(), "screenshots")
+// reserveScreenshotExportFilePath allocates a collision-safe PNG only after image confirmation.
+func reserveScreenshotExportFilePath(directory string) (string, error) {
+	if directory == "" {
+		directory = util.GetLocation().GetScreenshotDirectory()
+	}
 	if err := util.GetLocation().EnsureDirectoryExist(directory); err != nil {
 		return "", fmt.Errorf("ensure screenshot directory: %w", err)
 	}
@@ -21,7 +23,7 @@ func reserveScreenshotExportFilePath() (string, error) {
 		if suffix > 0 {
 			suffixText = fmt.Sprintf("_%02d", suffix)
 		}
-		candidate := filepath.Join(directory, baseName+suffixText+".jpg")
+		candidate := filepath.Join(directory, baseName+suffixText+".png")
 		file, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err == nil {
 			if closeErr := file.Close(); closeErr != nil {

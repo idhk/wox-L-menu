@@ -27,7 +27,7 @@ func settingsSearchScroll(panel woxwidget.Container) woxcomponent.ScrollViewProp
 
 func TestSettingsRailMatchesFlutterSearchToNavigationGap(t *testing.T) {
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.Theme{},
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{},
 	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
 	content := settingsRailContent(rail)
 
@@ -39,14 +39,14 @@ func TestSettingsRailMatchesFlutterSearchToNavigationGap(t *testing.T) {
 func TestSettingsRailSelectedItemUsesThemeHighlight(t *testing.T) {
 	highlight := woxui.Color{R: 80, G: 160, B: 145, A: 255}
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.Theme{SelectedBackground: highlight},
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{SelectionBackground: highlight},
 		Items: []SettingsNavItem{{ID: "themes.installed", Label: "Installed Themes", Selected: true}},
 	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
 	navigation := settingsRailContent(rail).Children[1].(woxwidget.Stack)
 	props := navigation.Children[0].Child.(woxwidget.Stateful).Widget.(woxcomponent.ScrollViewProps)
 	row := focusedControlGesture(props.Content.(woxwidget.Flex).Children[0]).Child.(woxwidget.Container)
 
-	if row.Color != highlight {
+	if row.BorderWidth != 0 || row.Color != highlight {
 		t.Fatalf("selected navigation fill = %#v, want theme highlight %#v", row.Color, highlight)
 	}
 }
@@ -60,12 +60,12 @@ func settingsRailItemLabel(item woxwidget.Widget) woxwidget.Text {
 		}
 	}
 	row := child.(woxwidget.Gesture).Child.(woxwidget.Container)
-	return row.Child.(woxwidget.Align).Child.(woxwidget.Flex).Children[1].(woxwidget.Expanded).Child.(woxwidget.Align).Child.(woxwidget.Text)
+	return row.Child.(woxwidget.Align).Child.(woxwidget.Flex).Children[1].(woxwidget.Expanded).Child.(woxwidget.Text)
 }
 
 func TestSettingsRailUsesRegularLabelWeight(t *testing.T) {
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.Theme{},
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{},
 		Items: []SettingsNavItem{
 			{ID: "network", Label: "Network"},
 			{ID: "data", Label: "Data", Parent: true},
@@ -76,12 +76,38 @@ func TestSettingsRailUsesRegularLabelWeight(t *testing.T) {
 	rows := props.Content.(woxwidget.Flex).Children
 
 	destination := settingsRailItemLabel(rows[0])
-	group := settingsRailItemLabel(rows[1])
+	group := settingsRailGroupLabel(rows[1])
 	if destination.Style.Size != 13 || destination.Style.Weight != woxui.FontWeightRegular {
 		t.Fatalf("destination label = %+v, want 13 regular", destination.Style)
 	}
-	if group.Style.Size != 13 || group.Style.Weight != woxui.FontWeightRegular {
-		t.Fatalf("group header label = %+v, want the same 13 regular weight as destinations", group.Style)
+	if group.Value != "DATA" || group.Style.Size != woxcomponent.SettingsSectionTitleFontSize || group.Style.Weight != woxui.FontWeightSemibold {
+		t.Fatalf("group header label = %+v, want 11 semibold uppercase chrome", group)
+	}
+}
+
+func settingsRailGroupLabel(item woxwidget.Widget) woxwidget.Text {
+	row := item.(woxwidget.Semantics).Child.(woxwidget.Container)
+	if row.Height != woxcomponent.SettingsNavGroupHeight {
+		row = row.Child.(woxwidget.Container)
+	}
+	return row.Child.(woxwidget.Align).Child.(woxwidget.Text)
+}
+
+func TestSettingsSearchBoxUsesRailItemColor(t *testing.T) {
+	toolbar := woxui.Color{R: 166, G: 176, B: 190, A: 255}
+	box := SettingsSearchBox(SettingsSearchBoxProps{
+		Width: 232, Placeholder: "Search settings",
+		Theme: woxcomponent.ControlTheme{TextSecondary: toolbar, Text: woxui.Color{A: 255}},
+	}).(woxwidget.Container)
+	field := box.Child.(woxwidget.Container)
+	wantBorder := toolbar
+	wantBorder.A = 100
+	if field.BorderColor != wantBorder {
+		t.Fatalf("settings search border = %#v, want rail TextSecondary %#v", field.BorderColor, wantBorder)
+	}
+	input := field.Child.(woxwidget.Stack).Children[0].Child.(woxwidget.Stateful).Widget.(woxcomponent.TextFieldProps)
+	if input.Theme.TextSecondary != toolbar {
+		t.Fatalf("settings search hint token = %#v, want TextSecondary so it matches unselected rail items", input.Theme.TextSecondary)
 	}
 }
 
@@ -89,7 +115,7 @@ func TestSettingsRailHoversDestinationsButNotGroupHeaders(t *testing.T) {
 	text := woxui.Color{R: 180, G: 190, B: 200, A: 255}
 	clicked := 0
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.Theme{ToolbarText: text},
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{TextSecondary: text},
 		Items: []SettingsNavItem{
 			{ID: "general", Label: "General", OnTap: func() { clicked++ }},
 			{ID: "plugins", Label: "Plugins", Parent: true, OnTap: func() { clicked++ }},
@@ -106,8 +132,11 @@ func TestSettingsRailHoversDestinationsButNotGroupHeaders(t *testing.T) {
 	}
 	destinationGesture.OnTap()
 
-	group := rows[1].(woxwidget.Semantics).Child.(woxwidget.Gesture)
-	if group.OnTap != nil || group.OnHoverAt != nil {
+	group := rows[1].(woxwidget.Semantics)
+	if group.Role != woxui.AccessibilityRoleGroup {
+		t.Fatalf("settings group role = %q, want group chrome", group.Role)
+	}
+	if _, ok := group.Child.(woxwidget.Gesture); ok {
 		t.Fatal("settings group header should not be clickable or hoverable")
 	}
 	if clicked != 1 {
@@ -115,75 +144,78 @@ func TestSettingsRailHoversDestinationsButNotGroupHeaders(t *testing.T) {
 	}
 }
 
-func TestSettingsRailUsesSharedScrollWithoutScrollbar(t *testing.T) {
+func TestSettingsNavSelectedRangeAccountsForGroupLead(t *testing.T) {
+	items := []SettingsNavItem{
+		{ID: "general", Label: "General"},
+		{ID: "plugins", Label: "Plugins", Parent: true},
+		{ID: "plugins.store", Label: "Plugin Store", Selected: true, Depth: 1},
+	}
+	got := SettingsNavSelectedRange(items)
+	start := woxcomponent.SettingsNavItemHeight + woxcomponent.SettingsNavItemGap + woxcomponent.SettingsNavGroupLead + woxcomponent.SettingsNavGroupHeight + woxcomponent.SettingsNavItemGap
+	if got == nil || got.Start != start || got.End != start+woxcomponent.SettingsNavItemHeight {
+		t.Fatalf("selected nav range = %#v, want start %.0f", got, start)
+	}
+}
+
+func TestSettingsRailGroupLabelsSkipCaseFoldingForCJK(t *testing.T) {
+	rail := SettingsRail(SettingsRailProps{
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{},
+		Items: []SettingsNavItem{{ID: "plugins", Label: "插件", Parent: true}},
+	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
+	navigation := settingsRailContent(rail).Children[1].(woxwidget.Stack)
+	props := navigation.Children[0].Child.(woxwidget.Stateful).Widget.(woxcomponent.ScrollViewProps)
+	group := settingsRailGroupLabel(props.Content.(woxwidget.Flex).Children[0])
+	if group.Value != "插件" || group.Style.Size != woxcomponent.SettingsLabelFontSize {
+		t.Fatalf("CJK group label = %+v, want 13 semibold without case folding", group)
+	}
+}
+
+func TestSettingsRailUsesSharedScrollWithScrollbar(t *testing.T) {
 	items := make([]SettingsNavItem, 12)
 	for index := range items {
 		items[index] = SettingsNavItem{ID: fmt.Sprintf("item-%d", index), Label: "Setting"}
 	}
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 300, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Items: items, Theme: woxcomponent.Theme{},
+		Width: 260, Height: 300, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Items: items, Theme: woxcomponent.ControlTheme{},
 	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
 	navigation := settingsRailContent(rail).Children[1].(woxwidget.Stack)
 	props := navigation.Children[0].Child.(woxwidget.Stateful).Widget.(woxcomponent.ScrollViewProps)
 
-	if !props.HideScrollbar {
-		t.Fatal("settings rail should keep shared scrolling while hiding its scrollbar")
+	if props.HideScrollbar {
+		t.Fatal("settings rail should expose the shared fading scrollbar")
 	}
 }
 
-func TestSettingsRailBackgroundMatchesWindowMaterial(t *testing.T) {
-	theme := woxcomponent.Theme{
-		Background:  woxui.Color{R: 24, G: 29, B: 38, A: 242},
-		ToolbarText: woxui.Color{R: 166, G: 176, B: 190, A: 255},
+func TestSettingsRailBackgroundAvoidsDoubleTint(t *testing.T) {
+	theme := woxcomponent.ControlTheme{
+		Background:    woxui.Color{R: 24, G: 29, B: 38, A: 255},
+		TextSecondary: woxui.Color{R: 166, G: 176, B: 190, A: 255},
 	}
-	overlay := settingsColorAlpha(theme.ToolbarText, 9)
+	overlay := settingsColorAlpha(theme.TextSecondary, 9)
 
-	if got := settingsRailBackground(theme, false, true); got != overlay {
+	if got := settingsRailBackground(theme, false); got != overlay {
 		t.Fatalf("non-linux rail = %#v, want toolbar overlay %#v", got, overlay)
 	}
-	if got := settingsRailBackground(theme, true, false); got != theme.Background {
-		t.Fatalf("opaque linux rail = %#v, want page background %#v", got, theme.Background)
-	}
-	if got := settingsRailBackground(theme, true, true); got.A != 0 {
-		t.Fatalf("translucent linux rail = %#v, want no extra fill", got)
+	if got := settingsRailBackground(theme, true); got.A != 0 {
+		t.Fatalf("linux rail = %#v, want no duplicate tint", got)
 	}
 }
 
-func TestSettingsRailLinuxUsesPageBackground(t *testing.T) {
+func TestSettingsRailLinuxUsesRootTint(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("linux-specific rail background behavior")
-	}
-	if woxui.HasNativeWindowMaterial() {
-		t.Skip("translucent linux rails stay empty so they match the page wash")
 	}
 	background := woxui.Color{R: 248, G: 248, B: 248, A: 255}
 	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.Theme{Background: background},
-	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
-
-	if rail.Color != background {
-		t.Fatalf("linux settings rail background = %#v, want page background %#v", rail.Color, background)
-	}
-}
-
-func TestSettingsRailLinuxTranslucentUsesNoFill(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("linux-specific rail background behavior")
-	}
-	if !woxui.HasNativeWindowMaterial() {
-		t.Skip("opaque linux rails match the page background")
-	}
-	rail := SettingsRail(SettingsRailProps{
-		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50},
-		Theme: woxcomponent.Theme{ToolbarText: woxui.Color{R: 166, G: 176, B: 190, A: 255}, Background: woxui.Color{R: 24, G: 29, B: 38, A: 242}},
+		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50}, Theme: woxcomponent.ControlTheme{Background: background},
 	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
 
 	if rail.Color.A != 0 {
-		t.Fatalf("translucent linux settings rail background = %#v, want no extra fill", rail.Color)
+		t.Fatalf("linux settings rail background = %#v, want the root tint only", rail.Color)
 	}
 }
 
-func TestSettingsRailUsesToolbarOverlayWhenWindowIsTranslucent(t *testing.T) {
+func TestSettingsRailUsesSubtleOverlayOutsideLinux(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("linux rails do not use the windows toolbar overlay")
 	}
@@ -191,7 +223,7 @@ func TestSettingsRailUsesToolbarOverlayWhenWindowIsTranslucent(t *testing.T) {
 	want := settingsColorAlpha(toolbarText, 9)
 	rail := SettingsRail(SettingsRailProps{
 		Width: 260, Height: 600, SearchBox: woxwidget.Container{Width: 232, Height: 50},
-		Theme: woxcomponent.Theme{ToolbarText: toolbarText, Background: woxui.Color{R: 24, G: 29, B: 38, A: 242}},
+		Theme: woxcomponent.ControlTheme{TextSecondary: toolbarText, Background: woxui.Color{R: 24, G: 29, B: 38, A: 255}},
 	}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
 
 	if rail.Color != want {
@@ -203,8 +235,8 @@ func TestSettingsSearchResultsShowFlutterLeadingIconLayout(t *testing.T) {
 	icon := &woxui.Image{}
 	border := woxui.Color{R: 96, G: 102, B: 110, A: 255}
 	panel := SettingsSearchResults(SettingsSearchResultsProps{
-		Width: 240, AvailableHeight: 200, Selected: 0, Theme: woxcomponent.Theme{PreviewSplit: border},
-		Results: []SettingsSearchResult{{Title: "Dictation", Subtitle: "Plugin · Dictation", Icon: icon}},
+		Width: 240, AvailableHeight: 200, Selected: 0, Theme: woxcomponent.ControlTheme{Border: border},
+		Results: []SettingsSearchResult{{Title: "Speech Demo", Subtitle: "Plugin · Speech Demo", Icon: icon}},
 	}).(woxwidget.Container)
 	if panel.Radius != 6 || panel.BorderColor != border || panel.BorderWidth != 1 {
 		t.Fatalf("search panel geometry = radius %.0f border %#v/%.0f, want Flutter 6px radius with theme divider", panel.Radius, panel.BorderColor, panel.BorderWidth)
@@ -225,7 +257,7 @@ func TestSettingsSearchResultsShowFlutterLeadingIconLayout(t *testing.T) {
 	if leading.Width != 24 || leading.Height != 38 || image.Source != icon || image.Width != 24 || image.Height != 24 {
 		t.Fatalf("search result leading icon = %#v / %#v, want 24px Flutter icon slot", leading, image)
 	}
-	text := content.Children[1].(woxwidget.Expanded).Child.(woxwidget.Align).Child.(woxwidget.Flex)
+	text := content.Children[1].(woxwidget.Expanded).Child.(woxwidget.Flex)
 	if text.Axis != woxwidget.Vertical || len(text.Children) != 2 {
 		t.Fatalf("search result text column = %#v, want title and subtitle", text)
 	}
@@ -233,10 +265,10 @@ func TestSettingsSearchResultsShowFlutterLeadingIconLayout(t *testing.T) {
 
 func TestSettingsSearchResultsUseSelectedTextColors(t *testing.T) {
 	titleColor := woxui.Color{R: 240, G: 245, B: 250, A: 255}
-	subtitleColor := woxui.Color{R: 220, G: 235, B: 245, A: 255}
+	subtitleColor := titleColor
 	panel := SettingsSearchResults(SettingsSearchResultsProps{
 		Width: 240, AvailableHeight: 200, Selected: 0,
-		Theme:   woxcomponent.Theme{SelectedTitle: titleColor, SelectedSubtitle: subtitleColor},
+		Theme:   woxcomponent.ControlTheme{SelectionText: titleColor},
 		Results: []SettingsSearchResult{{Title: "AI", Subtitle: "Settings section"}},
 	}).(woxwidget.Container)
 	props := settingsSearchScroll(panel)
@@ -253,7 +285,7 @@ func TestSettingsSearchResultsUseSelectedTextColors(t *testing.T) {
 
 func TestSettingsSearchResultsHideIconInNarrowPanel(t *testing.T) {
 	panel := SettingsSearchResults(SettingsSearchResultsProps{
-		Width: 96, AvailableHeight: 200, Theme: woxcomponent.Theme{},
+		Width: 96, AvailableHeight: 200, Theme: woxcomponent.ControlTheme{},
 		Results: []SettingsSearchResult{{Title: "General", Subtitle: "Setting", Icon: &woxui.Image{}}},
 	}).(woxwidget.Container)
 	props := settingsSearchScroll(panel)
@@ -270,11 +302,21 @@ func TestSettingsSearchResultsUseSharedScrollbarWhenOverflowing(t *testing.T) {
 		results[index] = SettingsSearchResult{Title: "Setting", Subtitle: "General"}
 	}
 	panel := SettingsSearchResults(SettingsSearchResultsProps{
-		Width: 240, AvailableHeight: 200, Selected: 7, Theme: woxcomponent.Theme{}, Results: results,
+		Width: 240, AvailableHeight: 200, Selected: 7, Theme: woxcomponent.ControlTheme{}, Results: results,
 	}).(woxwidget.Container)
 	props := settingsSearchScroll(panel)
 
 	if props.Key != "settings-search-results" || props.ContentHeight != 0 || props.KeepVisible == nil {
 		t.Fatalf("settings search scrollbar = key %q content hint %.0f keep visible %v, want measured shared overflow surface", props.Key, props.ContentHeight, props.KeepVisible)
+	}
+}
+
+// TestSettingsSearchReplacesNavigation prevents stale navigation from showing behind results.
+func TestSettingsSearchReplacesNavigation(t *testing.T) {
+	panel := woxwidget.Container{Width: 200, Height: 120}
+	rail := SettingsRail(SettingsRailProps{Width: 228, Height: 500, ShowSearch: true, SearchPanel: panel}).(woxwidget.Stack).Children[0].Child.(woxwidget.Container)
+	stack := settingsRailContent(rail).Children[1].(woxwidget.Stack)
+	if len(stack.Children) != 1 || stack.Children[0].Child != panel {
+		t.Fatal("search must replace navigation")
 	}
 }

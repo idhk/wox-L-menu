@@ -1,0 +1,37 @@
+package migration
+
+import (
+	"testing"
+	"wox/database"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestM20261217CloudSyncRetryPluginIndex(t *testing.T) {
+	db := openMigrationTestDB(t, &database.CloudSyncRetry{})
+
+	require.NoError(t, db.Create(&database.CloudSyncRetry{
+		Digest: "d1",
+		Record: `{"entity_type":"plugin_setting","plugin_id":"AAAAAAAA-0000-4000-8AAA-000000000003","key":"saved_folders"}`,
+	}).Error)
+	require.NoError(t, db.Create(&database.CloudSyncRetry{
+		Digest: "d2",
+		Record: `{"entity_type":"wox_setting","key":"ThemeId"}`,
+	}).Error)
+
+	m := &m20261217CloudSyncRetryPluginIndex{}
+	needed, err := m.IsNeeded(t.Context(), db)
+	require.NoError(t, err)
+	require.True(t, needed)
+
+	require.NoError(t, m.Up(t.Context(), db))
+
+	var rows []database.CloudSyncRetry
+	require.NoError(t, db.Order("digest asc").Find(&rows).Error)
+	require.Len(t, rows, 2)
+	require.Equal(t, "aaaaaaaa-0000-4000-8aaa-000000000003", rows[0].PluginID)
+	require.Equal(t, "", rows[1].PluginID)
+
+	// Re-running Up is idempotent.
+	require.NoError(t, m.Up(t.Context(), db))
+}

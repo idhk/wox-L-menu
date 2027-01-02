@@ -17,7 +17,7 @@ func TestWoxSearchFieldUsesHostFocusRing(t *testing.T) {
 	controller.SetText(controller.Text(), true)
 	field := WoxSearchField(SearchFieldProps{
 		ID: "search", Label: "Search", Width: 200, Focused: true, Controller: controller, SearchIcon: icon,
-		Actions: []SearchFieldAction{{ID: "action", Width: 30}}, Theme: Theme{Cursor: cursor, ResultSubtitle: subtitle}, OnFocus: func() { focusCalls++ },
+		Actions: []SearchFieldAction{{ID: "action", Width: 30}}, Theme: ControlTheme{Focus: cursor, TextSecondary: subtitle}, OnFocus: func() { focusCalls++ },
 		OnFocusChange: func(focused bool) {
 			if focused {
 				focusChanges++
@@ -25,7 +25,7 @@ func TestWoxSearchFieldUsesHostFocusRing(t *testing.T) {
 		},
 	}).(woxwidget.Container)
 
-	if field.Height != SettingsSearchHeight || field.BorderColor != withAlpha(subtitle, 170) || field.BorderWidth != 1 {
+	if field.Height != SettingsSearchHeight || field.BorderColor != withAlpha(subtitle, 100) || field.BorderWidth != 1 {
 		t.Fatalf("focused search border = %#v at %v, want neutral 1px border", field.BorderColor, field.BorderWidth)
 	}
 	stack := field.Child.(woxwidget.Stack)
@@ -56,9 +56,34 @@ func TestWoxSearchFieldUsesHostFocusRing(t *testing.T) {
 	}
 }
 
+func TestWoxSearchFieldActionForwardsHoverTooltip(t *testing.T) {
+	hovered := false
+	tapped := false
+	field := WoxSearchField(SearchFieldProps{
+		ID: "search", Label: "Search", Width: 200, Theme: ControlTheme{},
+		Actions: []SearchFieldAction{{
+			ID: "locate", Label: "Locate current theme", Width: 30,
+			OnTap:     func() { tapped = true },
+			OnHoverAt: func(inside bool, _ woxui.Rect) { hovered = inside },
+		}},
+	}).(woxwidget.Container)
+	action := field.Child.(woxwidget.Stack).Children[1].Child.(woxwidget.Flex).Children[1].(woxwidget.Align).Child.(woxwidget.Stateful).Widget.(IconButtonProps)
+	if action.OnHoverAt == nil || action.OnTap == nil {
+		t.Fatal("search action must keep hover and tap handlers")
+	}
+	action.OnHoverAt(true, woxui.Rect{Width: 30, Height: 30})
+	if !hovered {
+		t.Fatal("search action hover did not reach the tooltip callback")
+	}
+	action.OnTap()
+	if hovered || !tapped {
+		t.Fatalf("search action tap = hovered %v tapped %v, want the tooltip dismissed", hovered, tapped)
+	}
+}
+
 func TestWoxSearchFieldHoverSurfaceIncludesLeadingIcon(t *testing.T) {
 	field := WoxSearchField(SearchFieldProps{
-		ID: "search", Label: "Search", Width: 200, SearchIcon: &woxui.Image{}, Theme: Theme{},
+		ID: "search", Label: "Search", Width: 200, SearchIcon: &woxui.Image{}, Theme: ControlTheme{},
 	}).(woxwidget.Container)
 	stack := field.Child.(woxwidget.Stack)
 	input := stack.Children[0].Child.(woxwidget.Stateful).Widget.(TextFieldProps)

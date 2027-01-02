@@ -6,15 +6,26 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"wox/common"
 	"wox/plugin"
 )
 
 func TestConverterCrypto(t *testing.T) {
 	suite := NewTestSuite(t)
-	converter := plugin.GetPluginManager().GetPluginInstanceById("a48dc5f0-dab9-4112-b883-b68129d6782b")
+	converter := plugin.GetPluginManager().GetPluginInstanceById(common.ConverterPluginID)
 	if converter == nil {
 		t.Fatal("converter plugin is not initialized")
 	}
+	// Fix the display currency so these checks do not depend on the OS region.
+	previousCurrency, _ := converter.Setting.Get("defaultCurrency")
+	if err := converter.Setting.SetLocal("defaultCurrency", "USD"); err != nil {
+		t.Fatalf("set default currency: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := converter.Setting.SetLocal("defaultCurrency", previousCurrency); err != nil {
+			t.Errorf("restore default currency: %v", err)
+		}
+	})
 	if err := converter.Setting.DeleteLocal("cryptoPriceSyncConsent"); err != nil {
 		t.Fatalf("failed to clear crypto price sync consent: %v", err)
 	}
@@ -110,10 +121,13 @@ func TestConverterCrypto(t *testing.T) {
 			},
 		},
 		{
-			Name:           "BTC plus number",
+			Name:           "BTC plus number uses default currency",
 			Query:          "1btc + 1",
-			ExpectedTitle:  "Search Google for 1btc + 1",
-			ExpectedAction: "Search",
+			ExpectedTitle:  "$",
+			ExpectedAction: "Copy",
+			TitleCheck: func(title string) bool {
+				return len(title) > 1 && strings.HasPrefix(title, "$") && title[1] >= '0' && title[1] <= '9'
+			},
 		},
 	}
 
@@ -211,7 +225,11 @@ func TestCalculatorTime(t *testing.T) {
 	for targetDate.Weekday() != time.Monday {
 		targetDate = targetDate.AddDate(0, 0, 1)
 	}
-	expectedMonday := fmt.Sprintf("Mon, %s", targetDate.Format("2006-01-02"))
+	expectedMonday := targetDate.Format("2006-01-02")
+	targetDateInThreeDays := now.AddDate(0, 0, 3)
+	for targetDateInThreeDays.Weekday() != time.Monday {
+		targetDateInThreeDays = targetDateInThreeDays.AddDate(0, 0, 1)
+	}
 
 	// Calculate expected days until Christmas 2030
 	christmas := time.Date(2030, time.December, 25, 0, 0, 0, 0, time.Local)
@@ -235,7 +253,7 @@ func TestCalculatorTime(t *testing.T) {
 			ExpectedTitle:  expectedMonday,
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				return strings.Contains(title, "Mon") && strings.Contains(title, "-")
+				return title == expectedMonday
 			},
 		},
 		{
@@ -316,11 +334,10 @@ func TestCalculatorTime(t *testing.T) {
 		{
 			Name:           "Weekday in future",
 			Query:          "Monday in 3 days",
-			ExpectedTitle:  "",
+			ExpectedTitle:  targetDateInThreeDays.Format("2006-01-02"),
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				// should show a date
-				return strings.Contains(title, ", 202")
+				return title == targetDateInThreeDays.Format("2006-01-02")
 			},
 		},
 		{
@@ -381,37 +398,37 @@ func TestConverterBase(t *testing.T) {
 		{
 			Name:           "Hex to Dec",
 			Query:          "0xff to dec",
-			ExpectedTitle:  "255 dec",
+			ExpectedTitle:  "255",
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				return title == "255 dec"
+				return title == "255"
 			},
 		},
 		{
 			Name:           "Dec to Hex",
 			Query:          "255 dec to hex",
-			ExpectedTitle:  "FF hex",
+			ExpectedTitle:  "0xFF",
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				return title == "FF hex"
+				return title == "0xFF"
 			},
 		},
 		{
 			Name:           "Bin to Dec",
 			Query:          "0b1010 to dec",
-			ExpectedTitle:  "10 dec",
+			ExpectedTitle:  "10",
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				return title == "10 dec"
+				return title == "10"
 			},
 		},
 		{
 			Name:           "Oct to Dec",
 			Query:          "17 oct to dec",
-			ExpectedTitle:  "15 dec",
+			ExpectedTitle:  "15",
 			ExpectedAction: "Copy",
 			TitleCheck: func(title string) bool {
-				return title == "15 dec"
+				return title == "15"
 			},
 		},
 	}
@@ -537,4 +554,42 @@ func TestConverterUnits(t *testing.T) {
 	}
 
 	suite.RunQueryTests(tests)
+}
+
+func TestConverterDefaultUnitSystem(t *testing.T) {
+	suite := NewTestSuite(t)
+	converter := plugin.GetPluginManager().GetPluginInstanceById(common.ConverterPluginID)
+	if converter == nil {
+		t.Fatal("converter plugin is not initialized")
+	}
+	previousUnitSystem, _ := converter.Setting.Get("defaultUnitSystem")
+	t.Cleanup(func() {
+		if err := converter.Setting.SetLocal("defaultUnitSystem", previousUnitSystem); err != nil {
+			t.Errorf("restore default unit system: %v", err)
+		}
+	})
+
+	if err := converter.Setting.SetLocal("defaultUnitSystem", "metric"); err != nil {
+		t.Fatalf("set default unit system to metric: %v", err)
+	}
+	suite.RunQueryTests([]QueryTest{
+		{Name: "Metric default temperature", Query: "54f", ExpectedTitle: "12.22 celsius", ExpectedAction: "Copy"},
+		{Name: "Metric default miles", Query: "12 miles", ExpectedTitle: "19.312 kilometers", ExpectedAction: "Copy"},
+		{Name: "Metric default inches", Query: "6in", ExpectedTitle: "15.24 centimeters", ExpectedAction: "Copy"},
+		{Name: "Metric default pounds", Query: "210 lbs", ExpectedTitle: "95.25 kilograms", ExpectedAction: "Copy"},
+		{Name: "Metric preserves km", Query: "10 km", ExpectedTitle: "10 kilometers", ExpectedAction: "Copy"},
+		{Name: "Metric preserves explicit target", Query: "12 miles to ft", ExpectedTitle: "63360 feet", ExpectedAction: "Copy"},
+	})
+
+	if err := converter.Setting.SetLocal("defaultUnitSystem", "imperial"); err != nil {
+		t.Fatalf("set default unit system to imperial: %v", err)
+	}
+	suite.RunQueryTests([]QueryTest{
+		{Name: "Imperial default temperature", Query: "20c", ExpectedTitle: "68 fahrenheit", ExpectedAction: "Copy"},
+		{Name: "Imperial default km", Query: "10 km", ExpectedTitle: "6.214 miles", ExpectedAction: "Copy"},
+		{Name: "Imperial default cm", Query: "15.24 cm", ExpectedTitle: "6 inches", ExpectedAction: "Copy"},
+		{Name: "Imperial default kg", Query: "70 kg", ExpectedTitle: "154.32 pounds", ExpectedAction: "Copy"},
+		{Name: "Imperial preserves miles", Query: "12 miles", ExpectedTitle: "12 miles", ExpectedAction: "Copy"},
+		{Name: "Imperial preserves explicit target", Query: "10 km to m", ExpectedTitle: "10000 meters", ExpectedAction: "Copy"},
+	})
 }

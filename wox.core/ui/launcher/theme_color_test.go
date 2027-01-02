@@ -3,8 +3,23 @@ package launcher
 import (
 	"testing"
 
+	"wox/common"
 	woxui "wox/ui/runtime"
 )
+
+func TestPaletteStatusColors(t *testing.T) {
+	for _, tc := range []struct{ background, success, errorColor, warning, warningText string }{
+		{"#111111", "", "", "", ""}, {"#ffffff", "", "", "", ""}, {"#111111", "#123456", "#abcdef", "#345678", "#56789a"},
+	} {
+		input := common.Theme{AppBackgroundColor: tc.background, SuccessColor: tc.success, ErrorColor: tc.errorColor, WarningColor: tc.warning, WarningTextColor: tc.warningText}
+		palette := paletteForTheme(fromCoreTheme(input))
+		got := palette.componentTheme().Controls
+		want := input.StatusColors(palette.isDark())
+		if got.Success != woxui.Color(want.Success) || got.Error != woxui.Color(want.Error) || got.Warning != woxui.Color(want.Warning) || got.WarningText != woxui.Color(want.WarningText) {
+			t.Errorf("background %s: got success %#v, error %#v, warning %#v, warning text %#v; want %#v", tc.background, got.Success, got.Error, got.Warning, got.WarningText, want)
+		}
+	}
+}
 
 func TestThemeColorHSVRoundTripAndCSSEncoding(t *testing.T) {
 	parsed, ok := decodeThemeColor("rgba(22, 22, 26, 0.52)")
@@ -21,31 +36,19 @@ func TestThemeColorHSVRoundTripAndCSSEncoding(t *testing.T) {
 	}
 }
 
-func TestSettingsThemeEditorAppliesAndCancelsLiveColor(t *testing.T) {
-	raw := map[string]any{"ThemeName": "Test"}
-	for _, token := range themeEditorTokens() {
-		raw[token.key] = "#000000"
+func TestPaletteMapsResultTailIndependentlyFromSubtitle(t *testing.T) {
+	theme := paletteForTheme(themeData{
+		ResultItemSubTitleColor:       "#0A141E",
+		ResultItemTailTextColor:       "#C85028",
+		ResultItemActiveTailTextColor: "#28B45A",
+	}).componentTheme()
+	if theme.ResultTail != (woxui.Color{R: 0xC8, G: 0x50, B: 0x28, A: 255}) {
+		t.Fatalf("result tail = %#v, want the dedicated tail token", theme.ResultTail)
 	}
-	state := newThemeEditorState("settings-theme|test", raw)
-	state.dialogMode = "token"
-	state.dialogToken = "AppBackgroundColor"
-	state.dialogOriginal = "#000000"
-	controller := newThemeSettingsController(CommonDeps{})
-	controller.SetThemeEditor(state)
-	app := &App{themeSettings: controller}
-
-	app.updateThemeEditorDialogColor(func(color themeColorHSV) themeColorHSV {
-		color.hue = 0
-		color.saturation = 1
-		color.value = 1
-		return color
-	})
-	if app.palette.background != (woxui.Color{R: 255, A: 255}) {
-		t.Fatalf("live background = %#v, want red", app.palette.background)
+	if theme.SelectedTail != (woxui.Color{R: 0x28, G: 0xB4, B: 0x5A, A: 255}) {
+		t.Fatalf("selected tail = %#v, want the dedicated active tail token", theme.SelectedTail)
 	}
-
-	app.cancelThemeEditorDialog()
-	if app.palette.background != (woxui.Color{A: 255}) {
-		t.Fatalf("cancelled background = %#v, want black", app.palette.background)
+	if theme.ResultSubtitle == theme.ResultTail {
+		t.Fatalf("result tail reused subtitle color %#v", theme.ResultSubtitle)
 	}
 }

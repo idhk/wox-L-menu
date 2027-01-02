@@ -1,18 +1,20 @@
 package launcher
 
 import (
-	"log"
+	"context"
+	"fmt"
+	"wox/util/diagnostic"
 
 	woxui "wox/ui/runtime"
+	"wox/util"
 )
 
 // CommonDeps bundles the minimal cross-cutting dependencies every settings controller needs.
-// Controllers never receive *App; they only receive what they need to invalidate, translate, and read theme.
+// Controllers never receive *App; they only receive what they need to invalidate and translate.
 type CommonDeps struct {
 	Invalidate func()
 	Translate  func(string) string
 	IsDev      bool
-	Palette    func() uiPalette
 	RunOnUI    func(string, func()) error
 }
 
@@ -26,7 +28,7 @@ func (d CommonDeps) OnUI(operation string, fn func()) bool {
 		return true
 	}
 	if err := d.RunOnUI(operation, fn); err != nil {
-		log.Printf("dispatch settings controller operation %q: %v", operation, err)
+		util.GetLogger().Warn(context.Background(), fmt.Sprintf("dispatch settings controller operation %q failed: %s", operation, diagnostic.ErrorKind(err)))
 		return false
 	}
 	return true

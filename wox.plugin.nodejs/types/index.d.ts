@@ -1,8 +1,234 @@
+import type { OnHotkeyOption, OnHotkeyResult } from "./hotkey.js"
+export * from "./hotkey.js"
+import { CreateWindowOption, CreateWindowResult } from "./window.js"
+export * from "./window.js"
+export * from "./woxview.js"
+export * from "./woxviewSession.js"
 import { MetadataCommand, PluginSettingDefinitionItem } from "./setting.js"
 import { AI } from "./ai.js"
 
+import type { GetWidgetSnapshotsOption, GetWidgetSnapshotsResult, RefreshOption, RefreshResult, RunWidgetActionOption, RunWidgetActionResult } from "./widget.js"
+export * from "./widget.js"
+
+/** Implement alongside Plugin only when declaring the unifiedRefresh feature. */
+export interface RefreshProvider {
+  refresh(ctx: Context, option: RefreshOption): Promise<RefreshResult>
+}
+
 export * from "./setting.js"
 export * from "./ai.js"
+
+export interface GetTriggerKeywordsOption {}
+
+export interface GetTriggerKeywordsResult {
+  /** Effective triggers in configured order, including user overrides, runtime registrations, and "*". */
+  TriggerKeywords: string[]
+}
+
+export interface GetPluginInfoOption {
+  PluginId: string
+}
+
+/** Local plugin information. Ready indicates that its runtime is available. */
+export interface GetPluginInfoResult {
+  PluginId: string
+  Installed: boolean
+  Enabled: boolean
+  Ready: boolean
+  Name: string
+  Version: string
+  Icon?: WoxImage
+  TriggerKeywords: string[]
+  ErrMsg?: string
+}
+
+export interface AcquireKeepAliveOption {
+  Reason: string
+  LeaseID?: string
+  Key?: string
+}
+export interface AcquireKeepAliveResult {
+  Success: boolean
+  LeaseID: string
+  ErrMsg: string
+}
+export interface ReleaseKeepAliveOption {
+  LeaseID: string
+}
+export interface ReleaseKeepAliveResult {
+  Success: boolean
+  ErrMsg: string
+}
+
+export interface RegisterTriggerKeywordOption {
+  Keyword: string
+  /** Optional subtitle/description shown for this trigger in Plugin Indicator and Settings (supports i18n: keys). */
+  Description?: string
+  /** Optional icon shown for this trigger in Plugin Indicator and Settings. */
+  Icon?: WoxImage
+  QueryHint?: QueryHint
+  /** Input-query debounce in milliseconds. Omit to inherit the metadata trigger/plugin default; 0 runs immediately. */
+  DebounceMs?: number
+}
+
+export interface RegisterTriggerKeywordResult {
+  Success: boolean
+}
+
+export interface UnregisterTriggerKeywordOption {
+  Keyword: string
+}
+
+export interface UnregisterTriggerKeywordResult {
+  Success: boolean
+}
+
+export type ResultPayloadType = "text" | "url" | "file" | "directory" | "files" | "image" | "custom"
+
+export interface QueryResultPayload {
+  Type: ResultPayloadType
+  CustomType?: string
+  Text?: string
+  URL?: string
+  Path?: string
+  Paths?: string[]
+  Title?: string
+  Data?: Record<string, unknown>
+}
+
+export interface ResultActionMatcher {
+  Types?: ResultPayloadType[]
+  CustomTypes?: string[]
+  FileExtensions?: string[]
+  URLSchemes?: string[]
+  SourcePluginIds?: string[]
+}
+
+export interface ResultActionDescriptor {
+  Id: string
+  Type?: ResultActionType
+  Name: string
+  Matcher: ResultActionMatcher
+  Icon?: WoxImage
+  SearchAliases?: string[]
+  PreventHideAfterAction?: boolean
+  Form?: PluginSettingDefinitionItem[]
+}
+
+export interface ResultActionSource {
+  PluginId: string
+  Title: string
+}
+
+export interface ResultActionContext {
+  Payload: QueryResultPayload
+  Source: ResultActionSource
+}
+
+export interface ResultFormActionContext extends ResultActionContext {
+  Values: Record<string, string>
+}
+
+/** Only the matching payload is delivered, when the user invokes or submits the action. */
+export interface RegisterResultActionOption {
+  Action: ResultActionDescriptor
+  Handler?: (ctx: Context, subject: ResultActionContext) => void | Promise<void>
+  OnSubmit?: (ctx: Context, subject: ResultFormActionContext) => void | Promise<void>
+}
+
+export interface RegisterResultActionResult { Success: boolean; ErrMsg?: string }
+export interface UnregisterResultActionOption { Id: string }
+export interface UnregisterResultActionResult { Success: boolean; ErrMsg?: string }
+
+export interface PluginToolAnnotations {
+  ReadOnly: boolean
+  Destructive: boolean
+  Idempotent: boolean
+  RequiresUI: boolean
+}
+
+export interface PluginToolDescriptor {
+  Name: string
+  Description: string
+  InputSchema: Record<string, unknown>
+  OutputSchema: Record<string, unknown>
+  Annotations: PluginToolAnnotations
+}
+
+export interface PluginToolError {
+  Code: string
+  Message: string
+}
+
+export interface RegisterPluginToolOption {
+  Tool: PluginToolDescriptor
+  Handler: PluginToolHandler
+}
+
+export interface RegisterPluginToolResult {
+  Error?: PluginToolError | null
+}
+
+export interface UnregisterPluginToolOption {
+  Name: string
+}
+
+export interface UnregisterPluginToolResult {
+  Error?: PluginToolError | null
+}
+
+export interface ListPluginToolsOption {
+  PluginId?: string
+}
+
+export interface PluginToolListItem {
+  PluginId: string
+  PluginName: string
+  Tool: PluginToolDescriptor
+}
+
+export interface ListPluginToolsResult {
+  Tools: PluginToolListItem[]
+  Error?: PluginToolError | null
+}
+
+export interface InvokePluginToolOption {
+  PluginId: string
+  Name: string
+  Arguments?: Record<string, unknown>
+}
+
+export interface InvokePluginToolResult {
+  Output?: Record<string, unknown>
+  Error?: PluginToolError | null
+}
+
+export interface InvokePluginToolHandlerOption {
+  Arguments: Record<string, unknown>
+}
+
+export interface InvokePluginToolHandlerResult {
+  Output?: Record<string, unknown>
+  Error?: PluginToolError | null
+}
+
+export type PluginToolHandler = (ctx: Context, option: InvokePluginToolHandlerOption) => Promise<InvokePluginToolHandlerResult> | InvokePluginToolHandlerResult
+
+export type DragOutStatus = "success" | "cancel" | "cancel_in_source"
+
+export interface DragOutEvent {
+  ResultId: string
+  Files: string[]
+  Status: DragOutStatus
+}
+
+export interface DragOutListenOption {
+  Callback: (ctx: Context, event: DragOutEvent) => Promise<void> | void
+}
+
+export interface DragOutListenResult {
+  Success: boolean
+}
 
 /**
  * A dictionary type for string key-value pairs.
@@ -142,6 +368,20 @@ export interface Plugin {
    * ```
    */
   query: (ctx: Context, query: Query) => Promise<QueryReturn>
+
+  /** Returns the display snapshots of all due instances in this batch. */
+  getWidgetSnapshots?: (ctx: Context, option: GetWidgetSnapshotsOption) => Promise<GetWidgetSnapshotsResult>
+  /** Executes an action by its stable ID, including after a plugin restart. */
+  runWidgetAction?: (ctx: Context, option: RunWidgetActionOption) => Promise<RunWidgetActionResult>
+
+  /**
+   * Reconstruct a restorable result outside its original query (Homepage refresh, deferred action execution,
+   * result hotkeys, or result aliases).
+   *
+   * Return `null` when the item no longer exists so Wox removes it from Homepage; throw an error for
+   * transient failures so Wox keeps the saved snapshot.
+   */
+  restoreQueryResult?: (ctx: Context, request: RestoreQueryResultRequest) => Promise<Result | null>
 }
 
 /**
@@ -270,7 +510,33 @@ export interface QueryEnv {
  * }
  * ```
  */
+/** Semantic values and background input guidance, never a mandatory form.
+ * User edits take priority over retaining hints. Command templates contain suffix elements only.
+ */
+export interface QueryHint {
+  Elements?: QueryElement[]
+  /** Paint-only rules on the search suffix, in priority order. */
+  Highlights?: QueryHighlight[]
+}
+
+/** Go regular expression. Group defaults to 0 (whole match). Wox owns the color. */
+export interface QueryHighlight {
+  Pattern: string
+  Group?: number
+  Kind: "keyword"
+}
+
+/** Text uses Text; arguments and atomic blocks use Value. IDs are unique per query.
+ * Suggestions are ordered literal candidates; they never restrict free input.
+ */
+export type QueryElement =
+  | { Id: string; Kind: "text"; Text: string }
+  | { Id: string; Kind: "argument"; Value?: string; Placeholder?: string; Required?: boolean; Suggestions?: string[] }
+  | { Id: string; Kind: "block"; Value: string }
+
 export interface Query {
+  QueryHint?: QueryHint & { Elements: QueryElement[] }
+
   /**
    * Unique query identifier.
    *
@@ -380,6 +646,7 @@ export interface Query {
   IsGlobalQuery(): boolean
 }
 
+/** The `"sort"` value is deprecated. Use `"singleSelect"` for sort controls. */
 export type QueryRefinementType = "singleSelect" | "multiSelect" | "toggle" | "sort"
 
 /**
@@ -405,6 +672,11 @@ export interface QueryRefinement {
   Type: QueryRefinementType
   Options: QueryRefinementOption[]
   DefaultValue?: string[]
+  /**
+   * Required non-empty shortcut for this refinement. Prefer `cmd+shift+<key>`
+   * on macOS or `ctrl+shift+<key>` on Windows and Linux to reduce conflicts
+   * with result actions.
+   */
   Hotkey: string
   Persist?: boolean
 }
@@ -423,6 +695,7 @@ export interface QueryGridLayout {
   ItemPadding?: number
   ItemMargin?: number
   AspectRatio?: number
+  ShowTitle?: boolean
   Commands?: string[]
 }
 
@@ -439,6 +712,12 @@ export interface QueryLayout {
   GridLayout?: QueryGridLayout
 }
 
+/** Passive feedback for a finished, empty single-plugin query. Both strings accept i18n keys. */
+export interface QueryEmptyState {
+  Title: string
+  SubTitle?: string
+}
+
 /**
  * Complete response from plugin.query().
  *
@@ -450,6 +729,10 @@ export interface QueryResponse {
   Results: Result[]
   Refinements?: QueryRefinement[]
   Layout?: QueryLayout
+  /** Omit for the default no-match message. This does not create a selectable result. */
+  EmptyState?: QueryEmptyState
+  /** Initial plugin-scoped preview; subsequent query responses do not replace it. */
+  PluginPreview?: WoxPreview
 }
 
 /**
@@ -497,6 +780,7 @@ export type QueryReturn = QueryResponse | LegacyQueryReturn
  * ```
  */
 export interface Result {
+  Payloads?: QueryResultPayload[]
   /**
    * Unique identifier for this result.
    *
@@ -527,6 +811,9 @@ export interface Result {
    */
   Icon: WoxImage
 
+  /** Show a theme-aware rounded background and border around the icon. Defaults to false. */
+  IconShowContainer?: boolean
+
   /**
    * Preview panel content.
    *
@@ -544,10 +831,15 @@ export interface Result {
   Score?: number
 
   /**
-   * Stable identity used for actioned-result ranking.
+   * Stable result identity for usage history, MRU restore, and query pins.
    *
    * Optional. Set this when Title or SubTitle changes over time but the result
-   * should keep the same usage score in global search.
+   * should stay the same item. ScoreKey is the older name and is still accepted.
+   */
+  IdentityKey?: string
+
+  /**
+   * @deprecated Use IdentityKey. Still accepted by Wox.
    */
   ScoreKey?: string
 
@@ -597,6 +889,35 @@ export interface Result {
    * paths so the desktop shell can transfer them to another app.
    */
   DragData?: ResultDragData
+
+  /**
+   * Marks this result as restorable outside its original query for Homepage, Result Hotkeys, and Result Aliases.
+   * Omit or leave undefined for placeholders, prompts, errors, and other transient states.
+   */
+  Restore?: QueryResultRestore
+}
+
+export interface QueryResultRestore {
+  /** Optional plugin-defined payload needed to reconstruct this result later. */
+  Data?: MapString
+  /**
+   * Set true when display content changes over time (e.g. stock price, weather).
+   * Wox renders the saved snapshot immediately on Homepage/Alias open and refreshes asynchronously via restoreQueryResult.
+   */
+  Dynamic?: boolean
+  /**
+   * Set true to keep this result restorable for Result Hotkeys and Aliases without adding it to Homepage.
+   */
+  ExcludeFromHomepage?: boolean
+}
+
+export interface RestoreQueryResultRequest {
+  IdentityKey: string
+  Data: MapString
+  Title: string
+  SubTitle: string
+  Icon: WoxImage
+  Env: QueryEnv
 }
 
 export interface ResultDragData {
@@ -611,6 +932,11 @@ export interface ResultDragData {
    * Absolute file or directory paths exported by the drag session.
    */
   Files: string[]
+
+  /**
+   * Keep Wox visible after the drag ends. Defaults to false.
+   */
+  PreventHideAfterDrag?: boolean
 }
 
 /**
@@ -653,6 +979,9 @@ export interface ResultTail {
    * Only used when Type is "text". If omitted, Wox uses the default text-tail style.
    */
   TextCategory?: ResultTailTextCategory
+
+  /** Optional #RRGGBB or #RRGGBBAA accent for text tails. Overrides TextCategory. */
+  TextColor?: string
 
   /**
    * Image content for image tails.
@@ -708,6 +1037,17 @@ export interface ResultTail {
   ContextData?: MapString
 }
 
+/** Options for removing one visible result from its originating query. */
+export interface RemoveResultOption {
+  ResultId: string
+  /** Select this remaining result; if absent or unavailable, preserve the selection or select the nearest row. */
+  SelectedResultId?: string
+}
+
+export interface RemoveResultResult {
+  Success: boolean
+}
+
 /**
  * Result that can be updated directly in the UI.
  *
@@ -730,6 +1070,7 @@ export interface ResultTail {
  * ```
  */
 export interface UpdatableResult {
+  Payloads?: QueryResultPayload[]
   /** Required - identifies which result to update */
   Id: string
   /** Optional - update the title */
@@ -854,6 +1195,12 @@ export interface ExecuteResultAction {
   PreventHideAfterAction?: boolean
 
   /**
+   * Show this action in the toolbar. Defaults to false; the default Enter action is always shown.
+   * The action panel and keyboard shortcut remain available regardless of this setting.
+   */
+  ShowInToolbar?: boolean
+
+  /**
    * The callback function to execute when the action is triggered.
    *
    * @param ctx - Request context
@@ -963,6 +1310,12 @@ export interface FormResultAction {
    * Whether to keep Wox visible after executing this action.
    */
   PreventHideAfterAction?: boolean
+
+  /**
+   * Show this action in the toolbar. Defaults to false; the default Enter action is always shown.
+   * The action panel and keyboard shortcut remain available regardless of this setting.
+   */
+  ShowInToolbar?: boolean
 
   /**
    * Form definition to display.
@@ -1093,7 +1446,7 @@ export interface ToolbarMsgAction {
    */
   Name: string
   /**
-   * Optional action icon.
+   * Optional action icon. Defaults to Wox's execute icon when omitted.
    */
   Icon?: WoxImage
   /**
@@ -1125,7 +1478,8 @@ export interface ToolbarMsg {
   /**
    * Unique toolbar msg id within the current plugin.
    *
-   * Reusing the same id updates the existing toolbar msg in place.
+   * Each plugin has one current message per window. Any new message replaces it;
+   * reusing the same id updates it, and only the current id can be cleared.
    */
   Id: string
   /**
@@ -1136,8 +1490,10 @@ export interface ToolbarMsg {
    * Optional icon shown before the title.
    */
   Icon?: WoxImage
+  /** Suppresses both an explicit icon and the default plugin icon. Defaults to false. */
+  HideIcon?: boolean
   /**
-   * Optional 0-100 progress value for determinate progress.
+   * Optional determinate progress, clamped to 0-100. Indeterminate takes precedence.
    */
   Progress?: number
   /**
@@ -1148,6 +1504,8 @@ export interface ToolbarMsg {
    * Optional toolbar actions rendered on the right side of the toolbar.
    */
   Actions?: ToolbarMsgAction[]
+  /** Keep the message until explicitly cleared or the plugin context is left. */
+  IsPersist?: boolean
 }
 
 /**
@@ -1218,6 +1576,9 @@ export interface MRUData {
  * ```
  */
 export interface PluginInitParams {
+  /** Local permission for persistent listeners and background work. */
+  BackgroundAllowed?: boolean
+  /** WoxView helpers bundled by supporting Node hosts, including for single-file plugins. */
   /**
    * The public API for interacting with Wox.
    *
@@ -1256,40 +1617,26 @@ export interface PluginInitParams {
  * })
  * ```
  */
-export interface ChangeQueryParam {
-  /**
-   * The type of query to change to.
-   *
-   * - `input`: Change to a text input query
-   * - `selection`: Change to a selection-based query
-   */
-  QueryType: "input" | "selection"
-  /**
-   * New query text (for input queries).
-   *
-   * Only used when QueryType is "input".
-   */
-  QueryText?: string
-  /**
-   * New selection data (for selection queries).
-   *
-   * Only used when QueryType is "selection".
-   */
-  QuerySelection?: Selection
-
-  /**
-   * Hidden query-scoped data to attach to the changed query.
-   */
+/** The complete query is required; QueryHint only decorates input text; invalid or mismatching hints are ignored. */
+export type ChangeQueryParam = {
   ContextData?: MapString
-}
+} & ({ QueryType: "input"; QueryText: string; QueryHint?: QueryHint; QuerySelection?: never } | { QueryType: "selection"; QuerySelection: Selection; QueryText?: string; QueryHint?: never })
 
 export interface RefreshQueryParam {
   /**
    * Controls whether to maintain the previously selected item index after refresh.
    * When true, the user's current selection index in the results list is preserved.
    * When false, the selection resets to the first item (index 0).
+   * This keeps the row, so a result that moved to another index is no longer selected.
    */
   PreserveSelectedIndex: boolean
+  /**
+   * Reselects the result with this id after refresh.
+   * The plugin must set the same Result.Id on the rebuilt result.
+   * A non-empty id takes precedence over PreserveSelectedIndex, so the highlight
+   * follows that result when its row moves.
+   */
+  SelectedResultId?: string
 }
 
 /**
@@ -1340,14 +1687,23 @@ export interface CopyParams {
   woxImage?: WoxImage
 }
 
-export type AttentionActionType = "change_query"
+/** The text or image to paste. Uses the same content types as Copy. */
+export type PasteOption = { type: "text"; text: string } | { type: "image"; woxImage: WoxImage }
+
+export interface PasteResult {
+  /** Whether the shortcut was sent after confirming the target window had focus. */
+  Success: boolean
+  ErrMsg: string
+}
+
+export type AttentionActionType = "change_query" | "open_plugin_settings"
 
 /**
  * Action executed when the user opens a persistent attention item.
  */
 export interface AttentionAction {
   type: AttentionActionType
-  query: string
+  query?: string
 }
 
 /**
@@ -1362,6 +1718,16 @@ export interface PushAttentionRequest {
   description?: string
   icon?: WoxImage
   action?: AttentionAction
+}
+
+export interface MarkAttentionReadOption {
+  /** Same plugin-scoped key used in PushAttention. */
+  key: string
+}
+
+export interface MarkAttentionReadResult {
+  /** Also true when the item is already read or absent. */
+  success: boolean
 }
 
 /**
@@ -1408,9 +1774,203 @@ export interface SetSettingResult {
   ErrMsg: string
 }
 
+/** Reads physical persisted keys in binary key order. Continue with NextCursor. */
+export interface ListSettingsOption {
+  Prefix?: string
+  Cursor?: string
+  Limit?: number
+}
+export interface StoredPluginSetting {
+  Key: string
+  Value: string
+  IsLocal: boolean
+}
+export interface ListSettingsResult {
+  Success: boolean
+  Items: StoredPluginSetting[] | null
+  NextCursor: string
+  ErrMsg: string
+}
+/** ExpectedValue compares stored bytes. An empty string is a real value. */
+export interface PluginSettingEdit {
+  Key: string
+  Value?: string
+  Delete?: boolean
+  PlatformSpecific?: boolean
+  IsLocal?: boolean
+  ExpectedValue?: string
+  ExpectMissing?: boolean
+}
+export interface SetSettingsOption {
+  Items: PluginSettingEdit[]
+}
+export interface SetSettingsResult {
+  Success: boolean
+  ConflictKey: string
+  ErrMsg: string
+}
+export interface MatchStringsOption { Query: string; Candidates: string[] }
+export interface MatchStringsResult { Matches: { Matched: boolean; Score: number }[] }
+export type GetDataFolderOption = Record<string, never>
+export interface GetDataFolderResult {
+  Success: boolean
+  Path: string
+  ErrMsg: string
+}
+export type DataFileSyncStatus = "local_only" | "pending_upload" | "synced" | "cloud_only" | "sync_error"
+export interface ReadDataFileOption {
+  Path: string
+  Binary?: boolean
+}
+export interface ReadDataFileResult {
+  Success: boolean
+  Found: boolean
+  Data?: string
+  DataBase64?: string
+  Path?: string
+  Size?: number
+  SyncStatus?: DataFileSyncStatus
+  ErrMsg?: string
+}
+export interface WriteDataFileOption {
+  Path: string
+  Data?: string
+  DataBase64?: string
+  Sync?: boolean
+}
+export interface WriteDataFileResult {
+  Success: boolean
+  Path?: string
+  Size?: number
+  SyncStatus?: DataFileSyncStatus
+  ErrMsg?: string
+}
+export interface DeleteDataFileOption {
+  Path: string
+}
+export interface DeleteDataFileResult {
+  Success: boolean
+  ErrMsg?: string
+}
+export interface DataFileEntry {
+  Path: string
+  Size: number
+  ModTimeUnix: number
+  SyncStatus?: DataFileSyncStatus
+}
+export interface ListDataFilesOption {
+  Prefix?: string
+}
+export interface ListDataFilesResult {
+  Success: boolean
+  RootPath?: string
+  Files?: DataFileEntry[]
+  Truncated?: boolean
+  ErrMsg?: string
+}
+export interface CopyFileToDataOption {
+  SourcePath: string
+  DestPath: string
+  Sync?: boolean
+}
+export interface CopyFileToDataResult {
+  Success: boolean
+  Path?: string
+  Size?: number
+  SyncStatus?: DataFileSyncStatus
+  ErrMsg?: string
+}
+export interface EnsureDataFileOption {
+  Path: string
+}
+export interface EnsureDataFileResult {
+  Success: boolean
+  Found: boolean
+  Path?: string
+  Size?: number
+  SyncStatus?: DataFileSyncStatus
+  ErrMsg?: string
+}
+export interface SyncDataFileOption {
+  Path: string
+}
+export interface SyncDataFileResult {
+  Success: boolean
+  Path?: string
+  Size?: number
+  SyncStatus?: DataFileSyncStatus
+  ErrMsg?: string
+}
+export interface OpenDataFileOption {
+  Path: string
+  Reveal?: boolean
+}
+export interface OpenDataFileResult {
+  Success: boolean
+  Revealed?: boolean
+  ErrMsg?: string
+}
+
+/** An optional one-shot action for a transient notification. */
+export interface ToastMsgActionContext {
+  ContextData: MapString
+}
+
+export interface ToastMsgAction {
+  Name: string
+  ContextData?: MapString
+  Action: (ctx: Context, actionContext: ToastMsgActionContext) => Promise<void> | void
+}
+
+export interface ConfirmOption {
+  Title: string
+  Message?: string
+  ConfirmLabel?: string
+  CancelLabel?: string
+  Destructive?: boolean
+}
+
+export interface ConfirmResult {
+  Confirmed: boolean
+  ErrMsg?: string
+}
+
+export interface ShowToastMsgOption {
+  Message: string
+  Title?: string
+  Action?: ToastMsgAction
+}
+
+export interface ShowToastMsgResult {
+  Success: boolean
+  ErrMsg: string
+}
+
+/** Runtime services available to a plugin through its initialization parameters. */
+export interface RegisterSettingPageOption {
+  Key: string
+  OnOpen: (ctx: Context, option: OpenSettingPageOption) => OpenSettingPageResult | Promise<OpenSettingPageResult>
+}
+export interface OpenSettingPageOption { Key: string; DocumentID: string }
+export interface OpenSettingPageResult {
+  Page: import("./woxviewSession.js").SettingPage | (import("./woxviewSession.js").CreateWoxViewOption & import("./woxviewSession.js").SettingPageOption)
+}
+export interface RegisterSettingPageResult { Success: boolean; ErrMsg?: string }
+export interface UnregisterSettingPageOption { Key: string }
+export interface UnregisterSettingPageResult { Success: boolean; ErrMsg?: string }
+
 export interface PublicAPI {
+  /** Register once per manifest key. Wox invokes OnOpen for each visit (Wox >= 2.5.5). */
+  RegisterSettingPage(ctx: Context, option: RegisterSettingPageOption): Promise<RegisterSettingPageResult>
+  UnregisterSettingPage(ctx: Context, option: UnregisterSettingPageOption): Promise<UnregisterSettingPageResult>
+  AcquireKeepAlive: (ctx: Context, option: AcquireKeepAliveOption) => Promise<AcquireKeepAliveResult>
+  ReleaseKeepAlive: (ctx: Context, option: ReleaseKeepAliveOption) => Promise<ReleaseKeepAliveResult>
+  /** Subscribe once during init; global settings own registration and cleanup. */
+  OnHotkey(ctx: Context, option: OnHotkeyOption): Promise<OnHotkeyResult>
+  /** Create a hidden WoxView window and install its event callback before the ready event. */
+  CreateWindow(ctx: Context, option: CreateWindowOption): Promise<CreateWindowResult>
   /**
-   * Change Wox query
+   * Change the launcher query. Only input and selection query types are accepted.
    */
   ChangeQuery: (ctx: Context, query: ChangeQueryParam) => Promise<void>
 
@@ -1420,19 +1980,22 @@ export interface PublicAPI {
   HideApp: (ctx: Context) => Promise<void>
 
   /**
-   * Show Wox
+   * Show the launcher and select its query text.
    */
   ShowApp: (ctx: Context) => Promise<void>
 
   /**
-   * Check if Wox window is currently visible
+   * Report visibility for the context's session when known; otherwise report
+   * the primary launcher without counting secondary panels.
    */
   IsVisible: (ctx: Context) => Promise<boolean>
 
-  /**
-   * Notify message
-   */
+  /** @deprecated Use ShowToastMsg for an independent notification window. */
   Notify: (ctx: Context, message: string) => Promise<void>
+  /** Keep the launcher open with PreventHideAfterAction. Proceed only when Confirmed is true. */
+  Confirm: (ctx: Context, option: ConfirmOption) => Promise<ConfirmResult>
+  /** Show an independent notification window. Requires Wox >= 2.5.0. */
+  ShowToastMsg: (ctx: Context, option: ShowToastMsgOption) => Promise<ShowToastMsgResult>
 
   /**
    * Push a persistent attention item into Wox.
@@ -1442,18 +2005,29 @@ export interface PublicAPI {
    */
   PushAttention: (ctx: Context, request: PushAttentionRequest) => Promise<void>
 
+  /** Mark this plugin's item as read without executing its action. */
+  MarkAttentionRead: (ctx: Context, option: MarkAttentionReadOption) => Promise<MarkAttentionReadResult>
+
   /**
    * Show or update a toolbar msg.
    *
-   * Reusing the same Id updates the current status instead of creating a duplicate.
-   * Plugin-scoped status is only accepted while the user stays in this plugin query.
+   * Each plugin has one current message per window; any new message replaces it.
+   * Messages disappear after 10 seconds by default; updates reset the timer.
+   * IsPersist keeps them until ClearToolbarMsg or context exit. Context includes
+   * a trigger or single-plugin scoped query, or a selected plugin result in a
+   * global or other multi-plugin query. Switching rows of the same plugin
+   * preserves its message, including across query refreshes. Selection changes
+   * hold the previous message briefly while results settle. In global text searches,
+   * messages appear only after an action on the plugin's result. Preserve the callback
+   * context for asynchronous work; include the relevant object name because an
+   * earlier update may arrive after returning to the same plugin.
    */
   ShowToolbarMsg: (ctx: Context, status: ToolbarMsg) => Promise<void>
 
   /**
    * Clear a toolbar msg by Id.
    *
-   * The toolbar msg must belong to the current plugin.
+   * Only the current message of this plugin in the session can be cleared.
    */
   ClearToolbarMsg: (ctx: Context, toolbarMsgId: string) => Promise<void>
 
@@ -1468,9 +2042,9 @@ export interface PublicAPI {
   GetTranslation: (ctx: Context, key: string) => Promise<string>
 
   /**
-   * Get customized setting
+   * Get a plugin setting, preferring the current platform's value.
    *
-   * will try to get platform specific setting first, if not found, will try to get global setting
+   * Returns an empty string if the key is absent.
    */
   GetSetting: (ctx: Context, key: string) => Promise<string>
 
@@ -1486,6 +2060,19 @@ export interface PublicAPI {
    * Save a customized setting with explicit platform and device-local behavior.
    * Requires Wox >= 2.4.0. Set plugin.json MinWoxVersion to at least 2.4.0 before using it.
    */
+  ListSettings: (ctx: Context, option: ListSettingsOption) => Promise<ListSettingsResult>
+  SetSettings: (ctx: Context, option: SetSettingsOption) => Promise<SetSettingsResult>
+  MatchStrings: (ctx: Context, option: MatchStringsOption) => Promise<MatchStringsResult>
+  GetDataFolder: (ctx: Context, option: GetDataFolderOption) => Promise<GetDataFolderResult>
+  ReadDataFile: (ctx: Context, option: ReadDataFileOption) => Promise<ReadDataFileResult>
+  WriteDataFile: (ctx: Context, option: WriteDataFileOption) => Promise<WriteDataFileResult>
+  DeleteDataFile: (ctx: Context, option: DeleteDataFileOption) => Promise<DeleteDataFileResult>
+  ListDataFiles: (ctx: Context, option: ListDataFilesOption) => Promise<ListDataFilesResult>
+  CopyFileToData: (ctx: Context, option: CopyFileToDataOption) => Promise<CopyFileToDataResult>
+  EnsureDataFile: (ctx: Context, option: EnsureDataFileOption) => Promise<EnsureDataFileResult>
+  SyncDataFile: (ctx: Context, option: SyncDataFileOption) => Promise<SyncDataFileResult>
+  OpenDataFile: (ctx: Context, option: OpenDataFileOption) => Promise<OpenDataFileResult>
+
   SetSetting: (ctx: Context, option: SetSettingOption) => Promise<SetSettingResult>
 
   /**
@@ -1499,12 +2086,12 @@ export interface PublicAPI {
   OnGetDynamicSetting: (ctx: Context, callback: (ctx: Context, key: string) => PluginSettingDefinitionItem) => Promise<void>
 
   /**
-   * Register deep link callback
+   * Register a deep link callback. The plugin must declare the deep link feature.
    */
   OnDeepLink: (ctx: Context, callback: (ctx: Context, arguments: MapString) => void) => Promise<void>
 
   /**
-   * Register on load event
+   * Register a callback invoked when the plugin is unloaded.
    */
   OnUnload: (ctx: Context, callback: (ctx: Context) => Promise<void>) => Promise<void>
 
@@ -1519,28 +2106,86 @@ export interface PublicAPI {
   OnLeavePluginQuery: (ctx: Context, callback: (ctx: Context) => Promise<void> | void) => Promise<void>
 
   /**
-   * Register query commands
+   * Register a notification after a result file drag reaches a terminal status.
+   * ResultDragData is what makes a result draggable; this callback cannot block
+   * or cancel that drag. Native result drags stay copy-only; remove this
+   * plugin's own source files only when the event status is success.
+   */
+  OnDragOut: (ctx: Context, option: DragOutListenOption) => Promise<DragOutListenResult>
+
+  /**
+   * Replace runtime query commands. Invalid debounce values leave the previous
+   * commands intact; metadata commands take precedence over duplicates.
+   *
+   * @deprecated Declare static `Commands` in `plugin.json` instead.
    */
   RegisterQueryCommands: (ctx: Context, commands: MetadataCommand[]) => Promise<void>
 
-  /**
-   * Chat using LLM
-   */
-  LLMStream: (ctx: Context, conversations: AI.Conversation[], callback: AI.ChatStreamFunc) => Promise<void>
+  /** Return a snapshot of this plugin's effective trigger keywords. Skip "*" when building a prefixed query. */
+  GetTriggerKeywords: (ctx: Context, option: GetTriggerKeywordsOption) => Promise<GetTriggerKeywordsResult>
+
+  /** Look up a local plugin by ID without starting its runtime. */
+  GetPluginInfo: (ctx: Context, option: GetPluginInfoOption) => Promise<GetPluginInfoResult>
+
+  /** Register a runtime trigger; invalid keywords or keywords owned by another enabled plugin fail. */
+  RegisterTriggerKeyword: (ctx: Context, option: RegisterTriggerKeywordOption) => Promise<RegisterTriggerKeywordResult>
+  /** Remove this plugin's runtime trigger registration; an absent registration also succeeds. */
+  UnregisterTriggerKeyword: (ctx: Context, option: UnregisterTriggerKeywordOption) => Promise<UnregisterTriggerKeywordResult>
 
   /**
-   * Register MRU restore callback
+   * Publish or replace an action on matching results from other plugins.
+   * @deprecated Declare static `ResultActions` in `plugin.json` instead.
+   */
+  RegisterResultAction: (ctx: Context, option: RegisterResultActionOption) => Promise<RegisterResultActionResult>
+  /**
+   * Withdraw a result action. Repeating the operation succeeds.
+   * @deprecated Declare static `ResultActions` in `plugin.json` instead.
+   */
+  UnregisterResultAction: (ctx: Context, option: UnregisterResultActionOption) => Promise<UnregisterResultActionResult>
+
+  /**
+   * Register a plugin tool. Requires Wox >= 2.4.5.
+   * @deprecated Declare static `PluginTools` in `plugin.json` instead.
+   */
+  RegisterPluginTool: (ctx: Context, option: RegisterPluginToolOption) => Promise<RegisterPluginToolResult>
+  /**
+   * Unregister a plugin tool previously registered by this plugin. Repeating the operation succeeds.
+   * Requires Wox >= 2.4.5.
+   * @deprecated Declare static `PluginTools` in `plugin.json` instead.
+   */
+  UnregisterPluginTool: (ctx: Context, option: UnregisterPluginToolOption) => Promise<UnregisterPluginToolResult>
+  /**
+   * List callable tools from initialized, enabled plugins. Requires Wox >= 2.4.5.
+   */
+  ListPluginTools: (ctx: Context, option: ListPluginToolsOption) => Promise<ListPluginToolsResult>
+  /**
+   * Invoke another plugin's registered tool after schema validation. Requires Wox >= 2.4.5.
+   */
+  InvokePluginTool: (ctx: Context, option: InvokePluginToolOption) => Promise<InvokePluginToolResult>
+
+  /**
+   * Stream a chat from a Wox AI model.
+   *
+   * Requires the plugin `ai` feature. `model` is the JSON stored by a
+   * `selectAIModel` setting, or an explicit provider and name. Pass `{}`
+   * when no thinking mode or loop policy is needed. Chunks arrive through
+   * `callback`, including `Status: "error"` when the stream cannot start.
+   */
+  AIChatStream: (ctx: Context, model: AI.AIModel, conversations: AI.Conversation[], options: AI.ChatOptions, callback: AI.ChatStreamFunc) => Promise<void>
+
+  /**
+   * Register an MRU restore callback.
+   * @deprecated Set `Result.Restore` on restorable results and implement `Plugin.restoreQueryResult` instead of registering in `init()`.
    * @param ctx Context
    * @param callback Callback function that takes MRUData and returns Result or null
-   *                 Return null if the MRU data is no longer valid
    */
   OnMRURestore: (ctx: Context, callback: (ctx: Context, mruData: MRUData) => Promise<Result | null>) => Promise<void>
 
   /**
-   * Get the current state of a result that is displayed in the UI.
+   * Get a snapshot of a result from the result cache.
    *
-   * Returns UpdatableResult with current values if the result is still visible.
-   * Returns null if the result is no longer visible.
+   * Returns an UpdatableResult with cached values, or null if the result is not
+   * found. A cached result is not necessarily still visible.
    *
    * Note: System actions and tails (like favorite icon) are automatically filtered out.
    * They will be re-added by the system when you call UpdateResult().
@@ -1552,7 +2197,7 @@ export interface PublicAPI {
    *   // Get current result state
    *   const updatableResult = await api.GetUpdatableResult(ctx, actionContext.ResultId)
    *   if (updatableResult === null) {
-   *     return  // Result no longer visible
+   *     return  // Result not found in cache
    *   }
    *
    *   // Modify the result
@@ -1566,34 +2211,33 @@ export interface PublicAPI {
    *
    * @param ctx Context
    * @param resultId ID of the result to get
-   * @returns Promise<UpdatableResult | null> Current result state, or null if not visible
+   * @returns Cached result snapshot, or null if not found
    */
   GetUpdatableResult: (ctx: Context, resultId: string) => Promise<UpdatableResult | null>
 
   /**
    * Update a query result that is currently displayed in the UI.
    *
-   * Returns true if the result was successfully updated (still visible in UI).
-   * Returns false if the result is no longer visible.
+   * Returns true if the UI accepted the update, or false if it was rejected,
+   * including when the result is no longer available. Omitted fields are unchanged.
    *
    * This method is designed for long-running operations within Action handlers.
    * Best practices:
    * - Set PreventHideAfterAction: true in your action
-   * - Only use during action execution or in background tasks spawned by actions
-   * - For periodic updates, start a timer in init() and track result IDs
+   * - For periodic updates, start a timer in init(), track result IDs, and stop on rejection
    *
    * Example:
    * ```typescript
    * // In an action handler
    * Action: async (ctx, actionContext) => {
    *   // Update only the title
-   *   const success = await api.UpdateResult(ctx, {
+   *   await api.UpdateResult(ctx, {
    *     Id: actionContext.ResultId,
    *     Title: "Downloading... 50%"
    *   })
    *
    *   // Update title and tails
-   *   const success = await api.UpdateResult(ctx, {
+   *   await api.UpdateResult(ctx, {
    *     Id: actionContext.ResultId,
    *     Title: "Processing...",
    *     Tails: [{ Type: "text", Text: "Step 1/3" }]
@@ -1603,15 +2247,24 @@ export interface PublicAPI {
    *
    * @param ctx Context
    * @param result UpdatableResult with Id (required) and optional fields to update
-   * @returns Promise<boolean> True if updated successfully, false if result no longer visible
+   * @returns True if accepted, false if rejected
    */
   UpdateResult: (ctx: Context, result: UpdatableResult) => Promise<boolean>
+
+  /** Update an existing WoxView plugin preview in this session. */
+  UpdatePluginPreview: (ctx: Context, option: { Preview: WoxPreview }) => Promise<{ Success: boolean }>
+
+  /** Replace the supplied data fields of one uniquely keyed chart in the visible plugin preview. */
+  UpdatePluginPreviewData: (ctx: Context, option: UpdatePluginPreviewDataOption) => Promise<UpdatePluginPreviewDataResult>
+
+  /** Remove a result owned by this plugin. Keep the original query context. */
+  RemoveResult: (ctx: Context, option: RemoveResultOption) => Promise<RemoveResultResult>
 
   /**
    * Push additional results for the current query.
    *
-   * Returns true if UI accepted the results (query still active),
-   * false if query is no longer active.
+   * The query must include its ID and session ID. Returns true if the UI
+   * accepted the results, or false if the update was rejected.
    *
    * @param ctx Context
    * @param query Current query
@@ -1641,6 +2294,12 @@ export interface PublicAPI {
    * }
    * ```
    *
+   * Example - Refresh after moving the selected item:
+   * ```typescript
+   * await api.RefreshQuery(ctx, { PreserveSelectedIndex: false, SelectedResultId: item.id })
+   * ```
+   * The rebuilt result must use the same Result.Id. The highlight follows that result when its index changes.
+   *
    * @param ctx Context
    * @param param RefreshQueryParam to control refresh behavior
    */
@@ -1653,12 +2312,289 @@ export interface PublicAPI {
    */
   Copy: (ctx: Context, params: CopyParams) => Promise<void>
 
+  /** Paste into the last active window recorded by Wox. */
+  Paste?: (ctx: Context, option: PasteOption) => Promise<PasteResult>
+
   /**
    * Start the built-in screenshot workflow.
    * @param ctx Context
    * @param option Screenshot options
    */
   Screenshot: (ctx: Context, option: ScreenshotOption) => Promise<ScreenshotResult>
+
+  /**
+   * Get this plugin's dedicated cache directory.
+   *
+   * The folder is `~/.wox/cache/plugins/<plugin-id>/`. Wox creates it if needed
+   * and deletes it when the plugin is uninstalled. Use it for machine-local
+   * files such as downloads and search caches. Persist user preferences with
+   * GetSetting / SetSetting instead.
+   *
+   * @param ctx Context
+   * @returns Absolute cache directory path, or an empty string on failure
+   */
+  GetCacheFolder: (ctx: Context) => Promise<string>
+
+  /**
+   * Current launcher palette as opaque #RRGGBB colors for HTML/webview previews.
+   * Requires Wox >= 2.4.5.
+   */
+  GetThemeColors: (ctx: Context, option: GetThemeColorsOption) => Promise<GetThemeColorsResult>
+
+  /** Check Wox's OS permission without prompting. */
+  GetOSPermissionStatus: (ctx: Context, option: OSPermissionOption) => Promise<OSPermissionResult>
+
+  /** Request Wox's OS permission in response to an explicit user action. */
+  RequestOSPermission: (ctx: Context, option: OSPermissionOption) => Promise<OSPermissionResult>
+
+  /** Read a bounded file chunk inside an authorized directory. Prefer Binary: true for multi-byte UTF-8 pagination. */
+  ReadFile: (ctx: Context, option: ReadFileOption) => Promise<ReadFileResult>
+
+  /** Start an asynchronous streaming HTTP request executed by Core. */
+  StartHttpRequest: (ctx: Context, option: StartHttpRequestOption) => Promise<StartHttpRequestResult>
+
+  /** Cancel a running asynchronous HTTP request owned by this plugin. */
+  CancelHttpRequest: (ctx: Context, option: CancelHttpRequestOption) => Promise<CancelHttpRequestResult>
+
+  /** Inspect the current or recent status of an asynchronous HTTP request. */
+  GetHttpRequestStatus: (ctx: Context, option: GetHttpRequestStatusOption) => Promise<GetHttpRequestStatusResult>
+
+  /** Return an opaque monotonic clipboard revision token. */
+  GetClipboardRevision: (ctx: Context, option?: GetClipboardRevisionOption) => Promise<GetClipboardRevisionResult>
+
+  /** Write text or an image only if the clipboard still matches ExpectedRevision. */
+  CopyIfUnchanged: (ctx: Context, option: CopyIfUnchangedOption) => Promise<CopyIfUnchangedResult>
+
+  /** Synthesize text using the operating system's native TTS engine. */
+  SpeakText: (ctx: Context, option: SpeakTextOption) => Promise<SpeakTextResult>
+
+  /** Stop an active speech task owned by this plugin. */
+  StopSpeech: (ctx: Context, option?: StopSpeechOption) => Promise<StopSpeechResult>
+
+  /** Enumerate installed system TTS voices. */
+  ListSpeechVoices: (ctx: Context, option?: ListSpeechVoicesOption) => Promise<ListSpeechVoicesResult>
+}
+
+export interface ReadFileOption {
+  Path: string
+  /** Optional byte offset to start reading from. Cannot be combined with TailBytes. */
+  Offset?: number
+  MaxBytes?: number
+  TailBytes?: number
+  Binary?: boolean
+}
+
+export interface ReadFileResult {
+  Success: boolean
+  Data?: string
+  DataBase64?: string
+  Size?: number
+  NextOffset?: number
+  EOF?: boolean
+  Version?: string
+  ModTimeUnix?: number
+  ModTimeUnixMilli?: number
+  Truncated?: boolean
+  ErrMsg?: string
+}
+
+export type HttpRequestState = "pending" | "streaming" | "completed" | "failed" | "canceled"
+export type HttpRequestEventType = "headers" | "chunk" | "completed" | "failed" | "canceled"
+export type HttpFetchErrorCode =
+  | ""
+  | "permission_denied"
+  | "offline"
+  | "invalid_url"
+  | "invalid_option"
+  | "timeout"
+  | "canceled"
+  | "response_too_large"
+  | "network_error"
+  | "cache_write_error"
+
+export interface HttpRequestStatus {
+  ID: string
+  State: HttpRequestState
+  StatusCode?: number
+  FinalURL?: string
+  BytesReceived?: number
+  ContentLength?: number
+  BlockedHost?: string
+  ErrCode?: HttpFetchErrorCode
+  ErrMsg?: string
+}
+
+export interface HttpRequestEvent {
+  ID: string
+  Type: HttpRequestEventType
+  StatusCode?: number
+  Headers?: Record<string, string>
+  FinalURL?: string
+  Data?: string
+  DataBase64?: string
+  BytesReceived?: number
+  ContentLength?: number
+  BlockedHost?: string
+  ErrCode?: HttpFetchErrorCode
+  ErrMsg?: string
+}
+
+export interface StartHttpRequestOption {
+  ID?: string
+  URL: string
+  Method?: string
+  Headers?: Record<string, string>
+  Body?: string
+  BodyBase64?: string
+  TimeoutMs?: number
+  FollowRedirects?: boolean
+  MaxResponseBytes?: number
+  ResponseBinary?: boolean
+  Detached?: boolean
+  /** Return false to cancel the request immediately. */
+  OnEvent?: (ctx: Context, event: HttpRequestEvent) => boolean | void | Promise<boolean | void>
+}
+
+export interface StartHttpRequestResult {
+  Success: boolean
+  ID?: string
+  AlreadyRunning?: boolean
+  Status: HttpRequestStatus
+  ErrCode?: HttpFetchErrorCode
+  ErrMsg?: string
+}
+
+export interface CancelHttpRequestOption {
+  ID: string
+}
+
+export interface CancelHttpRequestResult {
+  Success: boolean
+  Canceled?: boolean
+  ErrMsg?: string
+}
+
+export interface GetHttpRequestStatusOption {
+  ID: string
+}
+
+export interface GetHttpRequestStatusResult {
+  Success: boolean
+  Found: boolean
+  Status: HttpRequestStatus
+  ErrMsg?: string
+}
+
+export interface GetClipboardRevisionOption {}
+
+export interface GetClipboardRevisionResult {
+  Success: boolean
+  Supported: boolean
+  Revision?: string
+  ErrMsg?: string
+}
+
+export type CopyIfUnchangedStatus = "written" | "skipped_changed" | "skipped_unsupported" | "failed"
+
+export interface CopyIfUnchangedOption {
+  ExpectedRevision: string
+  Content: CopyParams
+}
+
+export interface CopyIfUnchangedResult {
+  Success: boolean
+  Written: boolean
+  Status: CopyIfUnchangedStatus
+  NewRevision?: string
+  ErrMsg?: string
+}
+
+export type SpeechEventType = "started" | "completed" | "canceled" | "failed"
+
+export interface SpeechEvent {
+  TaskID: string
+  Type: SpeechEventType
+  ErrMsg?: string
+}
+
+export interface SpeechVoice {
+  ID: string
+  Name: string
+  Language: string
+  Gender?: string
+  IsDefault?: boolean
+}
+
+export interface SpeakTextOption {
+  Text: string
+  Language?: string
+  Voice?: string
+  Rate?: number
+  Pitch?: number
+  Volume?: number
+  OnEvent?: (ctx: Context, event: SpeechEvent) => void | Promise<void>
+}
+
+export interface SpeakTextResult {
+  Success: boolean
+  TaskID?: string
+  ErrMsg?: string
+}
+
+export interface StopSpeechOption {
+  TaskID?: string
+}
+
+export interface StopSpeechResult {
+  Success: boolean
+  Stopped?: boolean
+  ErrMsg?: string
+}
+
+export interface ListSpeechVoicesOption {
+  Language?: string
+}
+
+export interface ListSpeechVoicesResult {
+  Success: boolean
+  Supported: boolean
+  Voices?: SpeechVoice[]
+  ErrMsg?: string
+}
+
+export type OSPermission = "microphone"
+export type OSPermissionStatus = "granted" | "notDetermined" | "denied" | "restricted" | "unsupported"
+
+export interface OSPermissionOption {
+  Permission: OSPermission
+  /** Optional plain text or plugin i18n key shown before the first system permission prompt. */
+  Reason?: string
+}
+
+export interface OSPermissionResult {
+  /** `unsupported` means Wox does not handle this permission on the current platform. */
+  Status: OSPermissionStatus
+}
+
+/**
+ * Reserved so later theme-color filters can be added without a new API.
+ * Requires Wox >= 2.4.5.
+ */
+export interface GetThemeColorsOption {}
+
+/**
+ * Opaque launcher colors for plugin-authored HTML.
+ * Requires Wox >= 2.4.5.
+ */
+export interface GetThemeColorsResult {
+  Background: string
+  Text: string
+  SecondaryText: string
+  Border: string
+  Accent: string
+  AccentText: string
+  Selection: string
+  Dark: boolean
 }
 
 /**
@@ -1743,10 +2679,42 @@ export interface WoxImage {
  * - `text`: Plain text content
  * - `image`: Image preview
  * - `url`: Website URL preview
+ * - `webview`: Embedded web page or inline HTML (JSON payload)
  * - `file`: File preview
  * - `list`: Structured row-list preview
  */
-export type WoxPreviewType = "markdown" | "text" | "image" | "url" | "file" | "list"
+export interface UpdatePluginPreviewDataOption {
+  WoxViewID: string
+  WoxViewNodeKey: string
+  WoxViewData: { values?: number[]; pointLabels?: string[] } | { points?: import("./woxview.js").WoxViewScatterChartProps["points"]; pointRadii?: number[] }
+}
+
+export interface UpdatePluginPreviewDataResult {
+  Success: boolean
+}
+
+export type WoxPreviewType = "markdown" | "text" | "image" | "url" | "file" | "list" | "webview" | "woxview"
+
+/**
+ * Embedded browser content. Set either url or html, then JSON.stringify into PreviewData.
+ * Inline HTML has no plugin-relative base URL; use inline CSS and absolute resource URLs.
+ * HTML ignores cache options and reuses a window-local instance, released after 10 seconds unused.
+ */
+export interface WoxPreviewWebviewData {
+  /** UpdateResult only: execute once in the current inline HTML document. Never combine with html/url. */
+  updateMode?: "script"
+  /** JavaScript source for script mode. Serialize embedded state with JSON.stringify. */
+  script?: string
+
+  url?: string
+  html?: string
+  injectCss?: string
+  userAgent?: string
+  /** Disables persistent session caching for URL content only. */
+  cacheDisabled?: boolean
+  /** URL session cache identity; defaults to the URL. Ignored for HTML. */
+  cacheKey?: string
+}
 
 /**
  * One row in a `list` preview.
@@ -1851,13 +2819,21 @@ export interface WoxPreviewTag {
  * }
  * ```
  */
+export type WoxViewPreviewLifecycleEvent = { Type: "show" | "hide" }
+
 export interface WoxPreview {
+  /** Initially hide this preview; Ctrl/Cmd+P opens it until the next query. Defaults to false. */
+  DefaultHidden?: boolean
   /**
    * The type of preview content.
    *
    * Determines how PreviewData is rendered.
    */
   PreviewType: WoxPreviewType
+  /** Document identity used to reject callbacks from replaced WoxView previews. */
+  WoxViewID?: string
+  /** Called by the host for WoxView events in this result's query scope. */
+  OnWoxViewEvent?: (ctx: Context, event: import("./woxview.js").WoxViewEventData | WoxViewPreviewLifecycleEvent) => void | Promise<void>
   /**
    * The preview content data.
    *
@@ -1866,6 +2842,8 @@ export interface WoxPreview {
    * - `text`: Plain text string
    * - `image`: Image URL, path, or base64 data
    * - `url`: Website URL to preview
+   * - `webview`: JSON string encoded from WoxPreviewWebviewData; use { html: "..." } for static HTML
+   * - `woxview`: JSON string encoded from WoxViewTree
    * - `file`: File path to preview
    * - `list`: JSON string encoded from WoxPreviewListData
    */
@@ -1911,6 +2889,8 @@ export interface WoxPreview {
  * ```
  */
 export declare interface Context {
+  /** Aborts when the launcher replaces or times out a plugin query. */
+  Signal?: AbortSignal
   /**
    * Key-value storage for context data.
    *

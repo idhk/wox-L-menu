@@ -3,12 +3,15 @@ package launcher
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"wox/common"
 	"wox/ui/contract"
 	woxui "wox/ui/runtime"
+	"wox/util"
 )
 
 // themeSettingsSnapshot is the immutable Theme tab state consumed by the view layer.
@@ -21,6 +24,8 @@ type themeSettingsSnapshot struct {
 	ThemeSelected         int
 	ThemeSearch           woxui.TextEditingState
 	ThemeSearchFocused    bool
+	ThemeFilters          themeFilterState
+	ThemeFilterOpen       bool
 	ThemeDetailTab        string
 	ThemeOperation        string
 	ThemeUninstallArmed   string
@@ -28,17 +33,60 @@ type themeSettingsSnapshot struct {
 	ThemeWallpaperImage   *woxui.Image
 	ThemeWallpaperBlurred *woxui.Image
 	ThemeWallpaperLoading bool
-	ThemeEditor           *themeEditorPreviewSnapshot
+	AutoEditor            *autoThemeEditorSnapshot
 }
 
-// themeSettingsController owns the Theme tab state: catalog list, selection, search,
-// install/apply operation, wallpaper loading, and the live editor draft. All 17 fields
-// that used to live on App are now held here; App methods became thin wrappers that call
-// the controller's getters/setters while coordinating cross-domain state on the UI thread.
+// A non-nil slice also caches a successful empty catalog.
+type themeCatalogCache struct {
+	themes        []themeSettingsTheme
+	revision      contract.ThemeCatalogRevision
+	cancelPreload context.CancelFunc
+}
+
+// clear invalidates even a request whose UI callback is already queued.
+func (cache *themeCatalogCache) clear() {
+	if cache.cancelPreload != nil {
+		cache.cancelPreload()
+	}
+	*cache = themeCatalogCache{}
+}
+
+// themeSettingsController owns the Theme settings page: catalog list, selection, search,
+// install/apply operations, auto-theme editing, wallpaper loading, and their view props.
+// Applying a theme to every window stays with App through applyTheme; the other
+// collaborators are injected by bindThemeSettings.
 type themeSettingsController struct {
 	deps CommonDeps
 
+	services     themeSettingsServices
+	sessionID    string
+	lifecycleCtx context.Context
+	runOnUI      func(string, func()) error
+	language     *languageCatalog
+	settings     *settingsWindowController
+	// onboarding shares the demo wallpaper with the first-run appearance page.
+	onboarding *onboardingController
+
+	generalSettings func() *generalSettingsController
+	pluginSettings  func() *pluginSettingsController
+	settingsSearch  func() *settingsSearchController
+
+	reloadTheme             func() error
+	applyTheme              func(theme themeData)
+	reloadSettings          func() error
+	imageForTint            func(woxImage, *woxui.Color, int) *woxui.Image
+	imageForSurface         func(woxImage, int, woxui.Color) *woxui.Image
+	updateSettingsText      func(bool)
+	openPreviewImage        func(image woxImage)
+	setSettingChoiceTooltip func(inside bool, text string, anchor woxui.Rect)
+	setSettingsHoverTooltip func(inside bool, text string, anchor woxui.Rect, side string)
+
+	cancelPreview         context.CancelFunc
+	installedCatalog      themeCatalogCache
+	storeCatalog          themeCatalogCache
+	catalogLoadID         uint64
 	themes                []themeSettingsTheme
+	pickerCatalog         *themePickerCatalog
 	themesMode            string
 	themesLoading         bool
 	themesLoaded          bool
@@ -46,6 +94,8 @@ type themeSettingsController struct {
 	themeSelected         int
 	themeSearchEditor     *woxui.TextEditor
 	themeSearchFocused    bool
+	themeFilters          themeFilterState
+	themeFilterOpen       bool
 	themeDetailTab        string
 	themeOperation        string
 	themeUninstallArmed   string
@@ -54,11 +104,49 @@ type themeSettingsController struct {
 	themeWallpaperBlurred *woxui.Image
 	themeWallpaperLoading bool
 	themeWallpaperLoadID  uint64
-	themeEditor           *themeEditorPreviewState
+	autoEditor            *autoThemeEditorState
+}
+
+// themeSettingsServices is the Core surface used by the Theme page.
+type themeSettingsServices interface {
+	contract.ThemeCatalogSettingsServices
+	contract.ThemeCurrentSettingsServices
+	contract.ThemePreviewSettingsServices
+	contract.ThemeOperationSettingsServices
 }
 
 func newThemeSettingsController(deps CommonDeps) *themeSettingsController {
 	return &themeSettingsController{deps: deps}
+}
+
+// bindThemeSettings wires the Theme page to Core, the Settings window, the first-run
+// guide and the App-wide theme application.
+func (a *App) bindThemeSettings() {
+	c := a.themeSettings
+	if c == nil {
+		return
+	}
+	c.services = a.services
+	c.sessionID = a.sessionID
+	c.lifecycleCtx = a.lifecycleCtx
+	c.runOnUI = a.runOnUI
+	c.language = &a.language
+	c.settings = &a.settingsWindow
+	c.onboarding = &a.onboarding
+
+	c.generalSettings = func() *generalSettingsController { return a.generalSettings }
+	c.pluginSettings = func() *pluginSettingsController { return a.pluginSettings }
+	c.settingsSearch = func() *settingsSearchController { return a.settingsSearch }
+
+	c.reloadTheme = a.appearance.reloadTheme
+	c.applyTheme = a.applyTheme
+	c.reloadSettings = a.reloadSettings
+	c.imageForTint = a.imageForTint
+	c.imageForSurface = a.imageForSurface
+	c.updateSettingsText = a.updateSettingsTextInput
+	c.openPreviewImage = a.previews.openPreviewImageOverlay
+	c.setSettingChoiceTooltip = a.settingsWindow.setSettingChoiceTooltip
+	c.setSettingsHoverTooltip = a.settingsWindow.setSettingsHoverTooltip
 }
 
 func (c *themeSettingsController) Themes() []themeSettingsTheme {
@@ -107,6 +195,7 @@ func (c *themeSettingsController) ThemeSelected() int {
 
 func (c *themeSettingsController) SetThemeSelected(index int) {
 	c.themeSelected = index
+	c.refreshThemePreview()
 }
 
 func (c *themeSettingsController) ThemeSearchEditor() *woxui.TextEditor {
@@ -189,12 +278,215 @@ func (c *themeSettingsController) SetThemeWallpaperLoadID(id uint64) {
 	c.themeWallpaperLoadID = id
 }
 
-func (c *themeSettingsController) ThemeEditor() *themeEditorPreviewState {
-	return c.themeEditor
+func (c *themeSettingsController) AutoEditor() *autoThemeEditorState {
+	return c.autoEditor
 }
 
-func (c *themeSettingsController) SetThemeEditor(editor *themeEditorPreviewState) {
-	c.themeEditor = editor
+func (c *themeSettingsController) SetAutoEditor(editor *autoThemeEditorState) {
+	c.autoEditor = editor
+	c.refreshThemePreview()
+}
+
+func (c *themeSettingsController) catalogCache(catalog contract.ThemeCatalog) *themeCatalogCache {
+	if catalog == contract.ThemeCatalogStore {
+		return &c.storeCatalog
+	}
+	return &c.installedCatalog
+}
+
+// Preserve the query and filters across Settings tabs without reopening a modal.
+func (c *themeSettingsController) leaveThemePage() {
+	c.themeSearchFocused = false
+	c.themeFilterOpen = false
+	c.SetAutoEditor(nil)
+}
+
+// resetThemeCatalog clears navigation state while keeping both catalogs available.
+func (c *themeSettingsController) resetThemeCatalog(mode string) {
+	// A late response must not replace the list restored by a newer navigation.
+	c.catalogLoadID++
+	c.clearThemePreview()
+	c.themesMode = mode
+	c.themes = nil
+	c.pickerCatalog = nil
+	c.themesLoaded = false
+	c.themesLoading = false
+	c.themesError = ""
+	c.themeSelected = -1
+	c.themeSearchEditor = nil
+	c.themeSearchFocused = false
+	c.themeFilters = themeFilterState{}
+	c.themeFilterOpen = false
+	c.themeDetailTab = "preview"
+	c.themeUninstallArmed = ""
+	c.autoEditor = nil
+}
+
+// prepareThemeCatalog restores a valid list before the first frame and reports whether to fetch it.
+func (c *themeSettingsController) prepareThemeCatalog() bool {
+	if c.themesMode == "editor" || c.themesLoading {
+		return false
+	}
+	catalog := contract.ThemeCatalog(c.themesMode)
+	cache := c.catalogCache(catalog)
+	if cache.themes != nil || cache.cancelPreload != nil {
+		if cache.revision != c.services.ThemeCatalogRevision(catalog) {
+			c.clearThemePreview()
+			cache.clear()
+			c.themes = nil
+			c.themeSelected = -1
+			c.themesLoaded = false
+		} else if cache.themes != nil && !c.themesLoaded {
+			c.restoreThemeCatalog(cache)
+		}
+	}
+	if c.themeSearchEditor == nil {
+		c.themeSearchEditor = woxui.NewTextEditor("")
+	}
+	c.themesLoading = !c.themesLoaded
+	return c.themesLoading && cache.cancelPreload == nil
+}
+
+// Restore against the current theme, which may have changed since preloading began.
+func (c *themeSettingsController) restoreThemeCatalog(cache *themeCatalogCache) {
+	c.themes = cache.themes
+	c.themeSelected = c.visibleThemeSelection(themeCatalogSelection(c.themes, "", c.currentThemeID()))
+	c.themesLoaded = true
+	c.themesError = ""
+}
+
+// showThemeCatalog joins an existing preload when navigation beats the first response.
+func (c *themeSettingsController) showThemeCatalog() {
+	if c.prepareThemeCatalog() {
+		c.preloadCatalog(contract.ThemeCatalog(c.themesMode))
+	} else if c.themesLoaded {
+		c.refreshThemePreview()
+	}
+}
+
+// clearThemePreview drops the decorated copy without changing previously published snapshots.
+func (c *themeSettingsController) clearThemePreview() {
+	if c.cancelPreview != nil {
+		c.cancelPreview()
+		c.cancelPreview = nil
+		c.themes = c.installedCatalog.themes
+		c.pickerCatalog = nil
+	}
+}
+
+// refreshThemePreview keeps decoded surfaces scoped to the current selection or AUTO pair.
+// The cached catalog contains only swatches, so scrolling through themes cannot retain every wallpaper.
+func (c *themeSettingsController) refreshThemePreview() {
+	c.clearThemePreview()
+	if c.settings == nil || !c.settings.open || c.settings.tab != "theme" || c.themesMode != "installed" || !c.themesLoaded {
+		return
+	}
+	var light, dark string
+	if editor := c.autoEditor; editor != nil {
+		light, dark = editor.lightThemeID, editor.darkThemeID
+	} else if c.themeSelected >= 0 && c.themeSelected < len(c.themes) {
+		selected := c.themes[c.themeSelected]
+		if selected.IsAuto {
+			light, dark = selected.LightThemeID, selected.DarkThemeID
+		} else {
+			light = selected.ID
+		}
+	}
+	var indexes []int
+	for i := range c.themes {
+		theme := &c.themes[i]
+		if (theme.ImageTheme || theme.loadPreview) && (theme.ID == light || theme.ID == dark) {
+			indexes = append(indexes, i)
+		}
+	}
+	if len(indexes) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(c.lifecycleCtx)
+	c.cancelPreview = cancel
+	themes := slices.Clone(c.themes)
+	util.Go(ctx, "load selected theme preview", func() {
+		for _, i := range indexes {
+			if ctx.Err() != nil {
+				return
+			}
+			source := c.services.InstalledThemePreview(ctx, c.sessionID, themes[i].ID)
+			if ctx.Err() != nil {
+				return
+			}
+			if source.ThemeId == themes[i].ID {
+				themes[i].previewTheme = fromCoreTheme(source)
+			}
+		}
+		c.deps.OnUI("publish selected theme preview", func() {
+			if ctx.Err() != nil {
+				return
+			}
+			c.themes = themes
+			c.pickerCatalog = nil
+			c.deps.Invalidate()
+		})
+	})
+}
+
+// preloadCatalogs warms both lists without activating a page or building its detail view.
+func (c *themeSettingsController) preloadCatalogs() {
+	if !c.settings.open {
+		return
+	}
+	c.preloadCatalog(contract.ThemeCatalogInstalled)
+	c.preloadCatalog(contract.ThemeCatalogStore)
+}
+
+// preloadCatalog reserves the request on the UI thread. Only the catalog currently
+// awaiting its first frame may publish selection, loading or error state.
+func (c *themeSettingsController) preloadCatalog(catalog contract.ThemeCatalog) {
+	cache := c.catalogCache(catalog)
+	if cache.themes != nil || cache.cancelPreload != nil || c.services == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(c.lifecycleCtx)
+	revision := c.services.ThemeCatalogRevision(catalog)
+	cache.revision = revision
+	cache.cancelPreload = cancel
+	util.Go(ctx, "preload settings themes", func() {
+		defer cancel()
+		themes, err := loadThemeCatalog(ctx, c.services, c.sessionID, catalog)
+		c.deps.OnUI("finish theme catalog preload", func() {
+			if ctx.Err() != nil {
+				return
+			}
+			cache.cancelPreload = nil
+			waiting := contract.ThemeCatalog(c.themesMode) == catalog && c.themesLoading
+			if revision != c.services.ThemeCatalogRevision(catalog) {
+				if waiting {
+					c.preloadCatalog(catalog)
+				}
+				return
+			}
+			if err == nil {
+				cache.themes = themes
+			}
+			if !waiting {
+				return
+			}
+			c.themesLoading = false
+			if err != nil {
+				c.themesError = err.Error()
+			} else {
+				c.restoreThemeCatalog(cache)
+				c.refreshThemePreview()
+			}
+			c.deps.Invalidate()
+		})
+	})
+}
+
+// releaseThemeCatalog drops packaged artwork when the Settings window closes.
+func (c *themeSettingsController) releaseThemeCatalog() {
+	c.resetThemeCatalog("")
+	c.installedCatalog.clear()
+	c.storeCatalog.clear()
 }
 
 // ReloadThemes fetches one catalog while retaining the full resolved palette for local preview.
@@ -203,40 +495,36 @@ func (c *themeSettingsController) ReloadThemes(ctx context.Context, service cont
 	if mode != "store" && mode != "installed" {
 		return fmt.Errorf("unsupported theme catalog %q", mode)
 	}
+	catalog := contract.ThemeCatalog(mode)
+	var loadID uint64
 	if !c.deps.OnUI("start loading theme catalog", func() {
+		if c.settings != nil && (!c.settings.open || c.themesMode != mode) {
+			return
+		}
+		// A mutation must refresh from Core even if an earlier preload is pending.
+		c.clearThemePreview()
+		c.catalogCache(catalog).clear()
+		c.catalogLoadID++
+		loadID = c.catalogLoadID
 		c.themesLoading = true
 		c.themesError = ""
 		c.deps.Invalidate()
-	}) {
+	}) || loadID == 0 {
 		return nil
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	items, err := service.Themes(timeoutCtx, sessionID, contract.ThemeCatalog(mode))
+	// Sample before reading so a concurrent file edit cannot mark old previews as fresh.
+	revision := service.ThemeCatalogRevision(catalog)
+	themes, err := loadThemeCatalog(ctx, service, sessionID, catalog)
 	if err != nil {
-		return c.finishThemeLoadError(err)
+		return c.finishThemeLoadError(loadID, err)
 	}
-
-	themes := make([]themeSettingsTheme, 0, len(items))
-	for _, item := range items {
-		source := item.Theme
-		theme := themeSettingsTheme{
-			ID: source.ThemeId, Name: source.ThemeName, Author: source.ThemeAuthor, URL: source.ThemeUrl, Version: source.Version, Description: source.Description,
-			IsSystem: source.IsSystem, IsInstalled: source.IsInstalled, IsUpgradable: item.IsUpgradable, IsAuto: source.IsAutoAppearance,
-			DarkThemeID: source.DarkThemeId, LightThemeID: source.LightThemeId,
-			previewTheme: fromCoreTheme(source),
-		}
-		themes = append(themes, theme)
-	}
-	sort.SliceStable(themes, func(i, j int) bool {
-		if mode == "installed" && themes[i].IsSystem != themes[j].IsSystem {
-			return themes[i].IsSystem
-		}
-		return strings.ToLower(themes[i].Name) < strings.ToLower(themes[j].Name)
-	})
 
 	c.deps.OnUI("apply theme catalog", func() {
+		if loadID != c.catalogLoadID {
+			return
+		}
+		*c.catalogCache(catalog) = themeCatalogCache{themes: themes, revision: revision}
 		if preferredID == "" && c.themesMode == mode && c.themeSelected >= 0 && c.themeSelected < len(c.themes) {
 			preferredID = c.themes[c.themeSelected].ID
 		}
@@ -254,26 +542,129 @@ func (c *themeSettingsController) ReloadThemes(ctx context.Context, service cont
 		if c.themeDetailTab == "" {
 			c.themeDetailTab = "preview"
 		}
-		selected := 0
-		for index, theme := range themes {
-			if theme.ID == preferredID {
-				selected = index
-				break
-			}
-		}
-		if len(themes) == 0 {
-			c.themeSelected = -1
-		} else {
-			c.themeSelected = selected
-		}
+		c.SetThemeSelected(c.visibleThemeSelection(themeCatalogSelection(themes, preferredID, fallbackID)))
 		c.deps.Invalidate()
 	})
 	return nil
 }
 
+// loadThemeCatalog builds the same immutable rows for background loads and explicit refreshes.
+func loadThemeCatalog(ctx context.Context, service contract.ThemeCatalogSettingsServices, sessionID string, catalog contract.ThemeCatalog) ([]themeSettingsTheme, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	items, err := service.Themes(ctx, sessionID, catalog)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	themes := make([]themeSettingsTheme, 0, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item.Manifest.Id) != "" {
+			manifest := item.Manifest
+			entry := themeSettingsTheme{
+				ID: manifest.Id, Name: manifest.GetName(ctx), NameEn: manifest.GetNameEnUs(), Author: manifest.Author, URL: manifest.Website,
+				Version: manifest.Version, Description: manifest.GetDescription(ctx), DescriptionEn: manifest.GetDescriptionEnUs(),
+				IsInstalled: item.Theme.IsInstalled, IsUpgradable: item.IsUpgradable,
+				ImageTheme: manifest.ImageTheme, DynamicTheme: manifest.DynamicTheme,
+				ScreenshotURLs: append([]string(nil), manifest.ScreenshotUrls...),
+			}
+			if manifest.IconColors.HasColors() {
+				entry.HasSwatch = true
+				entry.previewTheme = storeThemeSwatchPreview(manifest.IconColors)
+			}
+			themes = append(themes, entry)
+			continue
+		}
+		source := item.Theme
+		// Installed themes lack store flags. Detect both before dropping the swatch artwork.
+		isDynamic := source.IsDynamic()
+		hasImages := source.HasImageAssets()
+		// Swatches use colors only. Skip even the image header reads until selection.
+		if hasImages {
+			source.Surfaces = nil
+			source.AssetFiles = nil
+		}
+		themes = append(themes, themeSettingsTheme{
+			ID: source.ThemeId, Name: source.GetName(ctx), NameEn: source.GetNameEnUs(), Author: source.ThemeAuthor, URL: source.ThemeUrl, Version: source.Version, Description: source.GetDescription(ctx), DescriptionEn: source.GetDescriptionEnUs(),
+			IsSystem: source.IsSystem, IsInstalled: source.IsInstalled, IsUpgradable: item.IsUpgradable, IsAuto: source.IsAutoAppearance,
+			ImageTheme: hasImages, DynamicTheme: isDynamic,
+			DarkThemeID: source.DarkThemeId, LightThemeID: source.LightThemeId,
+			loadPreview: source.IsCatalogSummary(), previewTheme: fromCoreTheme(source),
+		})
+	}
+	sort.SliceStable(themes, func(i, j int) bool {
+		if catalog == contract.ThemeCatalogInstalled && themes[i].IsSystem != themes[j].IsSystem {
+			return themes[i].IsSystem
+		}
+		return strings.ToLower(themes[i].Name) < strings.ToLower(themes[j].Name)
+	})
+	return themes, nil
+}
+
+// storeThemeSwatchPreview keeps only the colors the catalog icon paints.
+func storeThemeSwatchPreview(colors common.StoreThemeIconColors) themeData {
+	query := colors.Query
+	if strings.EqualFold(strings.TrimSpace(query), "transparent") {
+		query = "#00000000"
+	}
+	preview := themeData{
+		AppBackgroundColor:              colors.Background,
+		QueryBoxBackgroundColor:         query,
+		ResultItemActiveBackgroundColor: colors.Selected,
+		AppBorderColor:                  colors.Outline,
+		QuerySeparatorColor:             colors.Separator,
+		ResultItemActiveIndicatorColor:  colors.Indicator,
+	}
+	if strings.TrimSpace(colors.Separator) != "" {
+		width := 1
+		preview.QuerySeparatorThickness = &width
+	}
+	if strings.TrimSpace(colors.Indicator) != "" {
+		width := 1
+		preview.ResultItemActiveIndicatorWidth = &width
+	}
+	if colors.OutlineWidth > 0 && strings.TrimSpace(colors.Outline) != "" {
+		width := colors.OutlineWidth
+		preview.AppBorderWidth = &width
+	}
+	return preview
+}
+
+// themeCatalogSelection keeps the list on the requested theme, then the applied
+// theme, instead of the first row when an uninstalled id is gone.
+func themeCatalogSelection(themes []themeSettingsTheme, preferredID, fallbackID string) int {
+	if len(themes) == 0 {
+		return -1
+	}
+	if index := indexOfThemeID(themes, preferredID); index >= 0 {
+		return index
+	}
+	if index := indexOfThemeID(themes, fallbackID); index >= 0 {
+		return index
+	}
+	return 0
+}
+
+func indexOfThemeID(themes []themeSettingsTheme, id string) int {
+	if id == "" {
+		return -1
+	}
+	for index, theme := range themes {
+		if theme.ID == id {
+			return index
+		}
+	}
+	return -1
+}
+
 // finishThemeLoadError releases the loading gate on both transport and decode failures.
-func (c *themeSettingsController) finishThemeLoadError(err error) error {
+func (c *themeSettingsController) finishThemeLoadError(loadID uint64, err error) error {
 	c.deps.OnUI("apply theme catalog error", func() {
+		if loadID != c.catalogLoadID {
+			return
+		}
 		c.themesLoading = false
 		c.themesLoaded = false
 		c.themesError = err.Error()
@@ -289,7 +680,8 @@ func (c *themeSettingsController) Snapshot() themeSettingsSnapshot {
 		themeSearch = c.themeSearchEditor.State()
 	}
 	return themeSettingsSnapshot{
-		Themes:                append([]themeSettingsTheme(nil), c.themes...),
+		// SetThemes and ReloadThemes replace the whole slice. Snapshots can share its immutable backing array.
+		Themes:                c.themes,
 		ThemesMode:            c.themesMode,
 		ThemesLoading:         c.themesLoading,
 		ThemesLoaded:          c.themesLoaded,
@@ -297,6 +689,8 @@ func (c *themeSettingsController) Snapshot() themeSettingsSnapshot {
 		ThemeSelected:         c.themeSelected,
 		ThemeSearch:           themeSearch,
 		ThemeSearchFocused:    c.themeSearchFocused,
+		ThemeFilters:          c.themeFilters,
+		ThemeFilterOpen:       c.themeFilterOpen,
 		ThemeDetailTab:        c.themeDetailTab,
 		ThemeOperation:        c.themeOperation,
 		ThemeUninstallArmed:   c.themeUninstallArmed,
@@ -304,6 +698,49 @@ func (c *themeSettingsController) Snapshot() themeSettingsSnapshot {
 		ThemeWallpaperImage:   c.themeWallpaperImage,
 		ThemeWallpaperBlurred: c.themeWallpaperBlurred,
 		ThemeWallpaperLoading: c.themeWallpaperLoading,
-		ThemeEditor:           snapshotThemeEditorPreviewLocked(c.themeEditor),
+		AutoEditor:            snapshotAutoThemeEditor(c.autoEditor),
+	}
+}
+
+type autoThemeEditorState struct {
+	active       bool
+	overwrite    bool
+	sourceID     string
+	nameEditor   *woxui.TextEditor
+	nameFocused  bool
+	lightThemeID string
+	darkThemeID  string
+	hoverSlot    string
+	pickerSlot   string
+	error        string
+	saving       bool
+}
+
+type autoThemeEditorSnapshot struct {
+	Active       bool
+	Overwrite    bool
+	SourceID     string
+	Name         woxui.TextEditingState
+	NameFocused  bool
+	LightThemeID string
+	DarkThemeID  string
+	HoverSlot    string
+	PickerSlot   string
+	Error        string
+	Saving       bool
+}
+
+func snapshotAutoThemeEditor(state *autoThemeEditorState) *autoThemeEditorSnapshot {
+	if state == nil || !state.active {
+		return nil
+	}
+	var name woxui.TextEditingState
+	if state.nameEditor != nil {
+		name = state.nameEditor.State()
+	}
+	return &autoThemeEditorSnapshot{
+		Active: state.active, Overwrite: state.overwrite, SourceID: state.sourceID,
+		Name: name, NameFocused: state.nameFocused, LightThemeID: state.lightThemeID, DarkThemeID: state.darkThemeID,
+		HoverSlot: state.hoverSlot, PickerSlot: state.pickerSlot, Error: state.error, Saving: state.saving,
 	}
 }

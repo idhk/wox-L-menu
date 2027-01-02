@@ -3,43 +3,73 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"maps"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"time"
+	"wox/util/diagnostic"
 
+	widgetmodel "wox/common/widget"
+	"wox/plugin"
 	"wox/ui/contract"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 	"wox/util"
+	"wox/util/shell"
 )
 
+type pluginTriggerKeywordMeta struct {
+	Icon        woxImage `json:"Icon,omitempty"`
+	Description string   `json:"Description,omitempty"`
+}
+
 type pluginSettingsPlugin struct {
-	ID                 string             `json:"Id"`
-	Name               string             `json:"Name"`
-	NameEn             string             `json:"NameEn"`
-	Description        string             `json:"Description"`
-	DescriptionEn      string             `json:"DescriptionEn"`
-	Author             string             `json:"Author"`
-	Website            string             `json:"Website"`
-	Version            string             `json:"Version"`
-	Runtime            string             `json:"Runtime"`
-	Entry              string             `json:"Entry"`
-	PluginDirectory    string             `json:"PluginDirectory"`
-	Icon               woxImage           `json:"Icon"`
-	ScreenshotURLs     []string           `json:"ScreenshotUrls"`
-	TriggerKeywords    []string           `json:"TriggerKeywords"`
-	Commands           []pluginCommand    `json:"Commands"`
-	SupportedOS        []string           `json:"SupportedOS"`
-	Features           []pluginFeature    `json:"Features"`
-	Glances            []pluginGlance     `json:"Glances"`
-	IsSystem           bool               `json:"IsSystem"`
-	IsDev              bool               `json:"IsDev"`
-	IsInstalled        bool               `json:"IsInstalled"`
-	IsDisable          bool               `json:"IsDisable"`
-	IsUpgradable       bool               `json:"IsUpgradable"`
-	SettingDefinitions []formDefinition   `json:"SettingDefinitions"`
-	Setting            pluginSettingsData `json:"Setting"`
+	source                      plugin.CompatibilitySource
+	Process                     *plugin.ProcessSnapshot
+	HasDynamicSettings          bool
+	ID                          string                              `json:"Id"`
+	Name                        string                              `json:"Name"`
+	NameEn                      string                              `json:"NameEn"`
+	Description                 string                              `json:"Description"`
+	DescriptionEn               string                              `json:"DescriptionEn"`
+	Author                      string                              `json:"Author"`
+	Website                     string                              `json:"Website"`
+	Version                     string                              `json:"Version"`
+	Runtime                     string                              `json:"Runtime"`
+	Entry                       string                              `json:"Entry"`
+	PluginDirectory             string                              `json:"PluginDirectory"`
+	Icon                        woxImage                            `json:"Icon"`
+	ScreenshotURLs              []string                            `json:"ScreenshotUrls"`
+	TriggerKeywords             []string                            `json:"TriggerKeywords"`
+	RuntimeTriggerKeywords      []string                            `json:"RuntimeTriggerKeywords,omitempty"`
+	TriggerKeywordMetadata      map[string]pluginTriggerKeywordMeta `json:"TriggerKeywordMetadata,omitempty"`
+	Commands                    []pluginCommand                     `json:"Commands"`
+	SupportedOS                 []string                            `json:"SupportedOS"`
+	Features                    []pluginFeature                     `json:"Features"`
+	Permissions                 *plugin.MetadataPermissions         `json:"Permissions,omitempty"`
+	GrantedNetworkHosts         []string                            `json:"GrantedNetworkHosts,omitempty"`
+	GrantedFilesystemPaths      []string                            `json:"GrantedFilesystemPaths,omitempty"`
+	GrantedFilesystemWritePaths []string                            `json:"GrantedFilesystemWritePaths,omitempty"`
+	AuthorizedDirectories       []string                            `json:"AuthorizedDirectories,omitempty"`
+	Glances                     []pluginGlance                      `json:"Glances"`
+	IsSystem                    bool                                `json:"IsSystem"`
+	IsInstalled                 bool                                `json:"IsInstalled"`
+	IsDisable                   bool                                `json:"IsDisable"`
+	IsUpgradable                bool                                `json:"IsUpgradable"`
+	Store                       string                              `json:"Store"`
+	StarCount                   *int                                `json:"StarCount"`
+	DownloadCount               *int                                `json:"DownloadCount"`
+	DateUpdated                 string                              `json:"DateUpdated"`
+	SettingDefinitions          []formDefinition                    `json:"SettingDefinitions"`
+	Setting                     pluginSettingsData                  `json:"Setting"`
+	HasNativeSettings           bool                                `json:"HasNativeSettings"`
+
+	Tools   []contract.PluginContribution `json:"Tools"`
+	Widgets []widgetmodel.Declaration     `json:"Widgets"`
 }
 
 type pluginCommand struct {
@@ -57,24 +87,51 @@ type filteredPlugin struct {
 	plugin pluginSettingsPlugin
 }
 
+const (
+	pluginFilterAll = "all"
+
+	pluginFilterEnabled  = "enabled"
+	pluginFilterDisabled = "disabled"
+
+	pluginFilterUpgradable    = "upgradable"
+	pluginFilterNotUpgradable = "not-upgradable"
+
+	pluginFilterSystem     = "system"
+	pluginFilterThirdParty = "third-party"
+
+	pluginFilterInstalled   = "installed"
+	pluginFilterUninstalled = "uninstalled"
+
+	pluginFilterSourcePrefix  = "source:"
+	pluginFilterRuntimeNodeJS = "nodejs"
+	pluginFilterRuntimePython = "python"
+	pluginFilterRuntimeScript = "script"
+	pluginFilterRuntimeWasm   = "wasm"
+
+	pluginFilterHasWidgets = "has-widgets"
+	pluginFilterNoWidgets  = "no-widgets"
+)
+
+// pluginFilterState stores exclusive catalog dropdowns. Empty or "all" means no restriction.
 type pluginFilterState struct {
-	enabledOnly             bool
-	disabledOnly            bool
-	upgradableOnly          bool
-	uninstalledOnly         bool
-	thirdPartyOnly          bool
-	runtimeNodeJSOnly       bool
-	runtimePythonOnly       bool
-	runtimeScriptOnly       bool
-	runtimeScriptNodeJSOnly bool
-	runtimeScriptPythonOnly bool
+	enabledStatus string
+	upgradeStatus string
+	pluginType    string
+	runtime       string
+	installStatus string
+	widgets       string
+	storeSort     plugin.StorePluginSort
+}
+
+func pluginFilterIsAll(value string) bool {
+	return value == "" || value == pluginFilterAll
 }
 
 func (filters pluginFilterState) applied(store bool) bool {
 	if store {
-		return filters.uninstalledOnly || filters.thirdPartyOnly || filters.runtimeNodeJSOnly || filters.runtimePythonOnly || filters.runtimeScriptOnly
+		return filters.storeSort != plugin.StorePluginSortDefault || !pluginFilterIsAll(filters.installStatus) || !pluginFilterIsAll(filters.pluginType) || !pluginFilterIsAll(filters.runtime) || !pluginFilterIsAll(filters.widgets)
 	}
-	return filters.enabledOnly || filters.disabledOnly || filters.upgradableOnly || filters.thirdPartyOnly || filters.runtimeNodeJSOnly || filters.runtimePythonOnly || filters.runtimeScriptNodeJSOnly || filters.runtimeScriptPythonOnly
+	return !pluginFilterIsAll(filters.enabledStatus) || !pluginFilterIsAll(filters.upgradeStatus) || !pluginFilterIsAll(filters.pluginType) || !pluginFilterIsAll(filters.runtime) || !pluginFilterIsAll(filters.widgets)
 }
 
 // filterPlugins applies the same keyword and advanced-filter contract as the retired Flutter catalog.
@@ -88,7 +145,101 @@ func filterPlugins(plugins []pluginSettingsPlugin, query string, filters pluginF
 			filtered = append(filtered, filteredPlugin{index: index, plugin: plugin})
 		}
 	}
+	if store {
+		sort.SliceStable(filtered, func(i, j int) bool {
+			return filters.storeSort.Less(filtered[i].plugin.storeSortKey(), filtered[j].plugin.storeSortKey())
+		})
+	}
 	return filtered
+}
+
+func (p pluginSettingsPlugin) storeSortKey() plugin.StorePluginSortKey {
+	return plugin.StorePluginSortKey{
+		Store: p.Store, Name: p.Name, StarCount: p.StarCount, DownloadCount: p.DownloadCount, DateUpdated: p.DateUpdated,
+	}
+}
+
+const (
+	pluginSectionEnabled  = pluginFilterEnabled
+	pluginSectionDisabled = pluginFilterDisabled
+)
+
+type installedPluginSection struct {
+	ID      string
+	Plugins []filteredPlugin
+}
+
+// groupInstalledPlugins splits the visible installed catalog into Enabled, then Disabled.
+// Empty groups are omitted so search and filters can leave a single section.
+func groupInstalledPlugins(filtered []filteredPlugin) []installedPluginSection {
+	enabled := make([]filteredPlugin, 0, len(filtered))
+	disabled := make([]filteredPlugin, 0, len(filtered))
+	for _, entry := range filtered {
+		if entry.plugin.IsDisable {
+			disabled = append(disabled, entry)
+			continue
+		}
+		enabled = append(enabled, entry)
+	}
+	sections := make([]installedPluginSection, 0, 2)
+	if len(enabled) > 0 {
+		sortInstalledPluginsByName(enabled)
+		sections = append(sections, installedPluginSection{ID: pluginSectionEnabled, Plugins: enabled})
+	}
+	if len(disabled) > 0 {
+		sortInstalledPluginsByName(disabled)
+		sections = append(sections, installedPluginSection{ID: pluginSectionDisabled, Plugins: disabled})
+	}
+	return sections
+}
+
+// pluginCatalogLess orders installed plugins with system entries first, and store plugins by catalog then name.
+func pluginCatalogLess(left, right pluginSettingsPlugin, store bool) bool {
+	if store {
+		return plugin.StorePluginSortName.Less(left.storeSortKey(), right.storeSortKey())
+	}
+	if left.IsSystem != right.IsSystem {
+		return left.IsSystem
+	}
+	return strings.ToLower(left.Name) < strings.ToLower(right.Name)
+}
+
+type storePluginSection struct {
+	ID      string
+	Plugins []filteredPlugin
+}
+
+// groupStorePlugins splits the visible store catalog by publishing store.
+// The official store stays first. Empty groups are omitted.
+func groupStorePlugins(filtered []filteredPlugin, orderBy plugin.StorePluginSort) []storePluginSection {
+	order := make([]string, 0)
+	grouped := map[string][]filteredPlugin{}
+	for _, entry := range filtered {
+		id := plugin.StoreCatalogID(entry.plugin.Store)
+		if _, found := grouped[id]; !found {
+			order = append(order, id)
+		}
+		grouped[id] = append(grouped[id], entry)
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return plugin.StoreCatalogLess(order[i], order[j])
+	})
+	sections := make([]storePluginSection, 0, len(order))
+	for _, id := range order {
+		plugins := grouped[id]
+		sort.SliceStable(plugins, func(i, j int) bool {
+			return orderBy.Less(plugins[i].plugin.storeSortKey(), plugins[j].plugin.storeSortKey())
+		})
+		sections = append(sections, storePluginSection{ID: id, Plugins: plugins})
+	}
+	return sections
+}
+
+// sortInstalledPluginsByName keeps each section alphabetical, including system plugins.
+func sortInstalledPluginsByName(plugins []filteredPlugin) {
+	sort.SliceStable(plugins, func(i, j int) bool {
+		return strings.ToLower(plugins[i].plugin.Name) < strings.ToLower(plugins[j].plugin.Name)
+	})
 }
 
 // pluginMatchesQuery keeps catalog search aligned with action-panel matching.
@@ -107,42 +258,127 @@ func pluginMatchesQuery(plugin pluginSettingsPlugin, query string, usePinYin boo
 // pluginSearchTexts includes localized fields plus English aliases used by the action panel.
 func pluginSearchTexts(plugin pluginSettingsPlugin) []string {
 	texts := []string{plugin.Name, plugin.NameEn, plugin.ID, plugin.Author, plugin.Description, plugin.DescriptionEn, plugin.Runtime}
-	return append(texts, plugin.TriggerKeywords...)
+	texts = append(texts, plugin.TriggerKeywords...)
+	for _, w := range plugin.Widgets {
+		texts = append(texts, string(w.Name), string(w.Description))
+	}
+	return texts
 }
 
-// pluginMatchesFilters keeps store and installed-only predicates from leaking into each other.
+// pluginMatchesFilters applies one exclusive value per dropdown, keeping store and installed catalogs separate.
 func pluginMatchesFilters(plugin pluginSettingsPlugin, filters pluginFilterState, store bool) bool {
 	if store {
-		if filters.uninstalledOnly && plugin.IsInstalled {
-			return false
+		switch filters.installStatus {
+		case pluginFilterInstalled:
+			if !plugin.IsInstalled {
+				return false
+			}
+		case pluginFilterUninstalled:
+			if plugin.IsInstalled {
+				return false
+			}
 		}
 	} else {
-		if filters.enabledOnly && plugin.IsDisable {
+		switch filters.enabledStatus {
+		case pluginFilterEnabled:
+			if plugin.IsDisable {
+				return false
+			}
+		case pluginFilterDisabled:
+			if !plugin.IsDisable {
+				return false
+			}
+		}
+		switch filters.upgradeStatus {
+		case pluginFilterUpgradable:
+			if !plugin.IsUpgradable {
+				return false
+			}
+		case pluginFilterNotUpgradable:
+			if plugin.IsUpgradable {
+				return false
+			}
+		}
+	}
+	switch filters.pluginType {
+	case pluginFilterSystem:
+		if !plugin.IsSystem {
 			return false
 		}
-		if filters.disabledOnly && !plugin.IsDisable {
-			return false
-		}
-		if filters.upgradableOnly && !plugin.IsUpgradable {
+	case pluginFilterThirdParty:
+		if plugin.IsSystem {
 			return false
 		}
 	}
-	if filters.thirdPartyOnly && plugin.IsSystem {
+	switch filters.widgets {
+	case pluginFilterHasWidgets:
+		if len(plugin.Widgets) == 0 {
+			return false
+		}
+	case pluginFilterNoWidgets:
+		if len(plugin.Widgets) > 0 {
+			return false
+		}
+	}
+	return pluginMatchesRuntimeFilter(plugin, filters.runtime)
+}
+
+// pluginMatchesRuntimeFilter treats every Wox script plugin as one runtime, in both catalogs.
+func pluginMatchesRuntimeFilter(plugin pluginSettingsPlugin, runtime string) bool {
+	if pluginFilterIsAll(runtime) {
+		return true
+	}
+	if source, ok := strings.CutPrefix(runtime, pluginFilterSourcePrefix); ok {
+		return source != "" && plugin.source.ID == source
+	}
+	switch runtime {
+	case pluginFilterRuntimeNodeJS:
+		return strings.EqualFold(plugin.Runtime, "nodejs")
+	case pluginFilterRuntimePython:
+		return strings.EqualFold(plugin.Runtime, "python")
+	case pluginFilterRuntimeScript:
+		return strings.EqualFold(plugin.Runtime, "script")
+	case pluginFilterRuntimeWasm:
+		return strings.EqualFold(plugin.Runtime, "wasm")
+	default:
+		return strings.EqualFold(plugin.Runtime, runtime)
+	}
+}
+
+// thirdPartyRuntimeFilterValues lists host runtimes that are not the built-in Node.js, Python, script, or Go hosts.
+// Installed compatibility sources are grouped separately, one option per launcher.
+func thirdPartyRuntimeFilterValues() []string {
+	seen := map[string]struct{}{}
+	values := make([]string, 0)
+	for _, host := range plugin.AllHosts {
+		if host == nil || !plugin.RuntimeSettingsVisible(host) {
+			continue
+		}
+		runtime := strings.TrimSpace(string(host.GetRuntime(context.Background())))
+		key := strings.ToLower(runtime)
+		if key == "" || isBuiltinRuntimeFilter(key) {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		values = append(values, runtime)
+	}
+	sort.Slice(values, func(i, j int) bool {
+		return strings.ToLower(values[i]) < strings.ToLower(values[j])
+	})
+	return values
+}
+
+// isBuiltinRuntimeFilter reports runtimes that already have their own filter rows.
+func isBuiltinRuntimeFilter(runtime string) bool {
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case pluginFilterRuntimeNodeJS, pluginFilterRuntimePython, pluginFilterRuntimeScript, pluginFilterRuntimeWasm, "go":
+		return true
+	default:
 		return false
 	}
-
-	runtimeNodeJS := filters.runtimeNodeJSOnly && strings.EqualFold(plugin.Runtime, "nodejs")
-	runtimePython := filters.runtimePythonOnly && strings.EqualFold(plugin.Runtime, "python")
-	runtimeScript := store && filters.runtimeScriptOnly && strings.EqualFold(plugin.Runtime, "script")
-	runtimeScriptNodeJS := !store && filters.runtimeScriptNodeJSOnly && strings.EqualFold(plugin.Runtime, "script") && strings.HasSuffix(strings.ToLower(plugin.Entry), ".js")
-	runtimeScriptPython := !store && filters.runtimeScriptPythonOnly && strings.EqualFold(plugin.Runtime, "script") && strings.HasSuffix(strings.ToLower(plugin.Entry), ".py")
-	runtimeFilterApplied := filters.runtimeNodeJSOnly || filters.runtimePythonOnly
-	if store {
-		runtimeFilterApplied = runtimeFilterApplied || filters.runtimeScriptOnly
-	} else {
-		runtimeFilterApplied = runtimeFilterApplied || filters.runtimeScriptNodeJSOnly || filters.runtimeScriptPythonOnly
-	}
-	return !runtimeFilterApplied || runtimeNodeJS || runtimePython || runtimeScript || runtimeScriptNodeJS || runtimeScriptPython
 }
 
 type pluginGlance struct {
@@ -160,64 +396,61 @@ type pluginSettingsData struct {
 }
 
 type pluginSettingsFormState struct {
+	hotkeyTargets []plugin.PluginHotkeyTarget
+	hotkeyRequest uint64
 	formFieldsState
 	pluginID    string
 	initial     map[string]string
-	saving      bool
+	saving      bool // Only editable setting values participate in this save transaction.
 	status      string
 	statusError bool
+	fieldErrors map[string]string
 	revision    uint64
 }
 
 type pluginSettingsFormSnapshot struct {
+	hotkeyTargets []plugin.PluginHotkeyTarget
 	formFieldsSnapshot
 	pluginID    string
 	initial     map[string]string
 	saving      bool
 	status      string
 	statusError bool
+	fieldErrors map[string]string
 	dirty       bool
 }
 
-// reloadPlugins fetches either the store or installed catalog through the controller.
-// The controller owns loading/error state; the App keeps the post-load side effects that
-// touch cross-domain state (settingSearchPlugins mirror, AI model loading, form rebuild
-// via setPluginSelectionLocked) in one UI-thread transaction.
-func (a *App) reloadPlugins(store bool, preferredID string) error {
-	if err := a.pluginSettings.ReloadPlugins(context.Background(), a.services, a.sessionID, store, preferredID); err != nil {
+// reloadPlugins fetches either the store or installed catalog, then applies the side
+// effects on other Settings state (settings search mirror, AI model loading, form
+// rebuild via setPluginSelectionLocked) in one UI-thread transaction.
+func (c *pluginSettingsController) reloadPlugins(store bool, preferredID string) error {
+	if err := c.ReloadPlugins(context.Background(), c.services, c.sessionID, store, preferredID); err != nil {
 		return err
 	}
 
 	requestModels := false
 	requestProviders := false
-	if err := a.runOnUI("apply loaded plugin catalog", func() {
-		plugins := a.pluginSettings.Plugins()
+	if err := c.runOnUI("apply loaded plugin catalog", func() {
+		if !c.pluginsLoaded || c.pluginsStore != store {
+			return
+		}
+		plugins := c.Plugins()
 		if !store {
-			a.settingsSearch.SetPlugins(plugins)
-			a.settingsSearch.SetLoading(false)
-			a.settingsSearch.SetLoaded(true)
-			a.settingsSearch.SetError("")
+			c.settingsSearch().SetPlugins(plugins)
+			c.settingsSearch().SetLoading(false)
+			c.settingsSearch().SetLoaded(true)
+			c.settingsSearch().SetError("")
 		}
-		selected := a.pluginSettings.Selected()
+		selected := c.Selected()
 		if selected >= 0 && selected < len(plugins) {
-			a.setPluginSelectionLocked(selected)
+			c.setPluginSelectionLocked(selected)
 		}
-		form := a.pluginSettings.Form()
-		requestProviders = form != nil && hasFormDefinitionType(form.definitions, "selectAIModel")
-		requestModels = requestProviders && !a.aiSettings.ModelsLoaded() && !a.aiSettings.ModelsLoading()
-		if requestModels {
-			a.aiSettings.SetModelsLoading(true)
-		}
-		a.invalidateSettingsWindow()
+		requestModels, requestProviders = c.queuePluginFormAIModelsLocked()
+		c.settings.invalidateSettingsWindow()
 	}); err != nil {
 		return err
 	}
-	if requestModels {
-		util.Go(a.lifecycleCtx, "load AI models for plugin settings", a.loadAIModels)
-	}
-	if requestProviders {
-		util.Go(a.lifecycleCtx, "load AI provider icons for plugin settings", a.loadAIProviderCatalog)
-	}
+	c.startPluginFormAIModelLoads(requestModels, requestProviders)
 	return nil
 }
 
@@ -226,72 +459,155 @@ func pluginSettingsPathIsStore(path string) bool {
 	return path == "/plugins/store" || path == "plugins.store"
 }
 
-// switchPluginList swaps the shared list between installed and store data without duplicating its UI state.
-func (a *App) switchPluginList(store bool) {
-	form := a.pluginSettings.Form()
-	if a.pluginSettings.Operation() != "" || a.pluginSettings.PluginsLoading() || (a.pluginSettings.PluginsStore() == store && a.pluginSettings.PluginsLoaded()) {
+// preloadCatalogs starts only after the window is shown. Search owns the installed
+// fetch, so opening Settings directly on an installed plugin needs no second read.
+func (c *pluginSettingsController) preloadCatalogs() {
+	if !c.settings.open {
 		return
 	}
-	if form != nil {
-		syncFormFieldsEditorLocked(&form.formFieldsState)
-		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
-		}
-	}
-	plugins, loaded := a.pluginSettings.CachedPlugins(store)
-	if !loaded && !store && a.settingsSearch.Loaded() {
-		plugins = a.settingsSearch.Plugins()
-		a.pluginSettings.cachePlugins(false, plugins)
-		loaded = true
-	}
-	a.pluginSettings.SetPluginsStore(store)
-	a.pluginSettings.SetPlugins(plugins)
-	a.pluginSettings.SetPluginsLoaded(loaded)
-	a.pluginSettings.SetPluginsLoading(!loaded)
-	a.pluginSettings.SetPluginsError("")
-	a.pluginSettings.SetSelected(-1)
-	a.pluginSettings.SetForm(nil)
-	a.pluginSettings.SetUninstallArmed("")
-	a.pluginSettings.SetOperationError("")
-	a.pluginSettings.SetSearchEditor(woxui.NewTextEditor(""))
-	a.pluginSettings.SetSearchFocused(true)
-	a.settingsSearch.SetFocused(false)
-	a.settingsSearch.SetPanel(false)
-	a.pluginSettings.SetFilterOpen(false)
-	if store {
-		a.pluginSettings.SetDetailTab("description")
-	} else {
-		a.pluginSettings.SetDetailTab("settings")
-	}
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
-	if loaded {
-		if len(plugins) > 0 {
-			a.setPluginSelectionLocked(0)
-		}
-		a.invalidateSettingsWindow()
+	c.preloadCatalog(false)
+	c.preloadCatalog(true)
+}
+
+// preloadCatalog reserves the request on the UI thread before scheduling any I/O.
+// Navigation can then join it, and closing the window cancels even a queued job.
+func (c *pluginSettingsController) preloadCatalog(store bool) {
+	cache := c.catalogCache(store)
+	if cache.loaded || cache.cancelPreload != nil || c.services == nil {
 		return
 	}
-	util.Go(a.lifecycleCtx, "switch plugin list", func() {
-		if err := a.reloadPlugins(store, ""); err != nil {
-			log.Printf("switch plugin list: %v", err)
+	ctx, cancel := context.WithCancel(c.lifecycleCtx)
+	cache.cancelPreload = cancel
+	util.Go(ctx, "preload settings plugin catalog", func() {
+		defer cancel()
+		var err error
+		if store {
+			err = c.PreloadPlugins(ctx, c.services, c.sessionID, true)
+		} else {
+			err = c.settingsSearch().ReloadPlugins(ctx, c.services, c.sessionID)
 		}
+		_ = c.runOnUI("finish settings plugin preload", func() {
+			if ctx.Err() != nil {
+				return
+			}
+			cache.cancelPreload = nil
+			if !store && err == nil && c.settingsSearch().Loaded() {
+				c.cachePlugins(false, c.settingsSearch().plugins)
+				c.settings.invalidateSettingsWindow()
+			}
+			if c.pluginsStore != store || !c.pluginsLoading || c.pluginsLoaded {
+				return
+			}
+			c.pluginsLoading = false
+			if err != nil {
+				c.pluginsError = err.Error()
+			} else if cache.loaded {
+				c.restorePluginCatalog(cache, 0)
+			}
+			c.settings.invalidateSettingsWindow()
+		})
 	})
 }
 
+// restorePluginCatalog builds the requested detail form only when its catalog is opened.
+func (c *pluginSettingsController) restorePluginCatalog(cache *pluginCatalogCache, index int) {
+	c.SetPlugins(cache.plugins)
+	c.pluginsLoaded = true
+	c.pluginsLoading = false
+	if len(c.plugins) > 0 {
+		c.setPluginSelectionLocked(index)
+		c.startPluginFormAIModelLoads(c.queuePluginFormAIModelsLocked())
+	}
+}
+
+// showPluginCatalog is shared by sidebar navigation and switches between the two catalogs.
+func (c *pluginSettingsController) showPluginCatalog(store bool, index int) {
+	c.SetPluginsStore(store)
+	c.SetPlugins(nil)
+	c.SetPluginsLoaded(false)
+	c.SetPluginsLoading(true)
+	c.SetPluginsError("")
+	c.SetSelected(-1)
+	c.SetForm(nil)
+	c.SetUninstallArmed("")
+	c.SetOperationError("")
+	c.SetSearchEditor(woxui.NewTextEditor(""))
+	c.SetSearchFocused(true)
+	c.settingsSearch().SetFocused(false)
+	c.settingsSearch().SetPanel(false)
+	c.SetFilters(pluginFilterState{})
+	c.SetFilterOpen(false)
+	if store {
+		c.SetDetailTab("description")
+	} else {
+		c.SetDetailTab("settings")
+	}
+	cache := c.catalogCache(store)
+	if cache.loaded {
+		c.restorePluginCatalog(cache, index)
+	} else {
+		c.preloadCatalog(store)
+	}
+}
+
+// openCachedInstalledPlugin keeps jumps from search and privacy on the same catalog
+// as the sidebar. An active form still goes through selectPlugin's dirty-edit guard.
+func (c *pluginSettingsController) openCachedInstalledPlugin(pluginID string) bool {
+	active := !c.pluginsStore && c.pluginsLoaded && !c.pluginsLoading
+	plugins := c.installedCatalog.plugins
+	if active {
+		plugins = c.plugins
+	} else if !c.installedCatalog.loaded || (!c.pluginsStore && c.pluginForm != nil) {
+		return false
+	}
+	for index, item := range plugins {
+		if item.ID != pluginID {
+			continue
+		}
+		if !active {
+			c.showPluginCatalog(false, index)
+		}
+		c.selectSettingTab("plugins")
+		if active {
+			c.selectPlugin(index)
+		}
+		return true
+	}
+	return false
+}
+
+// switchPluginList preserves edits before switching the visible catalog.
+func (c *pluginSettingsController) switchPluginList(store bool) {
+	if c.Operation() != "" || (c.pluginsLoading && c.catalogCache(c.pluginsStore).cancelPreload == nil) {
+		return
+	}
+	if c.pluginsStore == store && (c.pluginsLoaded || c.pluginsLoading) {
+		return
+	}
+	if form := c.Form(); form != nil {
+		syncFormFieldsEditorLocked(&form.formFieldsState)
+		if pluginFormDirty(form.definitions, form.values, form.initial) {
+			c.submitPluginSettings()
+		}
+	}
+	c.showPluginCatalog(store, 0)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
+}
+
 // runPluginOperation uses the same core install operation for fresh installs and upgrades.
-func (a *App) runPluginOperation(kind string) {
-	plugins := a.pluginSettings.Plugins()
-	selected := a.pluginSettings.Selected()
-	form := a.pluginSettings.Form()
-	if a.pluginSettings.Operation() != "" || selected < 0 || selected >= len(plugins) {
+func (c *pluginSettingsController) runPluginOperation(kind string) {
+	plugins := c.Plugins()
+	selected := c.Selected()
+	form := c.Form()
+	if c.Operation() != "" || selected < 0 || selected >= len(plugins) {
 		return
 	}
 	plugin := plugins[selected]
 	if form != nil {
 		syncFormFieldsEditorLocked(&form.formFieldsState)
 		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
+			c.submitPluginSettings()
 		}
 	}
 	switch kind {
@@ -307,9 +623,9 @@ func (a *App) runPluginOperation(kind string) {
 		if !plugin.IsInstalled || plugin.IsSystem {
 			return
 		}
-		if a.pluginSettings.UninstallArmed() != plugin.ID {
-			a.pluginSettings.SetUninstallArmed(plugin.ID)
-			a.invalidateSettingsWindow()
+		if c.UninstallArmed() != plugin.ID {
+			c.SetUninstallArmed(plugin.ID)
+			c.settings.invalidateSettingsWindow()
 			return
 		}
 	case "enable":
@@ -323,167 +639,243 @@ func (a *App) runPluginOperation(kind string) {
 	default:
 		return
 	}
-	a.pluginSettings.SetUninstallArmed("")
-	a.pluginSettings.SetOperationError("")
-	a.pluginSettings.SetOperation(kind + ":" + plugin.ID)
-	store := a.pluginSettings.PluginsStore()
-	a.invalidateSettingsWindow()
+	c.SetUninstallArmed("")
+	c.SetOperationError("")
+	c.SetOperation(kind + ":" + plugin.ID)
+	store := c.PluginsStore()
+	c.installGuideID = ""
+	preferredID := plugin.ID
+	if store && kind == "install" {
+		// Reserve the guide for this selection. Browsing away during installation
+		// cancels it, and the refresh must not pull the user back.
+		c.installGuideID = plugin.ID
+		preferredID = ""
+	}
+	c.settings.invalidateSettingsWindow()
 
-	util.Go(a.lifecycleCtx, kind+" plugin", func() {
+	util.Go(c.lifecycleCtx, kind+" plugin", func() {
 		operation := contract.PluginOperation(kind)
 		if kind == "upgrade" {
 			operation = contract.PluginOperationInstall
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		err := a.services.OperatePlugin(ctx, a.sessionID, plugin.ID, operation)
+		err := c.services.OperatePlugin(ctx, c.sessionID, plugin.ID, operation)
 		cancel()
 		if err == nil {
-			err = a.reloadPlugins(store, plugin.ID)
+			err = c.reloadPlugins(store, preferredID)
 		}
 		if err == nil {
-			_ = a.runOnUI("invalidate related plugin catalog", func() {
-				a.pluginSettings.invalidateCachedPlugins(!store)
-				if store {
-					a.settingsSearch.SetLoaded(false)
-				}
-			})
-			util.Go(a.lifecycleCtx, "refresh related plugin catalog", func() {
-				if preloadErr := a.pluginSettings.PreloadPlugins(a.lifecycleCtx, a.services, a.sessionID, !store); preloadErr != nil {
-					log.Printf("refresh related plugin catalog: %v", preloadErr)
-					return
-				}
-				if store {
-					_ = a.runOnUI("refresh installed plugin search cache", func() {
-						plugins, _ := a.pluginSettings.CachedPlugins(false)
-						a.settingsSearch.SetPlugins(plugins)
-						a.settingsSearch.SetLoaded(true)
-						a.settingsSearch.SetError("")
-					})
+			_ = c.runOnUI("refresh related plugin catalog", func() {
+				c.invalidateCachedPlugins(!store)
+				if c.settings.open {
+					c.preloadCatalog(!store)
 				}
 			})
 		}
-		_ = a.runOnUI("apply plugin operation", func() {
-			a.pluginSettings.SetOperation("")
+		_ = c.runOnUI("apply plugin operation", func() {
+			c.SetOperation("")
 			if err != nil {
-				a.pluginSettings.SetOperationError(err.Error())
+				c.installGuideID = ""
+				c.SetOperationError(err.Error())
 			} else {
-				a.pluginSettings.SetOperationError("")
+				c.SetOperationError("")
 			}
-			a.invalidateSettingsWindow()
+			c.settings.invalidateSettingsWindow()
 		})
 		if err != nil {
-			log.Printf("%s plugin %s: %v", kind, plugin.ID, err)
+			util.GetLogger().Warn(c.lifecycleCtx, fmt.Sprintf("%s plugin failed: %s", kind, diagnostic.ErrorKind(err)))
 		}
 	})
 }
 
+// guidePath identifies the canonical English guide URL declared by a system plugin.
+func (p pluginSettingsPlugin) guidePath() (string, bool) {
+	if !p.IsSystem {
+		return "", false
+	}
+	return strings.CutPrefix(strings.TrimSpace(p.Website), plugin.SystemPluginGuideBaseURL+"/")
+}
+
+func (p pluginSettingsPlugin) websiteURL(lang string) string {
+	if path, ok := p.guidePath(); ok && isChineseLangCode(lang) {
+		return plugin.SystemPluginGuideBaseURL + "/zh/" + path
+	}
+	return strings.TrimSpace(p.Website)
+}
+
 // openSelectedPluginWebsite keeps browser dispatch behind the portable Window capability.
-func (a *App) openSelectedPluginWebsite() {
-	plugins := a.pluginSettings.Plugins()
-	selected := a.pluginSettings.Selected()
+func (c *pluginSettingsController) openSelectedPluginWebsite() {
+	plugins := c.Plugins()
+	selected := c.Selected()
 	if selected < 0 || selected >= len(plugins) {
 		return
 	}
-	target := strings.TrimSpace(plugins[selected].Website)
+	target := plugins[selected].websiteURL(c.language.activeCode())
 	if target == "" {
 		return
 	}
-	if err := a.settingsNativeWindow().OpenExternalURL(target); err != nil {
-		a.pluginSettings.SetOperationError(err.Error())
-		a.invalidateSettingsWindow()
+	if err := c.settings.settingsNativeWindow().OpenExternalURL(target); err != nil {
+		c.SetOperationError(err.Error())
+		c.settings.invalidateSettingsWindow()
 	}
 }
 
 // openSelectedPluginDirectory delegates reveal behavior to core's cross-platform shell adapter.
-func (a *App) openSelectedPluginDirectory() {
-	plugins := a.pluginSettings.Plugins()
-	selected := a.pluginSettings.Selected()
+func (c *pluginSettingsController) openSelectedPluginDirectory() {
+	plugins := c.Plugins()
+	selected := c.Selected()
 	if selected < 0 || selected >= len(plugins) {
 		return
 	}
-	directory := strings.TrimSpace(plugins[selected].PluginDirectory)
+	target := plugins[selected]
+	directory := strings.TrimSpace(target.PluginDirectory)
 	if directory == "" {
 		return
 	}
-	util.Go(a.lifecycleCtx, "open selected plugin directory", func() {
+	util.Go(c.lifecycleCtx, "open selected plugin directory", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		err := a.services.OpenPath(ctx, a.sessionID, directory)
+		var err error
+		if plugin.IsSingleFilePluginDirectory(directory) && strings.TrimSpace(target.Entry) != "" {
+			err = shell.OpenFileInFolder(filepath.Join(directory, target.Entry))
+		} else {
+			err = c.services.OpenPath(ctx, c.sessionID, directory)
+		}
 		cancel()
 		if err != nil {
-			_ = a.runOnUI("apply plugin directory error", func() {
-				a.pluginSettings.SetOperationError(err.Error())
-				a.invalidateSettingsWindow()
+			_ = c.runOnUI("apply plugin directory error", func() {
+				c.SetOperationError(err.Error())
+				c.settings.invalidateSettingsWindow()
 			})
 		}
 	})
 }
 
 // runSelectedPluginPrimaryOperation gives keyboard users the same install or upgrade action as the detail button.
-func (a *App) runSelectedPluginPrimaryOperation() {
-	plugins := a.pluginSettings.Plugins()
-	selected := a.pluginSettings.Selected()
+func (c *pluginSettingsController) runSelectedPluginPrimaryOperation() {
+	plugins := c.Plugins()
+	selected := c.Selected()
 	if selected < 0 || selected >= len(plugins) {
 		return
 	}
 	plugin := plugins[selected]
 	if !plugin.IsInstalled {
-		a.runPluginOperation("install")
+		c.runPluginOperation("install")
 	} else if plugin.IsUpgradable {
-		a.runPluginOperation("upgrade")
+		c.runPluginOperation("upgrade")
 	}
 }
 
 // setPluginSelectionLocked replaces the editor state with one plugin's current persisted values.
 // The controller's Form/Selected are swapped together on the UI thread so cross-domain readers
 // (model_manager, form_table) observing the same form pointer stay in sync.
-func (a *App) setPluginSelectionLocked(index int) {
-	plugins := a.pluginSettings.Plugins()
+func (c *pluginSettingsController) setPluginSelectionLocked(index int) {
+	plugins := c.Plugins()
 	if index < 0 || index >= len(plugins) {
 		return
 	}
-	a.aiSettings.SetModelManager(nil)
-	a.pluginSettings.SetDetailTab("settings")
 	plugin := plugins[index]
-	if a.pluginSettings.PluginsStore() {
-		a.pluginSettings.SetDetailTab("description")
-		a.pluginSettings.SetSelected(index)
-		a.pluginSettings.SetForm(nil)
+	c.resolveSelectedDynamicFields(plugin)
+	previousForm := c.Form()
+	if form := previousForm; form != nil && form.pluginID == plugin.ID {
+		syncFormFieldsEditorLocked(&form.formFieldsState)
+		refreshFormDisplayDefinitions(&form.formFieldsState, pluginSettingsFormDefinitions(plugin))
+		if editor := c.formTables.settingsEditor; editor != nil && editor.target == &form.formFieldsState {
+			// A post-save definition refresh rebuilds this form. The settings overlay
+			// is published only while settingsTableEditor.target matches the live form
+			// pointer, so replacing it here would hide an in-flight row editor.
+			c.SetSelected(index)
+			return
+		}
+		// Refresh can arrive while a save is still in flight, before initial moves
+		// forward. An edit that matches the previous initial then looks clean, and
+		// replacing the form would drop it. A dirty form is kept for the same reason.
+		if form.saving || pluginFormDirty(form.definitions, form.values, form.initial) {
+			c.SetSelected(index)
+			return
+		}
+	}
+	c.abandonModelManager()
+	// Only a change of plugin resets the detail tab. Catalog reloads and post-save
+	// definition refreshes re-run this for the already selected plugin, and jumping
+	// back to Settings there loses the Trigger Keywords tab the user just edited in.
+	previous := c.Selected()
+	samePlugin := previous >= 0 && previous < len(plugins) && plugins[previous].ID == plugin.ID
+	if !samePlugin {
+		c.SetDetailTab("settings")
+		if c.PluginsStore() {
+			c.SetDetailTab("description")
+		}
+	}
+	if c.PluginsStore() {
+		c.SetSelected(index)
+		c.SetForm(nil)
+		if previousForm != nil {
+			c.retargetHotkeyRecording(&previousForm.formFieldsState, nil)
+		}
 		return
 	}
 	definitions := pluginSettingsFormDefinitions(plugin)
 	values := make(map[string]string, len(plugin.Setting.Settings)+2)
-	triggerKeywords := plugin.Setting.TriggerKeywords
-	if len(triggerKeywords) == 0 {
-		triggerKeywords = plugin.TriggerKeywords
-	}
-	values["TriggerKeywords"] = encodePluginTriggerKeywordRows(triggerKeywords)
+	// Keep only editable static trigger keywords in the form; runtime triggers are rendered as read-only rows.
+	values["TriggerKeywords"] = encodePluginTriggerKeywordRows(staticPluginTriggerKeywords(plugin))
 	for key, value := range plugin.Setting.Settings {
 		values[key] = value
 	}
-	applyDictationFormCompatibility(plugin, values)
 	fields := newFormFieldsState(definitions, values, false)
-	preserveDictationCompatibilityValues(plugin.ID, fields.values, values)
-	if models := a.aiSettings.Models(); len(models) > 0 {
+	if previousForm != nil && previousForm.pluginID == plugin.ID && previousForm.active && previousForm.focused >= 0 && previousForm.focused < len(previousForm.definitions) && previousForm.focused < len(fields.definitions) {
+		fieldIndex := previousForm.focused
+		previous := previousForm.definitions[fieldIndex]
+		current := fields.definitions[fieldIndex]
+		if previous.Type == current.Type && previous.Value.Key != "" && previous.Value.Key == current.Value.Key && formDefinitionFocusable(current) {
+			// A post-save refresh must not discard the active editor and its selection.
+			setFormFieldsFocusLocked(&fields, fieldIndex)
+			if previousForm.editor != nil && previousForm.editor.Text() == fields.values[current.Value.Key] {
+				fields.editor = previousForm.editor
+			}
+		}
+	}
+	if models := c.aiSettings().Models(); len(models) > 0 {
 		applyAIModelOptionsLocked(&fields, models)
 	}
 	initial := make(map[string]string, len(fields.values))
 	for key, value := range fields.values {
 		initial[key] = value
 	}
-	a.pluginSettings.SetSelected(index)
-	a.pluginSettings.SetForm(&pluginSettingsFormState{formFieldsState: fields, pluginID: plugin.ID, initial: initial})
+	c.SetSelected(index)
+	next := &pluginSettingsFormState{formFieldsState: fields, pluginID: plugin.ID, initial: initial}
+	if previousForm != nil && previousForm.pluginID == plugin.ID {
+		next.hotkeyTargets = previousForm.hotkeyTargets
+	}
+	c.SetForm(next)
+	c.loadPluginHotkeys()
+	if previousForm != nil {
+		var target *formFieldsState
+		if previousForm.pluginID == plugin.ID {
+			target = &c.Form().formFieldsState
+		}
+		c.retargetHotkeyRecording(&previousForm.formFieldsState, target)
+	}
 }
 
 // pluginSettingsFormDefinitions separates plugin metadata controls from the
 // manifest-defined Settings tab while retaining one shared save transaction.
-func pluginSettingsFormDefinitions(plugin pluginSettingsPlugin) []formDefinition {
+func pluginSettingsFormDefinitions(selected pluginSettingsPlugin) []formDefinition {
 	// Plugin lifecycle actions belong to the detail header, while trigger keywords have
 	// their own tab. Keeping only the keyword editor ahead of manifest definitions
 	// preserves its save flow without duplicating either control in the Settings tab.
 	definitions := []formDefinition{pluginTriggerKeywordDefinition()}
-	definitions = append(definitions, plugin.SettingDefinitions...)
-	allSettingsAreTables := len(plugin.SettingDefinitions) > 0
-	for _, definition := range plugin.SettingDefinitions {
+	// Permission fields are rendered from Core policy, including their display text.
+	for _, field := range selected.SettingDefinitions {
+		if !isPluginProcessSettingKey(field.Value.Key) {
+			definitions = append(definitions, field)
+		}
+	}
+	if _, ok := selected.Setting.Settings["AllowActionInjection"]; ok {
+		definitions = append(definitions, formDefinition{Type: "checkbox", Value: formDefinitionValue{Key: "AllowActionInjection", Label: "i18n:ui_plugin_allow_action_injection_label", Tooltip: "i18n:ui_plugin_allow_action_injection_tooltip", DefaultValue: "true"}})
+	}
+	// Inline layout depends only on plugin-owned settings; Wox-owned process controls are appended after them.
+	allSettingsAreTables := len(definitions) > 1
+	for _, definition := range definitions[1:] {
 		if definition.Type != "table" {
 			allSettingsAreTables = false
 			break
@@ -494,7 +886,33 @@ func pluginSettingsFormDefinitions(plugin pluginSettingsPlugin) []formDefinition
 			definitions[index].Value.InlineTable = true
 		}
 	}
+	// Process controls render in their own section after the plugin's settings.
+	// Plugin-declared lifecycle permissions come first, followed by the user's optional keep-resident override.
+	if s := selected.Process; s != nil {
+		if s.Mode == plugin.LifecycleScheduled {
+			definitions = append(definitions, formDefinition{Type: "checkbox", Value: formDefinitionValue{Key: "wox.lifecycle.scheduled", Label: "i18n:ui_plugin_process_allow_scheduled", Tooltip: s.Reason}})
+		}
+		if s.Mode == plugin.LifecycleBackground {
+			bgTooltip := "i18n:ui_plugin_process_allow_background_tooltip"
+			if strings.TrimSpace(s.Reason) != "" {
+				bgTooltip = s.Reason
+			}
+			definitions = append(definitions, formDefinition{Type: "checkbox", Value: formDefinitionValue{Key: "wox.lifecycle.background", Label: "i18n:ui_plugin_process_allow_background", Tooltip: bgTooltip}})
+		} else {
+			tooltip := "i18n:ui_plugin_process_keep_resident_tooltip"
+			// A global trigger only works while the plugin stays loaded, so say so where the user decides.
+			if slices.Contains(selected.TriggerKeywords, "*") {
+				tooltip = "i18n:ui_plugin_process_keep_resident_global_tooltip"
+			}
+			definitions = append(definitions, formDefinition{Type: "checkbox", Value: formDefinitionValue{Key: "wox.lifecycle.background", Label: "i18n:ui_plugin_process_keep_resident", Tooltip: tooltip}})
+		}
+	}
 	return definitions
+}
+
+// isPluginProcessSettingKey reports Wox-owned process lifecycle controls that render outside the plugin's Settings.
+func isPluginProcessSettingKey(key string) bool {
+	return strings.HasPrefix(key, "wox.lifecycle.")
 }
 
 // pluginTriggerKeywordDefinition maps the built-in keyword editor onto the shared table flow.
@@ -516,6 +934,77 @@ func encodePluginTriggerKeywordRows(keywords []string) string {
 	}
 	encoded, _ := json.Marshal(rows)
 	return string(encoded)
+}
+
+// pluginKeywordQueryText is the query a user types to activate this trigger keyword.
+func pluginKeywordQueryText(keyword string) string {
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" || keyword == "*" {
+		return ""
+	}
+	return keyword + " "
+}
+
+// pluginCommandQueryText is the query a user types to enter this command, including the trailing space.
+func pluginCommandQueryText(triggerKeywords []string, command string) string {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return ""
+	}
+	if trigger := primaryPluginTriggerKeyword(triggerKeywords); trigger != "" {
+		return trigger + " " + command + " "
+	}
+	return command + " "
+}
+
+// primaryPluginTriggerKeyword skips "*" because command queries need a typed prefix.
+func primaryPluginTriggerKeyword(keywords []string) string {
+	for _, keyword := range keywords {
+		keyword = strings.TrimSpace(keyword)
+		if keyword != "" && keyword != "*" {
+			return keyword
+		}
+	}
+	return ""
+}
+
+// staticPluginTriggerKeywords returns only the editable static keywords, excluding runtime registrations.
+func staticPluginTriggerKeywords(plugin pluginSettingsPlugin) []string {
+	if len(plugin.Setting.TriggerKeywords) > 0 {
+		return append([]string(nil), plugin.Setting.TriggerKeywords...)
+	}
+	if len(plugin.RuntimeTriggerKeywords) == 0 {
+		return append([]string(nil), plugin.TriggerKeywords...)
+	}
+	static := make([]string, 0, len(plugin.TriggerKeywords))
+	for _, keyword := range plugin.TriggerKeywords {
+		if !slices.Contains(plugin.RuntimeTriggerKeywords, keyword) {
+			static = append(static, keyword)
+		}
+	}
+	return static
+}
+
+// mergePluginTriggerKeywords combines editable static keywords with deduplicated runtime keywords.
+func mergePluginTriggerKeywords(staticKeywords, runtimeKeywords []string) []string {
+	merged := append([]string(nil), staticKeywords...)
+	for _, keyword := range runtimeKeywords {
+		if !slices.Contains(merged, keyword) {
+			merged = append(merged, keyword)
+		}
+	}
+	return merged
+}
+
+// pluginFormTriggerKeywords prefers unsaved keyword editor values so command tests match the table.
+func pluginFormTriggerKeywords(plugin pluginSettingsPlugin, values map[string]string) []string {
+	var static []string
+	if keywords, err := decodePluginTriggerKeywordRows(values["TriggerKeywords"]); err == nil && len(keywords) > 0 {
+		static = keywords
+	} else {
+		static = staticPluginTriggerKeywords(plugin)
+	}
+	return mergePluginTriggerKeywords(static, plugin.RuntimeTriggerKeywords)
 }
 
 // decodePluginTriggerKeywordRows adapts table rows back to core's normalized string list.
@@ -546,11 +1035,13 @@ func snapshotPluginSettingsFormLocked(state *pluginSettingsFormState) *pluginSet
 	}
 	return &pluginSettingsFormSnapshot{
 		formFieldsSnapshot: snapshotFormFieldsLocked(&state.formFieldsState),
+		hotkeyTargets:      state.hotkeyTargets,
 		pluginID:           state.pluginID,
 		initial:            initial,
 		saving:             state.saving,
 		status:             state.status,
 		statusError:        state.statusError,
+		fieldErrors:        cloneFormTableFieldErrors(state.fieldErrors),
 		dirty:              pluginFormDirty(state.definitions, state.values, state.initial),
 	}
 }
@@ -565,135 +1056,180 @@ func pluginFormDirty(definitions []formDefinition, values, initial map[string]st
 }
 
 // selectPlugin changes the detail editor without coupling selection to a platform list control.
-func (a *App) selectPlugin(index int) {
-	plugins := a.pluginSettings.Plugins()
-	current := a.pluginSettings.Selected()
+func (c *pluginSettingsController) selectPlugin(index int) {
+	plugins := c.Plugins()
+	current := c.Selected()
 	if index < 0 || index >= len(plugins) || index == current {
 		return
 	}
-	form := a.pluginSettings.Form()
+	c.SetSearchFocused(false)
+	form := c.Form()
 	if form != nil {
 		syncFormFieldsEditorLocked(&form.formFieldsState)
 		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
+			c.submitPluginSettings()
 		}
 	}
-	a.setPluginSelectionLocked(index)
-	form = a.pluginSettings.Form()
-	requestProviders := form != nil && hasFormDefinitionType(form.definitions, "selectAIModel")
-	requestModels := requestProviders && !a.aiSettings.ModelsLoaded() && !a.aiSettings.ModelsLoading()
-	if requestModels {
-		a.aiSettings.SetModelsLoading(true)
-	}
-	a.updateSettingsTextInput(false)
-	if requestModels {
-		util.Go(a.lifecycleCtx, "load AI models for selected plugin", a.loadAIModels)
-	}
-	if requestProviders {
-		util.Go(a.lifecycleCtx, "load AI provider icons for selected plugin", a.loadAIProviderCatalog)
-	}
-	a.invalidateSettingsWindow()
+	c.setPluginSelectionLocked(index)
+	requestModels, requestProviders := c.queuePluginFormAIModelsLocked()
+	c.updateSettingsText(false)
+	c.startPluginFormAIModelLoads(requestModels, requestProviders)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) movePluginSelection(delta int) {
-	count := len(a.pluginSettings.Plugins())
-	selected := a.pluginSettings.Selected()
+// queuePluginFormAIModelsLocked applies any cached catalog to selectAIModel fields
+// and reports whether a fetch is still needed. Callers start the async load after
+// finishing other UI-thread work so the helper stays free of goroutine launches.
+func (c *pluginSettingsController) queuePluginFormAIModelsLocked() (requestModels, requestProviders bool) {
+	form := c.Form()
+	if form == nil || !hasFormDefinitionType(form.definitions, "selectAIModel") {
+		return false, false
+	}
+	if models := c.aiSettings().Models(); len(models) > 0 {
+		applyAIModelOptionsLocked(&form.formFieldsState, models)
+	}
+	if !c.aiSettings().ModelsLoaded() && !c.aiSettings().ModelsLoading() {
+		c.aiSettings().SetModelsLoading(true)
+		requestModels = true
+	}
+	return requestModels, true
+}
+
+// startPluginFormAIModelLoads fetches the shared model catalog and provider icons
+// after a plugin form that contains selectAIModel has been built or rebuilt.
+func (c *pluginSettingsController) startPluginFormAIModelLoads(requestModels, requestProviders bool) {
+	if requestModels {
+		util.Go(c.lifecycleCtx, "load AI models for plugin settings", c.loadAIModels)
+	}
+	if requestProviders {
+		util.Go(c.lifecycleCtx, "load AI provider icons for plugin settings", c.loadAIProviderCatalog)
+	}
+}
+
+func (c *pluginSettingsController) movePluginSelection(delta int) {
+	count := len(c.Plugins())
+	selected := c.Selected()
 	if count == 0 {
 		return
 	}
 	selected = (selected + delta + count) % count
-	a.selectPlugin(selected)
+	c.selectPlugin(selected)
 }
 
 // setPluginSearchFocused keeps plugin input routing aligned with retained focus changes.
-func (a *App) setPluginSearchFocused(focused bool) {
-	if a.pluginSettings.SearchEditor() == nil {
-		a.pluginSettings.SetSearchEditor(woxui.NewTextEditor(""))
+func (c *pluginSettingsController) setPluginSearchFocused(focused bool) {
+	if c.SearchEditor() == nil {
+		c.SetSearchEditor(woxui.NewTextEditor(""))
 	}
-	a.pluginSettings.SetSearchFocused(focused)
+	c.SetSearchFocused(focused)
 	if focused {
-		a.settingsSearch.SetFocused(false)
-		a.settingsSearch.SetPanel(false)
-		a.themeSettings.SetThemeSearchFocused(false)
-		if form := a.pluginSettings.Form(); form != nil {
+		c.settingsSearch().SetFocused(false)
+		c.settingsSearch().SetPanel(false)
+		c.themeSettings().SetThemeSearchFocused(false)
+		if form := c.Form(); form != nil {
 			syncFormFieldsEditorLocked(&form.formFieldsState)
 			form.active = false
 		}
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // setPluginSearchValue applies accessibility value changes and resets the filtered viewport.
-func (a *App) setPluginSearchValue(value string) error {
-	editor := a.pluginSettings.SearchEditor()
+func (c *pluginSettingsController) setPluginSearchValue(value string) error {
+	editor := c.SearchEditor()
 	if editor == nil {
-		a.pluginSettings.SetSearchEditor(woxui.NewTextEditor(value))
+		c.SetSearchEditor(woxui.NewTextEditor(value))
 	} else {
 		editor.SetText(value, false)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 	return nil
 }
 
-func (a *App) clearPluginSearch() {
-	editor := a.pluginSettings.SearchEditor()
+func (c *pluginSettingsController) clearPluginSearch() {
+	editor := c.SearchEditor()
 	if editor == nil {
-		a.pluginSettings.SetSearchEditor(woxui.NewTextEditor(""))
+		c.SetSearchEditor(woxui.NewTextEditor(""))
 	} else {
 		editor.SetText("", false)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // togglePluginFilterPanel shows or hides the catalog's anchored advanced filters.
-func (a *App) togglePluginFilterPanel() {
-	a.pluginSettings.SetFilterOpen(!a.pluginSettings.FilterOpen())
-	a.pluginSettings.SetSearchFocused(false)
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
+func (c *pluginSettingsController) togglePluginFilterPanel() {
+	if c.FilterOpen() {
+		c.closePluginFilterPanel()
+		return
+	}
+	c.SetFilterOpen(true)
+	c.SetSearchFocused(false)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) closePluginFilterPanel() {
-	a.pluginSettings.SetFilterOpen(false)
-	a.invalidateSettingsWindow()
+func (c *pluginSettingsController) closePluginFilterPanel() {
+	c.SetFilterOpen(false)
+	if picker := c.generalSettings().ChoicePicker(); picker != nil && strings.HasPrefix(picker.item.key, "plugin-filter-") {
+		c.closeSettingChoicePicker()
+		return
+	}
+	c.settings.invalidateSettingsWindow()
 }
 
-// togglePluginFilter updates one filter while keeping the current detail selected whenever possible.
-func (a *App) togglePluginFilter(id string) {
-	filters := a.pluginSettings.Filters()
+// openPluginFilterChoice opens the shared settings dropdown for one catalog filter field.
+func (c *pluginSettingsController) openPluginFilterChoice(id string, anchor woxui.Rect) {
+	item := c.pluginFilterChoiceItem(id)
+	c.generalSettings().openCatalogFilterChoice(item, anchor, func(choice settingChoice) { c.setPluginFilter(id, choice.value) })
+}
+
+// setPluginFilter writes one exclusive dropdown value and keeps the current detail selected when it still matches.
+func (c *pluginSettingsController) setPluginFilter(id, value string) {
+	if value == pluginFilterAll {
+		value = ""
+	}
+	filters := c.Filters()
 	switch id {
 	case "enabled":
-		filters.enabledOnly = !filters.enabledOnly
-	case "disabled":
-		filters.disabledOnly = !filters.disabledOnly
-	case "upgradable":
-		filters.upgradableOnly = !filters.upgradableOnly
-	case "uninstalled":
-		filters.uninstalledOnly = !filters.uninstalledOnly
-	case "third-party":
-		filters.thirdPartyOnly = !filters.thirdPartyOnly
-	case "runtime-nodejs":
-		filters.runtimeNodeJSOnly = !filters.runtimeNodeJSOnly
-	case "runtime-python":
-		filters.runtimePythonOnly = !filters.runtimePythonOnly
-	case "runtime-script":
-		filters.runtimeScriptOnly = !filters.runtimeScriptOnly
-	case "runtime-script-nodejs":
-		filters.runtimeScriptNodeJSOnly = !filters.runtimeScriptNodeJSOnly
-	case "runtime-script-python":
-		filters.runtimeScriptPythonOnly = !filters.runtimeScriptPythonOnly
+		filters.enabledStatus = value
+	case "upgrade":
+		filters.upgradeStatus = value
+	case "type":
+		filters.pluginType = value
+	case "runtime":
+		filters.runtime = value
+	case "install":
+		filters.installStatus = value
+	case "widgets":
+		filters.widgets = value
+	case "sort":
+		filters.storeSort = plugin.StorePluginSort(value)
 	default:
 		return
 	}
-	a.pluginSettings.SetFilters(filters)
+	c.applyPluginFilters(filters)
+}
+
+// resetPluginFilters restores every catalog dropdown to All.
+func (c *pluginSettingsController) resetPluginFilters() {
+	c.applyPluginFilters(pluginFilterState{})
+}
+
+// filteredPluginCatalog applies search and dropdowns to the visible catalog.
+func (c *pluginSettingsController) filteredPluginCatalog() []filteredPlugin {
 	query := ""
-	if editor := a.pluginSettings.SearchEditor(); editor != nil {
+	if editor := c.SearchEditor(); editor != nil {
 		query = editor.State().Text
 	}
-	plugins := a.pluginSettings.Plugins()
-	store := a.pluginSettings.PluginsStore()
-	selected := a.pluginSettings.Selected()
-	filtered := filterPlugins(plugins, query, filters, store, a.usePinYin())
+	store := c.PluginsStore()
+	return filterPlugins(c.Plugins(), query, c.Filters(), store, c.usePinYin())
+}
+
+// applyPluginFilters commits catalog filters and keeps the current plugin selected when it still matches.
+func (c *pluginSettingsController) applyPluginFilters(filters pluginFilterState) {
+	c.SetFilters(filters)
+	selected := c.Selected()
+	filtered := c.filteredPluginCatalog()
 	selectedVisible := false
 	for _, entry := range filtered {
 		if entry.index == selected {
@@ -702,50 +1238,23 @@ func (a *App) togglePluginFilter(id string) {
 		}
 	}
 	if !selectedVisible && len(filtered) > 0 {
-		a.setPluginSelectionLocked(filtered[0].index)
+		c.setPluginSelectionLocked(filtered[0].index)
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-// refreshPluginCatalog preserves the search and selection while reloading the current catalog.
-func (a *App) refreshPluginCatalog() {
-	if a.pluginSettings.PluginsLoading() || a.pluginSettings.Operation() != "" {
-		return
-	}
-	store := a.pluginSettings.PluginsStore()
-	plugins := a.pluginSettings.Plugins()
-	selected := a.pluginSettings.Selected()
-	preferredID := ""
-	if selected >= 0 && selected < len(plugins) {
-		preferredID = plugins[selected].ID
-	}
-	a.pluginSettings.SetFilterOpen(false)
-	util.Go(a.lifecycleCtx, "refresh plugin catalog", func() {
-		if err := a.reloadPlugins(store, preferredID); err != nil {
-			log.Printf("refresh plugin catalog: %v", err)
-		}
-	})
-}
-
-func (a *App) blurPluginSearch() {
-	a.pluginSettings.SetSearchFocused(false)
-	host := a.settingsHost
+func (c *pluginSettingsController) blurPluginSearch() {
+	c.SetSearchFocused(false)
+	host := c.settings.host
 	if host != nil {
 		host.ClearFocus()
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) moveFilteredPluginSelection(delta int) {
-	query := ""
-	if editor := a.pluginSettings.SearchEditor(); editor != nil {
-		query = editor.State().Text
-	}
-	plugins := append([]pluginSettingsPlugin(nil), a.pluginSettings.Plugins()...)
-	selected := a.pluginSettings.Selected()
-	filters := a.pluginSettings.Filters()
-	store := a.pluginSettings.PluginsStore()
-	filtered := filterPlugins(plugins, query, filters, store, a.usePinYin())
+func (c *pluginSettingsController) moveFilteredPluginSelection(delta int) {
+	selected := c.Selected()
+	filtered := c.filteredPluginCatalog()
 	if len(filtered) == 0 {
 		return
 	}
@@ -765,71 +1274,75 @@ func (a *App) moveFilteredPluginSelection(delta int) {
 	} else {
 		position = (position + delta + len(filtered)) % len(filtered)
 	}
-	a.selectPlugin(filtered[position].index)
+	c.selectPlugin(filtered[position].index)
 }
 
-func (a *App) onPluginSearchKey(event woxui.KeyEvent) bool {
+func (c *pluginSettingsController) onPluginSearchKey(event woxui.KeyEvent) bool {
 	// Key releases must not repeat list navigation, and composing keys belong to native text input.
 	if !event.Down || event.Composing {
 		return false
 	}
-	active := a.settingsOpen && a.settingTab == "plugins" && a.pluginSettings.SearchFocused() && a.pluginSettings.SearchEditor() != nil
+	active := c.settings.open && c.settings.tab == "plugins" && c.SearchFocused() && c.SearchEditor() != nil
 	if !active {
 		return false
 	}
 	switch event.Key {
 	case woxui.KeyEscape:
-		a.blurPluginSearch()
+		c.blurPluginSearch()
 	case woxui.KeyArrowUp:
-		a.moveFilteredPluginSelection(-1)
+		c.moveFilteredPluginSelection(-1)
 	case woxui.KeyArrowDown:
-		a.moveFilteredPluginSelection(1)
+		c.moveFilteredPluginSelection(1)
 	case woxui.KeyEnter, woxui.KeyTab:
-		a.blurPluginSearch()
+		c.blurPluginSearch()
 	default:
 		return false
 	}
 	return true
 }
 
-func (a *App) onPluginSearchTextInput(_ woxui.TextInputEvent) bool {
-	return a.settingsOpen && a.settingTab == "plugins" && a.pluginSettings.SearchFocused() && a.pluginSettings.SearchEditor() != nil
+func (c *pluginSettingsController) onPluginSearchTextInput(_ woxui.TextInputEvent) bool {
+	return c.settings.open && c.settings.tab == "plugins" && c.SearchFocused() && c.SearchEditor() != nil
 }
 
 // selectPluginDetailTab changes detail content without discarding staged plugin settings.
-func (a *App) selectPluginDetailTab(tab string) {
+func (c *pluginSettingsController) selectPluginDetailTab(tab string) {
 	switch tab {
 	case "settings", "description", "keywords", "commands", "privacy":
 	default:
 		return
 	}
-	a.stopHotkeyRecording()
-	a.pluginSettings.SetDetailTab(tab)
-	if form := a.pluginSettings.Form(); form != nil {
+	c.stopHotkeyRecording()
+	c.SetDetailTab(tab)
+	if form := c.Form(); form != nil {
 		syncFormFieldsEditorLocked(&form.formFieldsState)
 		form.active = false
 		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
+			c.submitPluginSettings()
 		}
 	}
-	a.pluginSettings.SetSearchFocused(false)
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
+	c.SetSearchFocused(false)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
 }
 
 // onPluginSettingsKey routes keys either to list navigation or the active shared field editor.
-func (a *App) onPluginSettingsKey(event woxui.KeyEvent) bool {
-	if a.onPluginSearchKey(event) {
+func (c *pluginSettingsController) onPluginSettingsKey(event woxui.KeyEvent) bool {
+	if event.Down && !event.Composing && event.Key == woxui.KeyEscape && c.FilterOpen() {
+		c.closePluginFilterPanel()
+		return true
+	}
+	if c.onPluginSearchKey(event) {
 		return true
 	}
 	if !event.Down || event.Composing {
 		return false
 	}
-	if a.settingTab != "plugins" {
+	if c.settings.tab != "plugins" {
 		return false
 	}
-	state := a.pluginSettings.Form()
-	store := a.pluginSettings.PluginsStore()
+	state := c.Form()
+	store := c.PluginsStore()
 	active := state != nil && state.active
 	focused := -1
 	fieldType := ""
@@ -844,35 +1357,35 @@ func (a *App) onPluginSettingsKey(event woxui.KeyEvent) bool {
 	if !active {
 		switch event.Key {
 		case woxui.KeyArrowUp:
-			a.movePluginSelection(-1)
+			c.movePluginSelection(-1)
 			return true
 		case woxui.KeyArrowDown:
-			a.movePluginSelection(1)
+			c.movePluginSelection(1)
 			return true
 		case woxui.KeyEnter:
 			if store && state == nil {
-				a.runSelectedPluginPrimaryOperation()
+				c.runSelectedPluginPrimaryOperation()
 			} else {
-				a.activatePluginForm()
+				c.activatePluginForm()
 			}
 			return true
 		case woxui.KeySpace:
 			if store {
-				a.runSelectedPluginPrimaryOperation()
+				c.runSelectedPluginPrimaryOperation()
 			}
 			return true
 		case woxui.KeyTab:
-			a.activatePluginForm()
+			c.activatePluginForm()
 			return true
 		default:
 			return false
 		}
 	}
 	if event.Key == woxui.KeyEscape {
-		a.deactivatePluginForm()
+		c.deactivatePluginForm()
 		return true
 	}
-	textEditable := fieldType == "textbox" || fieldType == "password" || fieldType == "dirPath"
+	textEditable := fieldType == "textbox" || fieldType == "password" || fieldType == "dirPath" || fieldType == "filePath"
 	if textEditable {
 		switch event.Key {
 		case woxui.KeyTab:
@@ -880,19 +1393,22 @@ func (a *App) onPluginSettingsKey(event woxui.KeyEvent) bool {
 			if event.Modifiers&woxui.KeyModifierShift != 0 {
 				delta = -1
 			}
-			a.movePluginFormFocus(delta)
+			c.movePluginFormFocus(delta)
 			return true
 		case woxui.KeyArrowDown:
 			if !multiline {
-				a.movePluginFormFocus(1)
+				c.movePluginFormFocus(1)
 				return true
 			}
 		case woxui.KeyArrowUp:
 			if !multiline {
-				a.movePluginFormFocus(-1)
+				c.movePluginFormFocus(-1)
 				return true
 			}
 		case woxui.KeyEnter:
+			if !multiline && event.Modifiers == 0 && !event.Repeat {
+				c.submitPluginSettings()
+			}
 			return !multiline
 		}
 		return false
@@ -900,115 +1416,274 @@ func (a *App) onPluginSettingsKey(event woxui.KeyEvent) bool {
 	switch event.Key {
 	case woxui.KeyTab, woxui.KeyArrowDown:
 		if event.Key == woxui.KeyArrowDown && multiline {
-			a.editPluginFormKey(event)
+			c.editPluginFormKey(event)
 			break
 		}
 		delta := 1
 		if event.Key == woxui.KeyTab && event.Modifiers&woxui.KeyModifierShift != 0 {
 			delta = -1
 		}
-		a.movePluginFormFocus(delta)
+		c.movePluginFormFocus(delta)
 	case woxui.KeyArrowUp:
 		if multiline {
-			a.editPluginFormKey(event)
+			c.editPluginFormKey(event)
 		} else {
-			a.movePluginFormFocus(-1)
+			c.movePluginFormFocus(-1)
 		}
 	case woxui.KeyArrowLeft:
 		if fieldType == "select" || fieldType == "selectAIModel" {
-			a.changePluginFormChoice(focused, -1)
+			c.changePluginFormChoice(focused, -1)
 		} else {
-			a.editPluginFormKey(event)
+			c.editPluginFormKey(event)
 		}
 	case woxui.KeyArrowRight:
 		if fieldType == "select" || fieldType == "selectAIModel" {
-			a.changePluginFormChoice(focused, 1)
+			c.changePluginFormChoice(focused, 1)
 		} else {
-			a.editPluginFormKey(event)
+			c.editPluginFormKey(event)
 		}
 	case woxui.KeySpace, woxui.KeyEnter:
 		if event.Key == woxui.KeyEnter && multiline {
-			a.editPluginFormKey(event)
+			c.editPluginFormKey(event)
+		} else if fieldType == "woxview" {
+			if !event.Repeat {
+				c.openSettingPage(focused)
+			}
 		} else if fieldType == "fileIndexService" {
-			a.runFocusedPluginServiceAction(focused)
+			c.runFocusedPluginServiceAction(focused)
 		} else if fieldType == "table" {
-			a.openPluginFormTable(focused)
-		} else if fieldType == "dictationModel" || fieldType == "ocrModel" {
+			c.openFormTable(focused)
+		} else if fieldType == "ocrModel" {
 			anchor := woxui.Rect{}
-			if host := a.settingsHost; host != nil {
+			if host := c.settings.host; host != nil {
 				anchor, _ = host.BoundsForKey(woxwidget.Key(fmt.Sprintf("plugin-settings-field-%d", focused)))
 			}
-			a.openPluginModelManager(focused, anchor)
-		} else if fieldType == "dictationHotkey" {
-			a.recordPluginFormHotkey(focused)
+			c.openPluginModelManager(focused, anchor)
+		} else if fieldType == "hotkey" {
+			c.recordPluginFormHotkey(focused)
 		} else if fieldType == "select" || fieldType == "selectAIModel" {
-			a.openFocusedPluginFormChoice(focused)
+			c.openFocusedPluginFormChoice(focused)
 		} else if fieldType == "checkbox" {
-			a.changePluginFormChoice(focused, 1)
+			c.changePluginFormChoice(focused, 1)
 		}
 	default:
-		a.editPluginFormKey(event)
+		c.editPluginFormKey(event)
 	}
 	return true
 }
 
-func (a *App) runFocusedPluginServiceAction(index int) {
-	form := a.pluginSettings.Form()
+func (c *pluginSettingsController) runFocusedPluginServiceAction(index int) {
+	form := c.Form()
 	if form == nil || index < 0 || index >= len(form.definitions) {
 		return
 	}
 	for _, action := range form.definitions[index].Value.Actions {
 		if action.Primary && action.Enabled {
-			a.runPluginServiceAction(action.ID)
+			c.runPluginServiceAction(action.ID)
 			return
 		}
 	}
 }
 
-// runPluginServiceAction executes one service lifecycle operation and reloads its dynamic state.
-func (a *App) runPluginServiceAction(actionID string) {
-	form := a.pluginSettings.Form()
-	if form == nil || form.saving || actionID == "" {
+// openNativePluginSettings shows the plugin host's own settings window.
+// The button stays disabled until that window closes and the plugin reloads.
+func (c *pluginSettingsController) openNativePluginSettings(pluginID string) {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" || c.services == nil || c.nativeSettingsPluginID != "" {
 		return
 	}
-	pluginID := form.pluginID
-	form.saving = true
-	form.status = ""
-	form.statusError = false
-	a.invalidateSettingsWindow()
-	util.Go(a.lifecycleCtx, "run plugin service action", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		err := a.services.ExecutePluginSettingAction(ctx, a.sessionID, pluginID, actionID)
-		cancel()
-		if err == nil {
-			err = a.reloadPlugins(false, pluginID)
+	c.nativeSettingsPluginID = pluginID
+	c.settings.invalidateSettingsWindow()
+	util.Go(c.lifecycleCtx, "open native plugin settings", func() {
+		err := c.services.OpenNativePluginSettings(context.Background(), c.sessionID, pluginID)
+		if err != nil {
+			util.GetLogger().Error(c.lifecycleCtx, fmt.Sprintf("open native plugin settings: %v", err))
 		}
-		_ = a.runOnUI("finish plugin service action", func() {
-			if current := a.pluginSettings.Form(); current != nil && current.pluginID == pluginID {
-				current.saving = false
+		var reloadErr error
+		if err == nil {
+			reloadErr = c.reloadPlugins(false, pluginID)
+		}
+		_ = c.runOnUI("finish native plugin settings", func() {
+			if c.nativeSettingsPluginID == pluginID {
+				c.nativeSettingsPluginID = ""
+			}
+			if current := c.Form(); current != nil && current.pluginID == pluginID {
 				if err != nil {
 					current.status = err.Error()
 					current.statusError = true
+				} else if reloadErr != nil {
+					current.status = reloadErr.Error()
+					current.statusError = true
 				}
 			}
-			a.invalidateSettingsWindow()
+			c.settings.invalidateSettingsWindow()
 		})
 	})
 }
 
-// recordPluginFormHotkey reuses core's dictation-aware recorder while keeping the value staged with other plugin changes.
-func (a *App) recordPluginFormHotkey(index int) {
-	state := a.pluginSettings.Form()
-	if state == nil || index < 0 || index >= len(state.definitions) || state.definitions[index].Type != "dictationHotkey" {
+// uninstallInstalledPlugin performs the same two-step confirmation uninstall as the plugin detail page
+// without forcing the Plugins tab to switch away from Store Plugins.
+func (c *pluginSettingsController) uninstallInstalledPlugin(pluginID string, onError func(string)) {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" || c.Operation() != "" || c.services == nil {
+		return
+	}
+	if c.UninstallArmed() != pluginID {
+		c.SetUninstallArmed(pluginID)
+		c.settings.invalidateSettingsWindow()
+		return
+	}
+	c.SetUninstallArmed("")
+	c.SetOperationError("")
+	c.SetOperation("uninstall:" + pluginID)
+	c.settings.invalidateSettingsWindow()
+
+	util.Go(c.lifecycleCtx, "uninstall plugin", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := c.services.OperatePlugin(ctx, c.sessionID, pluginID, contract.PluginOperationUninstall)
+		cancel()
+		if err == nil {
+			err = c.refreshInstalledPluginsAfterRevoke("")
+		}
+		if err == nil {
+			_ = c.runOnUI("invalidate store plugin cache after uninstall", func() {
+				if !c.settings.open {
+					return
+				}
+				c.invalidateCachedPlugins(true)
+				plugins, _ := c.CachedPlugins(false)
+				c.settingsSearch().SetPlugins(plugins)
+				c.settingsSearch().SetLoaded(true)
+				c.settingsSearch().SetError("")
+			})
+		}
+		errMsg := ""
+		if err != nil {
+			errMsg = err.Error()
+		}
+		_ = c.runOnUI("finish plugin uninstall", func() {
+			c.SetOperation("")
+			if onError != nil {
+				onError(errMsg)
+			}
+			c.settings.invalidateSettingsWindow()
+		})
+	})
+}
+
+// refreshInstalledPluginsAfterRevoke refreshes the installed catalog without flipping the
+// Plugins tab away from Store Plugins when a permission is revoked from Settings -> Privacy.
+func (c *pluginSettingsController) refreshInstalledPluginsAfterRevoke(pluginID string) error {
+	shouldReloadActive := false
+	_ = c.runOnUI("check active plugin catalog", func() {
+		shouldReloadActive = !c.pluginsStore && (c.pluginsLoaded || len(c.plugins) > 0)
+	})
+	if shouldReloadActive {
+		return c.reloadPlugins(false, pluginID)
+	}
+	return c.PreloadPlugins(c.lifecycleCtx, c.services, c.sessionID, false)
+}
+
+// revokePluginNetworkHost revokes a user-granted custom network host and refreshes the plugin catalog.
+func (c *pluginSettingsController) revokePluginNetworkHost(pluginID, host string) {
+	pluginID = strings.TrimSpace(pluginID)
+	host = strings.TrimSpace(host)
+	if pluginID == "" || host == "" || c.services == nil {
+		return
+	}
+	util.Go(c.lifecycleCtx, "revoke plugin network host", func() {
+		err := c.services.RevokePluginNetworkHost(context.Background(), c.sessionID, pluginID, host)
+		if err == nil {
+			err = c.refreshInstalledPluginsAfterRevoke(pluginID)
+		}
+		if err != nil {
+			util.GetLogger().Error(c.lifecycleCtx, fmt.Sprintf("revoke plugin network host %q for %s: %v", host, pluginID, err))
+		}
+	})
+}
+
+// revokePluginFilesystemPath revokes a user-granted custom filesystem path and refreshes the plugin catalog.
+func (c *pluginSettingsController) revokePluginFilesystemPath(pluginID, path string) {
+	pluginID = strings.TrimSpace(pluginID)
+	path = strings.TrimSpace(path)
+	if pluginID == "" || path == "" || c.services == nil {
+		return
+	}
+	util.Go(c.lifecycleCtx, "revoke plugin filesystem path", func() {
+		err := c.services.RevokePluginFilesystemPath(context.Background(), c.sessionID, pluginID, path)
+		if err == nil {
+			err = c.refreshInstalledPluginsAfterRevoke(pluginID)
+		}
+		if err != nil {
+			util.GetLogger().Error(c.lifecycleCtx, fmt.Sprintf("revoke plugin filesystem path %q for %s: %v", path, pluginID, err))
+		}
+	})
+}
+
+// revokePluginFilesystemWritePath revokes a user-granted custom writable filesystem path and refreshes the plugin catalog.
+func (c *pluginSettingsController) revokePluginFilesystemWritePath(pluginID, path string) {
+	pluginID = strings.TrimSpace(pluginID)
+	path = strings.TrimSpace(path)
+	if pluginID == "" || path == "" || c.services == nil {
+		return
+	}
+	util.Go(c.lifecycleCtx, "revoke plugin filesystem write path", func() {
+		err := c.services.RevokePluginFilesystemWritePath(context.Background(), c.sessionID, pluginID, path)
+		if err == nil {
+			err = c.refreshInstalledPluginsAfterRevoke(pluginID)
+		}
+		if err != nil {
+			util.GetLogger().Error(c.lifecycleCtx, fmt.Sprintf("revoke plugin filesystem write path %q for %s: %v", path, pluginID, err))
+		}
+	})
+}
+
+// runPluginServiceAction executes one service lifecycle operation and reloads its dynamic state.
+func (c *pluginSettingsController) runPluginServiceAction(actionID string) {
+	form := c.Form()
+	if form == nil || c.settingAction.actionID != "" || actionID == "" {
+		return
+	}
+	pluginID := form.pluginID
+	c.settingAction = pluginSettingActionState{pluginID: pluginID, actionID: actionID}
+	c.settings.invalidateSettingsWindow()
+	util.Go(c.lifecycleCtx, "run plugin service action", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := c.services.ExecutePluginSettingAction(ctx, c.sessionID, pluginID, actionID)
+		cancel()
+		if err == nil {
+			err = c.reloadPlugins(false, pluginID)
+		}
+		_ = c.runOnUI("finish plugin service action", func() {
+			c.settingAction.actionID = ""
+			if err != nil {
+				c.settingAction.errorText = err.Error()
+			}
+			c.settings.invalidateSettingsWindow()
+		})
+	})
+}
+
+// recordPluginFormHotkey reuses core's global hotkey recorder while keeping the value staged with other plugin changes.
+func (c *pluginSettingsController) recordPluginFormHotkey(index int) {
+	state := c.Form()
+	if state == nil || index < 0 || index >= len(state.definitions) || (state.definitions[index].Type != "hotkey") {
 		return
 	}
 	target := &state.formFieldsState
-	a.startHotkeyRecording("plugin-settings", target, index, "", dictationHotkeyRecordingKinds)
+	kinds := state.definitions[index].Value.AllowedHotkeyKinds
+	if len(kinds) == 0 {
+		kinds = defaultHotkeyRecordingKinds
+		if state.definitions[index].Value.HotkeyScope == "global" {
+			kinds = globalHotkeyRecordingKinds
+		}
+	}
+	c.startHotkeyRecording("plugin-settings", target, index, "", kinds, nil)
 }
 
 // activatePluginForm transfers keyboard and IME ownership from the plugin list to its first field.
-func (a *App) activatePluginForm() {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) activatePluginForm() {
+	state := c.Form()
 	if state == nil || len(state.definitions) == 0 {
 		return
 	}
@@ -1026,44 +1701,93 @@ func (a *App) activatePluginForm() {
 	}
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
 	textInput := state.editor != nil
-	a.updateSettingsTextInput(textInput)
-	a.invalidateSettingsWindow()
+	c.updateSettingsText(textInput)
+	c.settings.invalidateSettingsWindow()
 }
 
 // deactivatePluginForm returns keyboard ownership to the settings page while preserving edits.
-func (a *App) deactivatePluginForm() {
-	a.stopHotkeyRecording()
-	if form := a.pluginSettings.Form(); form != nil {
+func (c *pluginSettingsController) deactivatePluginForm() {
+	c.stopHotkeyRecording()
+	if form := c.Form(); form != nil {
 		syncFormFieldsEditorLocked(&form.formFieldsState)
+		focused := form.focused
 		form.active = false
+		c.validatePluginFormField(form, focused)
 		if pluginFormDirty(form.definitions, form.values, form.initial) {
-			a.submitPluginSettings()
+			c.submitPluginSettings()
 		}
 	}
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) focusPluginFormField(index int) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) focusPluginFormField(index int) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) || !formDefinitionFocusable(state.definitions[index]) {
 		return
 	}
-	a.stopHotkeyRecordingForDifferentField(&state.formFieldsState, index)
+	c.stopHotkeyRecordingForDifferentField(&state.formFieldsState, index)
 	previousFocused := state.focused
 	syncFormFieldsEditorLocked(&state.formFieldsState)
+	if previousFocused != index {
+		c.validatePluginFormField(state, previousFocused)
+	}
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
 	state.status = ""
 	textInput := state.editor != nil
-	a.updateSettingsTextInput(textInput)
-	a.invalidateSettingsWindow()
-	if previousFocused != index && pluginFormDirty(state.definitions, state.values, state.initial) {
-		a.submitPluginSettings()
+	c.updateSettingsText(textInput)
+	c.settings.invalidateSettingsWindow()
+	if previousFocused != index && state.definitions[index].Type != "woxview" && pluginFormDirty(state.definitions, state.values, state.initial) {
+		c.submitPluginSettings()
 	}
 }
 
-func (a *App) movePluginFormFocus(delta int) {
-	state := a.pluginSettings.Form()
+// blurPluginFormField shows validator messages under a plugin setting after it loses focus.
+func (c *pluginSettingsController) blurPluginFormField(index int) {
+	form := c.Form()
+	if form == nil || form.saving {
+		return
+	}
+	syncFormFieldsEditorLocked(&form.formFieldsState)
+	c.validatePluginFormField(form, index)
+	c.settings.invalidateSettingsWindow()
+}
+
+// validatePluginFormField records the first failing validator for one setting under that field.
+func (c *pluginSettingsController) validatePluginFormField(form *pluginSettingsFormState, index int) {
+	if form == nil || index < 0 || index >= len(form.definitions) {
+		return
+	}
+	key := form.definitions[index].Value.Key
+	if key == "" {
+		return
+	}
+	errors := c.formTables.translateFormTableFieldErrors(validateFormFieldErrors([]formDefinition{form.definitions[index]}, form.values))
+	if form.fieldErrors == nil {
+		form.fieldErrors = map[string]string{}
+	}
+	if message := errors[key]; message != "" {
+		form.fieldErrors[key] = message
+	} else {
+		delete(form.fieldErrors, key)
+	}
+	if len(form.fieldErrors) == 0 {
+		form.fieldErrors = nil
+	}
+}
+
+func clearPluginFormFieldError(form *pluginSettingsFormState, index int) {
+	if form == nil || form.fieldErrors == nil || index < 0 || index >= len(form.definitions) {
+		return
+	}
+	delete(form.fieldErrors, form.definitions[index].Value.Key)
+	if len(form.fieldErrors) == 0 {
+		form.fieldErrors = nil
+	}
+}
+
+func (c *pluginSettingsController) movePluginFormFocus(delta int) {
+	state := c.Form()
 	if state == nil || len(state.definitions) == 0 {
 		return
 	}
@@ -1076,80 +1800,93 @@ func (a *App) movePluginFormFocus(delta int) {
 			break
 		}
 	}
-	if host := a.settingsHost; host != nil {
+	if host := c.settings.host; host != nil {
 		host.RequestFocus(woxwidget.Key(fmt.Sprintf("plugin-settings-field-%d", index)))
 	}
-	a.stopHotkeyRecordingForDifferentField(&state.formFieldsState, index)
+	c.stopHotkeyRecordingForDifferentField(&state.formFieldsState, index)
 	textInput := state.editor != nil
-	a.updateSettingsTextInput(textInput)
-	a.invalidateSettingsWindow()
+	c.updateSettingsText(textInput)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) changePluginFormChoice(index, delta int) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) changePluginFormChoice(index, delta int) {
+	state := c.Form()
 	if state == nil || !state.active {
+		return
+	}
+	if index >= 0 && index < len(state.definitions) && state.definitions[index].Type == "select" && state.definitions[index].Value.IsMulti {
+		// Left/right must not replace the selected set with a single option.
+		c.openFocusedPluginFormChoice(index)
 		return
 	}
 	changeFormFieldsChoiceLocked(&state.formFieldsState, index, delta)
 	state.status = ""
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
-	a.submitPluginSettings()
+	clearPluginFormFieldError(state, index)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
+	c.submitPluginSettings()
 }
 
 // openFocusedPluginFormChoice resolves the retained field bounds for keyboard-opened menus.
-func (a *App) openFocusedPluginFormChoice(index int) {
+func (c *pluginSettingsController) openFocusedPluginFormChoice(index int) {
 	anchor := woxui.Rect{}
-	if host := a.settingsHost; host != nil {
+	if host := c.settings.host; host != nil {
 		key := fmt.Sprintf("plugin-settings-field-%d", index)
-		if form := a.pluginSettings.Form(); form != nil && index >= 0 && index < len(form.definitions) && form.definitions[index].Type == "selectAIModel" {
+		if form := c.Form(); form != nil && index >= 0 && index < len(form.definitions) && form.definitions[index].Type == "selectAIModel" {
 			key += "-model"
 		}
 		anchor, _ = host.BoundsForKey(woxwidget.Key(key))
 	}
-	a.openPluginFormChoice(index, anchor)
+	c.openPluginFormChoice(index, anchor)
 }
 
 // openPluginFormChoice presents the shared anchored dropdown for a plugin select field.
-func (a *App) openPluginFormChoice(index int, anchor woxui.Rect) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) openPluginFormChoice(index int, anchor woxui.Rect) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
 	definition := state.definitions[index]
 	if definition.Type == "selectAIModel" {
-		a.openPluginAIModelChoice(index, false, anchor)
+		c.openPluginAIModelChoice(index, false, anchor)
 		return
 	}
 	if definition.Type != "select" || len(definition.Value.Options) == 0 {
 		return
 	}
 	if anchor.Width <= 0 || anchor.Height <= 0 {
-		if host := a.settingsHost; host != nil {
+		if host := c.settings.host; host != nil {
 			anchor, _ = host.BoundsForKey(woxwidget.Key(fmt.Sprintf("plugin-settings-field-%d", index)))
 		}
 	}
 	syncFormFieldsEditorLocked(&state.formFieldsState)
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
 	choices := make([]settingChoice, len(definition.Value.Options))
+	icons := make(map[string]woxImage)
 	for optionIndex, option := range definition.Value.Options {
-		label := a.translate(option.Label)
+		label := c.language.translate(option.Label)
 		if strings.TrimSpace(label) == "" {
 			label = option.Value
 		}
 		choices[optionIndex] = settingChoice{value: option.Value, label: label}
+		if option.Icon.ImageType != "" && option.Icon.ImageData != "" {
+			icons[option.Value] = option.Icon
+		}
 	}
 	item := settingItem{
-		key: "plugin:" + state.pluginID + ":" + definition.Value.Key, title: a.translate(definition.Value.Label),
+		key: "plugin:" + state.pluginID + ":" + definition.Value.Key, title: c.language.translate(definition.Value.Label),
 		value: state.values[definition.Value.Key], choices: choices,
+		icons: icons, preserveIconColor: len(icons) > 0,
+		filterable: definition.Value.Filterable,
 	}
-	a.generalSettings.SetChoicePicker(&settingChoicePickerState{
+	c.generalSettings().SetChoicePicker(&settingChoicePickerState{
 		item: item, anchor: anchor,
-		onChoose: func(choice settingChoice) { a.setPluginFormChoice(index, choice.value) },
+		multi:    definition.Value.IsMulti,
+		onChoose: func(choice settingChoice) { c.setPluginFormChoice(index, choice.value) },
 	})
 	state.status = ""
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
 }
 
 func aiModelProviderKey(model aiModel) string {
@@ -1157,8 +1894,8 @@ func aiModelProviderKey(model aiModel) string {
 }
 
 // openPluginAIModelChoice opens the provider or filterable model menu for one AI model field.
-func (a *App) openPluginAIModelChoice(index int, providerChoice bool, anchor woxui.Rect) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) openPluginAIModelChoice(index int, providerChoice bool, anchor woxui.Rect) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
@@ -1168,6 +1905,13 @@ func (a *App) openPluginAIModelChoice(index int, providerChoice bool, anchor wox
 	}
 	models := aiModelsFromOptions(definition.Value.Options)
 	if len(models) == 0 {
+		if cached := c.aiSettings().Models(); len(cached) > 0 {
+			applyAIModelOptionsLocked(&state.formFieldsState, cached)
+			models = aiModelsFromOptions(state.definitions[index].Value.Options)
+		}
+	}
+	if len(models) == 0 {
+		c.openPluginAIModelEmptyChoice(index, anchor)
 		return
 	}
 	var selected aiModel
@@ -1189,7 +1933,7 @@ func (a *App) openPluginAIModelChoice(index int, providerChoice bool, anchor wox
 			}
 			choices = append(choices, settingChoice{value: key, label: label})
 		}
-		for _, provider := range a.aiSettings.ProviderCatalog() {
+		for _, provider := range c.aiSettings().ProviderCatalog() {
 			for _, choice := range choices {
 				providerName, _, _ := strings.Cut(choice.value, "\x00")
 				if provider.Name == providerName {
@@ -1210,7 +1954,7 @@ func (a *App) openPluginAIModelChoice(index int, providerChoice bool, anchor wox
 		if len(choices) == 0 && selected.Name != "" {
 			choices = append(choices, settingChoice{value: state.values[definition.Value.Key], label: selected.Name})
 		}
-		for _, provider := range a.aiSettings.ProviderCatalog() {
+		for _, provider := range c.aiSettings().ProviderCatalog() {
 			if provider.Name != selected.Provider {
 				continue
 			}
@@ -1228,27 +1972,70 @@ func (a *App) openPluginAIModelChoice(index int, providerChoice bool, anchor wox
 	if providerChoice {
 		currentValue = selectedProvider
 	}
-	a.generalSettings.SetChoicePicker(&settingChoicePickerState{
+	c.generalSettings().SetChoicePicker(&settingChoicePickerState{
 		item: settingItem{
-			key: "plugin-ai-model:" + definition.Value.Key, title: a.translate(definition.Value.Label), value: currentValue,
+			key: "plugin-ai-model:" + definition.Value.Key, title: c.language.translate(definition.Value.Label), value: currentValue,
 			choices: choices, icons: icons, preserveIconColor: true, filterable: !providerChoice,
 		},
 		anchor: anchor,
 		onChoose: func(choice settingChoice) {
 			if providerChoice {
-				a.setPluginAIModelProvider(index, choice.value)
+				c.setPluginAIModelProvider(index, choice.value)
 			} else {
-				a.setPluginFormChoice(index, choice.value)
+				c.setPluginFormChoice(index, choice.value)
 			}
 		},
 	})
 	state.status = ""
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
 }
 
-func (a *App) setPluginAIModelProvider(index int, providerKey string) {
-	state := a.pluginSettings.Form()
+const pluginAIModelOpenSettingsValue = "open-ai-settings"
+
+// openPluginAIModelEmptyChoice keeps an empty picker usable by offering a jump to AI settings.
+func (c *pluginSettingsController) openPluginAIModelEmptyChoice(index int, anchor woxui.Rect) {
+	state := c.Form()
+	if state == nil || index < 0 || index >= len(state.definitions) {
+		return
+	}
+	if anchor.Width <= 0 || anchor.Height <= 0 {
+		if host := c.settings.host; host != nil {
+			anchor, _ = host.BoundsForKey(woxwidget.Key(fmt.Sprintf("plugin-settings-field-%d-provider", index)))
+		}
+	}
+	syncFormFieldsEditorLocked(&state.formFieldsState)
+	setFormFieldsFocusLocked(&state.formFieldsState, index)
+	c.generalSettings().SetChoicePicker(&settingChoicePickerState{
+		item: settingItem{
+			key:   "plugin-ai-model-empty:" + state.definitions[index].Value.Key,
+			title: c.language.translate("i18n:ui_ai_model_selector_no_models_title"),
+			choices: []settingChoice{{
+				value: pluginAIModelOpenSettingsValue,
+				label: c.language.translate("i18n:ui_ai_model_selector_open_ai_settings"),
+			}},
+		},
+		anchor:   anchor,
+		onChoose: func(settingChoice) { c.openPluginAISettings() },
+	})
+	state.status = c.language.translate("i18n:ui_ai_model_selector_no_models_desc")
+	state.statusError = false
+	if !c.aiSettings().ModelsLoaded() && !c.aiSettings().ModelsLoading() {
+		c.aiSettings().SetModelsLoading(true)
+		util.Go(c.lifecycleCtx, "load AI models for empty plugin picker", c.loadAIModels)
+	}
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
+}
+
+// openPluginAISettings leaves the plugin form so the user can add a provider.
+func (c *pluginSettingsController) openPluginAISettings() {
+	c.generalSettings().SetChoicePicker(nil)
+	c.selectSettingTab("ai")
+}
+
+func (c *pluginSettingsController) setPluginAIModelProvider(index int, providerKey string) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
@@ -1256,15 +2043,15 @@ func (a *App) setPluginAIModelProvider(index int, providerKey string) {
 		if aiModelProviderKey(model) == providerKey {
 			encoded, err := json.Marshal(model)
 			if err == nil {
-				a.setPluginFormChoice(index, string(encoded))
+				c.setPluginFormChoice(index, string(encoded))
 			}
 			return
 		}
 	}
 }
 
-func (a *App) setPluginAIModelName(index int, name string) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) setPluginAIModelName(index int, name string) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) || strings.TrimSpace(name) == "" {
 		return
 	}
@@ -1281,12 +2068,12 @@ func (a *App) setPluginAIModelName(index int, name string) {
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
 	state.values[definition.Value.Key] = string(encoded)
 	state.status = ""
-	a.invalidateSettingsWindow()
-	a.submitPluginSettings()
+	c.settings.invalidateSettingsWindow()
+	c.submitPluginSettings()
 }
 
-func (a *App) finishPluginAIModelEdit(index int, name string) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) finishPluginAIModelEdit(index int, name string) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
@@ -1298,7 +2085,7 @@ func (a *App) finishPluginAIModelEdit(index int, name string) {
 		if aiModelProviderKey(model) == aiModelProviderKey(selected) && model.Name == name {
 			encoded, err := json.Marshal(model)
 			if err == nil {
-				a.setPluginFormChoice(index, string(encoded))
+				c.setPluginFormChoice(index, string(encoded))
 			}
 			return
 		}
@@ -1307,16 +2094,59 @@ func (a *App) finishPluginAIModelEdit(index int, name string) {
 		if aiModelProviderKey(model) == aiModelProviderKey(selected) {
 			encoded, err := json.Marshal(model)
 			if err == nil {
-				a.setPluginFormChoice(index, string(encoded))
+				c.setPluginFormChoice(index, string(encoded))
 			}
 			return
 		}
 	}
 }
 
+// togglePluginMultiChoice adds or removes one option in a comma-separated setting.
+// Selecting an IsSelectAll option stores only that value. Any other choice removes select-all values,
+// so a stored "all" does not keep every option selected after the user picks one.
+func togglePluginMultiChoice(options []formOption, current, value string) string {
+	selectAll := false
+	selectAllValues := map[string]struct{}{}
+	for _, option := range options {
+		if !option.IsSelectAll {
+			continue
+		}
+		selectAllValues[option.Value] = struct{}{}
+		if option.Value == value {
+			selectAll = true
+		}
+	}
+	selected := false
+	values := make([]string, 0)
+	for _, existing := range strings.Split(current, ",") {
+		existing = strings.TrimSpace(existing)
+		if existing == "" {
+			continue
+		}
+		if existing == value {
+			selected = true
+			continue
+		}
+		if selectAll {
+			continue
+		}
+		if _, drop := selectAllValues[existing]; drop {
+			continue
+		}
+		values = append(values, existing)
+	}
+	if selectAll && !selected {
+		return value
+	}
+	if !selected {
+		values = append(values, value)
+	}
+	return strings.Join(values, ",")
+}
+
 // setPluginFormChoice stages one exact dropdown value without depending on option ordering.
-func (a *App) setPluginFormChoice(index int, value string) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) setPluginFormChoice(index int, value string) {
+	state := c.Form()
 	if state == nil || index < 0 || index >= len(state.definitions) {
 		return
 	}
@@ -1331,69 +2161,77 @@ func (a *App) setPluginFormChoice(index int, value string) {
 	if !found {
 		return
 	}
+	if definition.Type == "select" && definition.Value.IsMulti {
+		value = togglePluginMultiChoice(definition.Value.Options, state.values[definition.Value.Key], value)
+		if picker := c.generalSettings().ChoicePicker(); picker != nil && picker.multi {
+			picker.item.value = value
+		}
+	}
 	setFormFieldsFocusLocked(&state.formFieldsState, index)
 	state.values[definition.Value.Key] = value
 	state.status = ""
-	a.updateSettingsTextInput(false)
-	a.invalidateSettingsWindow()
-	a.submitPluginSettings()
+	clearPluginFormFieldError(state, index)
+	c.updateSettingsText(false)
+	c.settings.invalidateSettingsWindow()
+	c.submitPluginSettings()
 }
 
-func (a *App) editPluginFormKey(event woxui.KeyEvent) {
-	state := a.pluginSettings.Form()
+func (c *pluginSettingsController) editPluginFormKey(event woxui.KeyEvent) {
+	state := c.Form()
 	if state != nil && state.active && state.editor != nil && state.focused >= 0 && state.focused < len(state.definitions) {
 		_, changed := handleFormEditorKey(state.editor, state.definitions[state.focused], event)
 		if changed {
 			syncFormFieldsEditorLocked(&state.formFieldsState)
 			state.status = ""
+			clearPluginFormFieldError(state, state.focused)
 		}
 	}
-	a.invalidateSettingsWindow()
+	c.settings.invalidateSettingsWindow()
 }
 
 // onPluginSettingsTextInput commits native IME events only while a plugin textbox owns focus.
-func (a *App) onPluginSettingsTextInput(_ woxui.TextInputEvent) bool {
-	state := a.pluginSettings.Form()
-	active := a.settingsOpen && a.settingTab == "plugins" && state != nil && state.active
+func (c *pluginSettingsController) onPluginSettingsTextInput(_ woxui.TextInputEvent) bool {
+	state := c.Form()
+	active := c.settings.open && c.settings.tab == "plugins" && state != nil && state.active
 	return active
 }
 
-func (a *App) setPluginFormText(index int, value string) {
-	form := a.pluginSettings.Form()
+func (c *pluginSettingsController) setPluginFormText(index int, value string) {
+	form := c.Form()
 	changed := form != nil && setFormFieldsTextLocked(&form.formFieldsState, index, value)
 	if !changed {
 		return
 	}
 	form.status = ""
-	a.invalidateSettingsWindow()
-	// dirPath is a completed folder, like a select: persist immediately so the next
-	// launcher query does not keep using the previous directory.
-	if form.definitions[index].Type == "dirPath" {
-		a.submitPluginSettings()
+	clearPluginFormFieldError(form, index)
+	c.settings.invalidateSettingsWindow()
+	// A picked path is complete, so persist it before the next launcher query.
+	if form.definitions[index].Type == "dirPath" || form.definitions[index].Type == "filePath" {
+		c.submitPluginSettings()
 	}
 }
 
-// pickPluginFormDirectory fills a plugin dirPath setting from the native folder picker.
-func (a *App) pickPluginFormDirectory(index int) {
-	form := a.pluginSettings.Form()
-	if form == nil || index < 0 || index >= len(form.definitions) || form.definitions[index].Type != "dirPath" {
+// pickPluginFormPath fills a plugin path setting from the native picker.
+func (c *pluginSettingsController) pickPluginFormPath(index int) {
+	form := c.Form()
+	if form == nil || index < 0 || index >= len(form.definitions) || (form.definitions[index].Type != "dirPath" && form.definitions[index].Type != "filePath") {
 		return
 	}
-	window := a.settingsNativeWindow()
+	window := c.settings.settingsNativeWindow()
 	if window == nil {
 		return
 	}
-	path, err := window.PickFile(woxui.FileDialogOptions{Directory: true})
-	if a.pluginSettings.Form() != form {
+	path, err := window.PickFile(formPathDialogOptions(form.definitions[index]))
+	if c.Form() != form {
 		return
 	}
 	if err != nil {
 		form.status = err.Error()
-		a.invalidateSettingsWindow()
+		c.settings.invalidateSettingsWindow()
 		return
 	}
 	if path != "" {
-		a.setPluginFormText(index, path)
+		c.setPluginFormText(index, path)
 	}
 }
 
@@ -1416,14 +2254,11 @@ func preparePluginSettingSaveValues(state *pluginSettingsFormState) (map[string]
 		}
 		persisted["TriggerKeywords"] = strings.Join(keywords, ",")
 	}
-	if err := rewriteDictationSaveValues(state.pluginID, state.values, state.initial, persisted); err != nil {
-		return nil, nil, err
-	}
 	return submitted, persisted, nil
 }
 
 // validatePluginTriggerKeywordTableRow prevents installed plugins from claiming the same non-global route.
-func (a *App) validatePluginTriggerKeywordTableRow(state *formTableEditorState) string {
+func (c *pluginSettingsController) validatePluginTriggerKeywordTableRow(state *formTableEditorState) string {
 	if state == nil || state.definition.Value.Key != "TriggerKeywords" || state.rowForm == nil {
 		return ""
 	}
@@ -1434,15 +2269,18 @@ func (a *App) validatePluginTriggerKeywordTableRow(state *formTableEditorState) 
 	}
 	for index, row := range state.rows {
 		if index != state.rowIndex && strings.TrimSpace(fmt.Sprint(row["keyword"])) == keyword {
-			return a.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_plugin")
+			return c.language.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_plugin")
 		}
 	}
-	pluginForm := a.pluginSettings.Form()
+	pluginForm := c.Form()
 	if pluginForm == nil {
 		return ""
 	}
-	for _, plugin := range a.pluginSettings.Plugins() {
+	for _, plugin := range c.Plugins() {
 		if plugin.ID == pluginForm.pluginID {
+			if slices.Contains(plugin.RuntimeTriggerKeywords, keyword) {
+				return c.language.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_plugin")
+			}
 			continue
 		}
 		for _, existing := range plugin.TriggerKeywords {
@@ -1451,7 +2289,7 @@ func (a *App) validatePluginTriggerKeywordTableRow(state *formTableEditorState) 
 				if name == "" {
 					name = plugin.ID
 				}
-				return fmt.Sprintf(a.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_other_plugin"), name)
+				return fmt.Sprintf(c.language.translate("i18n:ui_plugin_trigger_keyword_duplicate_in_other_plugin"), name)
 			}
 		}
 	}
@@ -1459,27 +2297,25 @@ func (a *App) validatePluginTriggerKeywordTableRow(state *formTableEditorState) 
 }
 
 // submitPluginSettings serializes auto-saves while retaining edits made during an in-flight request.
-func (a *App) submitPluginSettings() {
-	state := a.pluginSettings.Form()
-	if state == nil || state.saving || a.pluginSettings.Operation() != "" {
+func (c *pluginSettingsController) submitPluginSettings() {
+	state := c.Form()
+	if state == nil || state.saving || c.Operation() != "" {
 		return
 	}
 	syncFormFieldsEditorLocked(&state.formFieldsState)
-	if validationKey := validateFormFields(state.definitions, state.values); validationKey != "" {
+	if fieldErrors := c.formTables.translateFormTableFieldErrors(validateFormFieldErrors(state.definitions, state.values)); len(fieldErrors) > 0 {
 		pluginID := state.pluginID
-		message := a.translate(validationKey)
-		if form := a.pluginSettings.Form(); form != nil && form.pluginID == pluginID {
-			form.status = message
-			form.statusError = true
+		if form := c.Form(); form != nil && form.pluginID == pluginID {
+			form.fieldErrors = fieldErrors
 		}
-		a.invalidateSettingsWindow()
+		c.settings.invalidateSettingsWindow()
 		return
 	}
 	submittedValues, persistedValues, err := preparePluginSettingSaveValues(state)
 	if err != nil {
-		state.status = "Could not prepare dictation actions: " + err.Error()
+		state.status = "Could not prepare plugin settings: " + err.Error()
 		state.statusError = true
-		a.invalidateSettingsWindow()
+		c.settings.invalidateSettingsWindow()
 		return
 	}
 	if len(persistedValues) == 0 {
@@ -1488,55 +2324,111 @@ func (a *App) submitPluginSettings() {
 	state.saving = true
 	state.status = ""
 	state.statusError = false
+	state.fieldErrors = nil
 	state.revision++
 	pluginID := state.pluginID
-	a.invalidateSettingsWindow()
+	submitted := state
+	c.settings.invalidateSettingsWindow()
 
-	util.Go(a.lifecycleCtx, "save plugin settings", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		saveErr := a.services.UpdatePluginSettings(ctx, a.sessionID, pluginID, persistedValues)
-		_ = a.runOnUI("apply plugin settings save", func() {
-			form := a.pluginSettings.Form()
-			if form != nil && form.pluginID == pluginID {
-				form.saving = false
-				if saveErr != nil {
-					form.status = saveErr.Error()
-					form.statusError = true
-				} else {
-					for key, value := range submittedValues {
-						form.initial[key] = value
-					}
-					form.status = ""
-					form.statusError = false
-				}
+	c.settings.runSave(c.lifecycleCtx, "save plugin settings", func() {
+		ctx := c.lifecycleCtx
+		if !slices.Contains(splitPluginTriggerKeywords(persistedValues["TriggerKeywords"]), "*") {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+		}
+		saveErr := c.services.UpdatePluginSettings(ctx, c.sessionID, pluginID, persistedValues)
+		var saveRevision uint64
+		_ = c.runOnUI("apply plugin settings save", func() {
+			resubmit := c.reconcilePluginSettingSave(submitted, pluginID, submittedValues, persistedValues, saveErr)
+			saveRevision = c.settingSaveRevisions[pluginID]
+			if resubmit {
+				c.submitPluginSettings()
 			}
-			if saveErr == nil {
-				a.applySavedPluginSettingValues(pluginID, persistedValues)
-				if form != nil && form.pluginID == pluginID && pluginFormDirty(form.definitions, form.values, form.initial) {
-					a.submitPluginSettings()
-				}
-			}
-			a.invalidateSettingsWindow()
+			c.settings.invalidateSettingsWindow()
 		})
 		if saveErr != nil {
-			log.Printf("save plugin settings: %v", saveErr)
+			util.GetLogger().Warn(c.lifecycleCtx, "save plugin settings failed: "+diagnostic.ErrorKind(saveErr))
 			return
 		}
 		// Dynamic settings may depend on any saved value, so always resolve them again.
-		a.refreshPluginFormDefinitions(pluginID)
+		c.refreshPluginFormDefinitions(pluginID, saveRevision)
 	})
 }
 
+// reconcilePluginSettingSave applies one finished save to the form that started it.
+// Switching plugins replaces that form before UpdatePluginSettings returns. The
+// callback used to match only the plugin id, write the saved value into the new
+// form's initial, and resubmit. A fast switch-back had rebuilt that form from the
+// stale empty value, so the resubmit failed not_empty and the refresh then refused
+// to replace the now-dirty form. Edits on the original form are submitted again.
+// A later form is left alone when it already has edits; a clean one is rebuilt
+// from the catalog so the saved value shows up. It returns true when the original
+// form still has unsaved edits.
+func (c *pluginSettingsController) reconcilePluginSettingSave(submitted *pluginSettingsFormState, pluginID string, submittedValues, persistedValues map[string]string, saveErr error) bool {
+	form := c.Form()
+	sameForm := form != nil && form == submitted
+	if sameForm {
+		form.saving = false
+		if saveErr != nil {
+			var fieldErr *contract.PluginSettingUpdateError
+			if errors.As(saveErr, &fieldErr) {
+				if value, ok := submittedValues[fieldErr.Key]; ok {
+					if value != form.values[fieldErr.Key] {
+						return true
+					}
+					form.fieldErrors = map[string]string{fieldErr.Key: fieldErr.Err.Error()}
+					return false
+				}
+			}
+			form.status, form.statusError = saveErr.Error(), true
+		} else {
+			for key, value := range submittedValues {
+				form.initial[key] = value
+			}
+			form.status = ""
+			form.statusError = false
+		}
+	}
+	if saveErr != nil {
+		return false
+	}
+	c.settingSaveRevisions[pluginID]++
+	c.applySavedPluginSettingValues(pluginID, persistedValues)
+	if sameForm {
+		return pluginFormDirty(form.definitions, form.values, form.initial)
+	}
+	if form == nil || form.pluginID != pluginID || pluginFormDirty(form.definitions, form.values, form.initial) {
+		return false
+	}
+	plugins := c.Plugins()
+	selected := c.Selected()
+	if selected < 0 || selected >= len(plugins) || plugins[selected].ID != pluginID {
+		return false
+	}
+	c.setPluginSelectionLocked(selected)
+	return false
+}
+
 // refreshPluginFormDefinitions reloads one installed plugin's setting definitions without flashing the catalog.
-func (a *App) refreshPluginFormDefinitions(pluginID string) {
-	plugins, err := loadPluginSettingsPlugins(a.lifecycleCtx, a.services, a.sessionID, false)
+func (c *pluginSettingsController) refreshPluginFormDefinitions(pluginID string, saveRevision uint64) {
+	plugins, err := loadPluginSettingsPlugins(c.lifecycleCtx, c.services, c.sessionID, false)
 	if err != nil {
-		log.Printf("refresh plugin form definitions: %v", err)
+		util.GetLogger().Warn(c.lifecycleCtx, "refresh plugin form definitions failed: "+diagnostic.ErrorKind(err))
 		return
 	}
-	_ = a.runOnUI("refresh plugin form definitions", func() {
-		current := a.pluginSettings.Plugins()
+	requestModels := false
+	requestProviders := false
+	_ = c.runOnUI("refresh plugin form definitions", func() {
+		// Catalog reads include setting values as well as dynamic definitions. A
+		// slower earlier read must not overwrite values committed by a later save.
+		if saveRevision != c.settingSaveRevisions[pluginID] {
+			return
+		}
+		current := c.Plugins()
+		if c.PluginsStore() {
+			current = c.installedCatalog.plugins
+		}
 		for index := range current {
 			if current[index].ID != pluginID {
 				continue
@@ -1545,25 +2437,59 @@ func (a *App) refreshPluginFormDefinitions(pluginID string) {
 				if updated.ID != pluginID {
 					continue
 				}
-				current[index].SettingDefinitions = updated.SettingDefinitions
+				if updated.Process == nil || !updated.HasDynamicSettings {
+					current[index].SettingDefinitions = updated.SettingDefinitions
+				} else {
+					// A catalog row omits dynamic keys. Keep the resolved definitions and
+					// their values together until the selected plugin returns fresh detail.
+					if updated.Setting.Settings == nil {
+						updated.Setting.Settings = make(map[string]string)
+					}
+					for _, def := range current[index].SettingDefinitions {
+						key := def.Value.Key
+						if _, present := updated.Setting.Settings[key]; !present {
+							if value, ok := current[index].Setting.Settings[key]; ok {
+								updated.Setting.Settings[key] = value
+							}
+						}
+					}
+				}
+				current[index].HasDynamicSettings = updated.HasDynamicSettings
+				current[index].Process = updated.Process
+				current[index].TriggerKeywords = updated.TriggerKeywords
+				current[index].RuntimeTriggerKeywords = updated.RuntimeTriggerKeywords
+				current[index].TriggerKeywordMetadata = updated.TriggerKeywordMetadata
+				current[index].Commands = updated.Commands
+				if c.resolvingDynamic == pluginID {
+					c.dynamicRevision++
+					c.resolvingDynamic = ""
+				}
 				current[index].Setting = updated.Setting
 				break
 			}
-			a.pluginSettings.SetPlugins(current)
-			a.pluginSettings.cachePlugins(false, current)
-			a.settingsSearch.SetPlugins(current)
-			if form := a.pluginSettings.Form(); form != nil && form.pluginID == pluginID {
-				a.setPluginSelectionLocked(a.pluginSettings.Selected())
+			if !c.PluginsStore() {
+				c.SetPlugins(current)
+			}
+			c.cachePlugins(false, current)
+			c.settingsSearch().SetPlugins(current)
+			if form := c.Form(); !c.PluginsStore() && form != nil && form.pluginID == pluginID {
+				c.setPluginSelectionLocked(c.Selected())
+				requestModels, requestProviders = c.queuePluginFormAIModelsLocked()
 			}
 			break
 		}
-		a.invalidateSettingsWindow()
+		c.settings.invalidateSettingsWindow()
 	})
+	c.startPluginFormAIModelLoads(requestModels, requestProviders)
 }
 
 // applySavedPluginSettingValues keeps the local catalog consistent until its next normal refresh.
-func (a *App) applySavedPluginSettingValues(pluginID string, values map[string]string) {
-	plugins := a.pluginSettings.Plugins()
+func (c *pluginSettingsController) applySavedPluginSettingValues(pluginID string, values map[string]string) {
+	plugins := c.Plugins()
+	if c.PluginsStore() {
+		plugins = c.installedCatalog.plugins
+	}
+	updated := false
 	for index := range plugins {
 		if plugins[index].ID != pluginID {
 			continue
@@ -1575,16 +2501,24 @@ func (a *App) applySavedPluginSettingValues(pluginID string, values map[string]s
 			if key == "TriggerKeywords" {
 				keywords := splitPluginTriggerKeywords(value)
 				plugins[index].Setting.TriggerKeywords = keywords
-				plugins[index].TriggerKeywords = append([]string(nil), keywords...)
+				plugins[index].TriggerKeywords = mergePluginTriggerKeywords(keywords, plugins[index].RuntimeTriggerKeywords)
 				continue
 			}
 			plugins[index].Setting.Settings[key] = value
 		}
+		updated = true
 		break
 	}
-	a.pluginSettings.SetPlugins(plugins)
-	a.pluginSettings.cachePlugins(a.pluginSettings.PluginsStore(), plugins)
-	a.settingsSearch.SetPlugins(plugins)
+	// A save that finishes after ReleaseWindowMemory has cleared the catalog must not
+	// mark an empty installed catalog as loaded.
+	if !updated {
+		return
+	}
+	if !c.PluginsStore() {
+		c.SetPlugins(plugins)
+	}
+	c.cachePlugins(false, plugins)
+	c.settingsSearch().SetPlugins(plugins)
 }
 
 // splitPluginTriggerKeywords normalizes the comma-separated core representation.
@@ -1597,4 +2531,161 @@ func splitPluginTriggerKeywords(value string) []string {
 		}
 	}
 	return keywords
+}
+
+// resolveSelectedDynamicFields runs plugin callbacks off the UI thread and discards stale selections.
+func (c *pluginSettingsController) resolveSelectedDynamicFields(p pluginSettingsPlugin) {
+	if c.resolvingDynamic != p.ID {
+		c.dynamicRevision++
+		c.resolvingDynamic = ""
+	}
+	if c.PluginsStore() || p.IsDisable || p.Process == nil || !p.HasDynamicSettings || c.resolvingDynamic == p.ID || pluginSuspendedOffline(p) {
+		return
+	}
+	resolver, ok := c.services.(contract.PluginProcessSettingsServices)
+	if !ok {
+		return
+	}
+	c.resolvingDynamic = p.ID
+	rev := c.dynamicRevision
+	util.Go(c.lifecycleCtx, "resolve selected plugin settings", func() {
+		item, err := resolver.PluginSettingsDetail(c.lifecycleCtx, c.sessionID, p.ID)
+		var resolved []pluginSettingsPlugin
+		if err == nil {
+			resolved, err = pluginSettingsPluginsFromContract([]contract.PluginCatalogItem{item})
+		}
+		_ = c.runOnUI("apply dynamic plugin settings", func() {
+			if rev != c.dynamicRevision {
+				return
+			}
+			c.resolvingDynamic = ""
+			index := c.Selected()
+			if c.PluginsStore() || index < 0 || index >= len(c.plugins) || c.plugins[index].ID != p.ID {
+				return
+			}
+			if err != nil {
+				c.SetOperationError(err.Error())
+			} else {
+				detail := resolved[0]
+				detail.HasDynamicSettings = false
+				c.plugins[index] = detail
+				c.cachePlugins(false, c.plugins)
+				c.settingsSearch().SetPlugins(c.plugins)
+				c.setPluginSelectionLocked(index)
+			}
+			c.settings.invalidateSettingsWindow()
+		})
+	})
+}
+
+// refreshInstalledRuntimeState updates runtime-owned trigger keywords, commands, and clean
+// settings in place without rebuilding dirty forms or discarding unsaved user edits.
+func (c *pluginSettingsController) refreshInstalledRuntimeState() {
+	if c == nil || c.services == nil {
+		return
+	}
+	if !c.installedCatalog.loaded && len(c.installedCatalog.plugins) == 0 && (c.PluginsStore() || len(c.plugins) == 0) {
+		return
+	}
+	revision := c.memoryRevision
+	saveRevisions := maps.Clone(c.settingSaveRevisions)
+	util.Go(c.lifecycleCtx, "refresh installed plugin runtime state", func() {
+		plugins, err := loadPluginSettingsPlugins(c.lifecycleCtx, c.services, c.sessionID, false)
+		if err != nil {
+			util.GetLogger().Warn(c.lifecycleCtx, "refresh installed plugin runtime state failed: "+diagnostic.ErrorKind(err))
+			return
+		}
+		_ = c.runOnUI("apply installed plugin runtime state", func() {
+			if revision != c.memoryRevision {
+				return
+			}
+			c.applyInstalledRuntimeStateWithRevisionsLocked(plugins, saveRevisions)
+			c.settings.invalidateSettingsWindow()
+		})
+	})
+}
+
+func (c *pluginSettingsController) applyInstalledRuntimeStateLocked(updatedPlugins []pluginSettingsPlugin) {
+	c.applyInstalledRuntimeStateWithRevisionsLocked(updatedPlugins, nil)
+}
+
+func (c *pluginSettingsController) applyInstalledRuntimeStateWithRevisionsLocked(updatedPlugins []pluginSettingsPlugin, saveRevisions map[string]uint64) {
+	activeInstalled := !c.PluginsStore() && len(c.Plugins()) > 0
+	current := c.installedCatalog.plugins
+	if activeInstalled {
+		current = c.Plugins()
+	}
+	if len(current) == 0 && !c.installedCatalog.loaded {
+		return
+	}
+	existingByID := make(map[string]pluginSettingsPlugin, len(current))
+	for _, existing := range current {
+		existingByID[existing.ID] = existing
+	}
+	selectedSettingsChanged := false
+	selectedRoutesChanged := false
+	merged := make([]pluginSettingsPlugin, 0, len(updatedPlugins))
+	for _, updated := range updatedPlugins {
+		if existing, ok := existingByID[updated.ID]; ok {
+			if activeInstalled && c.Form() != nil && c.Form().pluginID == existing.ID {
+				selectedRoutesChanged = !slices.Equal(existing.TriggerKeywords, updated.TriggerKeywords) || !slices.Equal(existing.Commands, updated.Commands)
+			}
+			existing.Runtime = updated.Runtime
+			existing.source = updated.source
+			existing.TriggerKeywords = updated.TriggerKeywords
+			existing.RuntimeTriggerKeywords = updated.RuntimeTriggerKeywords
+			existing.TriggerKeywordMetadata = updated.TriggerKeywordMetadata
+			existing.Commands = updated.Commands
+			existing.GrantedNetworkHosts = updated.GrantedNetworkHosts
+			existing.GrantedFilesystemPaths = updated.GrantedFilesystemPaths
+			existing.GrantedFilesystemWritePaths = updated.GrantedFilesystemWritePaths
+			existing.AuthorizedDirectories = updated.AuthorizedDirectories
+			existing.Process = updated.Process
+			revisionCurrent := saveRevisions == nil || saveRevisions[updated.ID] == c.settingSaveRevisions[updated.ID]
+			if revisionCurrent {
+				changed := false
+				if len(updated.Setting.Settings) > 0 {
+					nextSettings := maps.Clone(existing.Setting.Settings)
+					if nextSettings == nil {
+						nextSettings = make(map[string]string, len(updated.Setting.Settings))
+					}
+					for key, value := range updated.Setting.Settings {
+						if prev, exists := nextSettings[key]; !exists || prev != value {
+							nextSettings[key] = value
+							changed = true
+						}
+					}
+					if changed {
+						existing.Setting.Settings = nextSettings
+					}
+				}
+				if len(updated.Setting.TriggerKeywords) > 0 && !slices.Equal(existing.Setting.TriggerKeywords, updated.Setting.TriggerKeywords) {
+					existing.Setting.TriggerKeywords = slices.Clone(updated.Setting.TriggerKeywords)
+					changed = true
+				}
+				if changed && activeInstalled && c.Form() != nil && c.Form().pluginID == existing.ID {
+					selectedSettingsChanged = true
+				}
+			}
+			merged = append(merged, existing)
+			continue
+		}
+		merged = append(merged, updated)
+	}
+	if activeInstalled {
+		c.SetPlugins(merged)
+		if len(merged) == 0 {
+			c.SetSelected(-1)
+			c.SetForm(nil)
+		} else if c.Selected() >= len(merged) {
+			c.SetSelected(len(merged) - 1)
+		}
+	}
+	c.cachePlugins(false, merged)
+	c.settingsSearch().SetPlugins(merged)
+	if selectedSettingsChanged && c.Selected() >= 0 && c.Selected() < len(merged) && c.Form() != nil && c.Form().pluginID == merged[c.Selected()].ID {
+		c.setPluginSelectionLocked(c.Selected())
+	} else if selectedRoutesChanged {
+		c.loadPluginHotkeys()
+	}
 }

@@ -4,10 +4,8 @@ package perf
 
 import (
 	"context"
-	"encoding/json"
 	"math"
-	"os"
-	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +14,7 @@ import (
 
 	"wox/test/automationdriver"
 	"wox/test/smoke"
+	"wox/test/smokeperf"
 	woxwidget "wox/ui/widget"
 )
 
@@ -25,15 +24,13 @@ const (
 	// Product target for hotkey-to-visible / activation latency. This is the
 	// "press the shortcut and it is already there" SLA, not the smoke gate.
 	showToVisibleTargetP95 = 120 * time.Millisecond
-	// Order-of-magnitude guard so a stalled show path fails CI without treating
-	// a loaded runner as a 120ms regression detector.
-	showToVisibleBudgetP95 = 300 * time.Millisecond
 )
 
 // Test007ShowToVisibleLatency measures in-process activation latency after a hidden launcher is shown.
 // Flow: hide the primary launcher -> show through the product window path -> wait for the query input and a presented frame.
-// Evidence: twenty steady hide/show cycles report p50/p95/max, and p95 stays under the catastrophic 500ms smoke gate.
+// Evidence: twenty steady hide/show cycles report p50/p95/max against the local or CI smoke ceiling.
 func Test007ShowToVisibleLatency(t *testing.T) {
+	requireNativePerf(t)
 	smoke.Case(t, func(ctx context.Context, client *automationdriver.Client) {
 		samples := make([]time.Duration, 0, showToVisibleWarmupSamples+showToVisibleSampleCount)
 		for range showToVisibleWarmupSamples + showToVisibleSampleCount {
@@ -55,8 +52,8 @@ func Test007ShowToVisibleLatency(t *testing.T) {
 			p95 <= showToVisibleTargetP95,
 			formatDurationMillis(steady),
 		)
-		if p95 > showToVisibleBudgetP95 {
-			t.Fatalf("show-to-visible p95 %.1fms exceeded %dms smoke budget", durationMilliseconds(p95), showToVisibleBudgetP95.Milliseconds())
+		if budget := latencyBudget(smokeperf.ScenarioShow, runtime.GOOS); p95 > budget {
+			t.Fatalf("show-to-visible p95 %.1fms exceeded %dms smoke budget", durationMilliseconds(p95), budget.Milliseconds())
 		}
 	})
 }
@@ -78,7 +75,6 @@ func measureShowToVisible(t *testing.T, ctx context.Context, client *automationd
 	}); err != nil {
 		t.Fatalf("wait for query input: %v", err)
 	}
-	elapsed := time.Since(started)
 	state, err := client.WindowState(ctx, "primary")
 	if err != nil {
 		t.Fatalf("read launcher state after show: %v", err)
@@ -86,14 +82,24 @@ func measureShowToVisible(t *testing.T, ctx context.Context, client *automationd
 	if !state.Visible {
 		t.Fatalf("launcher was not visible after show; last state: %+v", state)
 	}
-	metrics, err := client.FrameMetrics(ctx)
-	if err != nil {
-		t.Fatalf("read frame metrics after show: %v", err)
+	waitCtx, cancel := context.WithTimeout(ctx, automationdriver.ActionTimeout)
+	defer cancel()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		metrics, metricsErr := client.FrameMetrics(waitCtx)
+		if metricsErr != nil {
+			t.Fatalf("read frame metrics after show: %v", metricsErr)
+		}
+		if metrics.PresentedFrameCount > 0 {
+			return time.Since(started)
+		}
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("wait for presented show frame: %v (last metrics: %+v)", waitCtx.Err(), metrics)
+		case <-ticker.C:
+		}
 	}
-	if metrics.PresentedFrameCount < 1 {
-		t.Fatalf("show produced no presented frame: %+v", metrics)
-	}
-	return elapsed
 }
 
 // hideLauncher dismisses the primary launcher and waits until it is no longer visible.
@@ -139,21 +145,10 @@ func formatMillis(value float64) string {
 
 func writeShowToVisibleArtifact(t *testing.T, all, steady []time.Duration, p50, p95, maxLatency time.Duration) {
 	t.Helper()
-	path := strings.TrimSpace(os.Getenv(perfArtifactEnvironment))
-	if dir := strings.TrimSpace(os.Getenv(perfArtifactDirEnvironment)); dir != "" {
-		path = filepath.Join(dir, strings.ReplaceAll(t.Name(), "/", "_")+".json")
-	}
-	if path == "" {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil && !os.IsExist(err) {
-		t.Fatalf("create show-to-visible artifact directory: %v", err)
-	}
-	payload, err := json.MarshalIndent(map[string]any{
-		"case":              t.Name(),
-		"metric":            "show_to_visible",
+	artifact := map[string]any{
+		"case": t.Name(), "scenario": smokeperf.ScenarioShow, "os": runtime.GOOS, "metric": smokeperf.LatencyMetricShow,
 		"target_p95_ms":     durationMilliseconds(showToVisibleTargetP95),
-		"budget_p95_ms":     durationMilliseconds(showToVisibleBudgetP95),
+		"budget_p95_ms":     durationMilliseconds(latencyBudget(smokeperf.ScenarioShow, runtime.GOOS)),
 		"warmup_samples":    showToVisibleWarmupSamples,
 		"steady_samples":    len(steady),
 		"p50_ms":            durationMilliseconds(p50),
@@ -162,13 +157,8 @@ func writeShowToVisibleArtifact(t *testing.T, all, steady []time.Duration, p50, 
 		"target_met":        p95 <= showToVisibleTargetP95,
 		"all_samples_ms":    durationMillisList(all),
 		"steady_samples_ms": durationMillisList(steady),
-	}, "", "  ")
-	if err != nil {
-		t.Fatalf("encode show-to-visible artifact: %v", err)
 	}
-	if err := os.WriteFile(path, payload, 0o644); err != nil {
-		t.Fatalf("write show-to-visible artifact: %v", err)
-	}
+	writePerfJSON(t, smokeperf.ScenarioShow, artifact)
 }
 
 func durationMillisList(samples []time.Duration) []float64 {

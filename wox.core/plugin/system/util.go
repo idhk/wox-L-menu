@@ -7,80 +7,26 @@ import (
 	"encoding/base64"
 	"fmt"
 	"image/png"
-	"io"
 	"net/url"
 	"os"
 	"path"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
+	"wox/network"
 	"wox/plugin"
 	"wox/util"
-	"wox/util/clipboard"
 	"wox/util/imagecache"
-	"wox/util/keyboard"
+	"wox/util/websiteicon"
 	"wox/util/window"
-
-	"github.com/disintegration/imaging"
-	"github.com/mat/besticon/besticon"
 )
 
 var windowIconCache = util.NewHashMap[string, common.WoxImage]()
 
-func getWebsiteIconWithCache(ctx context.Context, websiteUrl string) (common.WoxImage, error) {
-	parseUrl, err := url.Parse(websiteUrl)
-	if err != nil {
-		return webSearchIcon, fmt.Errorf("failed to parse url for %s: %s", websiteUrl, err.Error())
-	}
-	hostUrl := parseUrl.Scheme + "://" + parseUrl.Host
-
-	// check if existed in cache
-	iconPathMd5 := fmt.Sprintf("%x", md5.Sum([]byte(hostUrl)))
-	iconCachePath := path.Join(util.GetLocation().GetImageCacheDirectory(), fmt.Sprintf("website_icon_%s.png", iconPathMd5))
-	if info, statErr := os.Stat(iconCachePath); statErr == nil {
-		imagecache.Touch(ctx, iconCachePath, info)
-		return common.WoxImage{
-			ImageType: common.WoxImageTypeAbsolutePath,
-			ImageData: iconCachePath,
-		}, nil
-	}
-
-	// 1) Try Google favicon service first (usually returns PNG)
-	domain := parseUrl.Hostname()
-	googleFaviconUrl := fmt.Sprintf("https://www.google.com/s2/favicons?sz=96&domain_url=%s", url.QueryEscape(domain))
-	if downloadErr := util.HttpDownload(ctx, googleFaviconUrl, iconCachePath); downloadErr == nil {
-		return common.NewWoxImageAbsolutePath(iconCachePath), nil
-	}
-
-	// 2) Fallback to besticon crawler
-	option := besticon.WithLogger(besticon.NewDefaultLogger(io.Discard))
-	iconFinder := besticon.New(option).NewIconFinder()
-	icons, fetchErr := iconFinder.FetchIcons(hostUrl)
-	if fetchErr != nil {
-		return webSearchIcon, fmt.Errorf("failed to fetch icons for %s: %s", hostUrl, fetchErr.Error())
-	}
-
-	if len(icons) == 0 {
-		return webSearchIcon, fmt.Errorf("no icons found for %s", hostUrl)
-	}
-
-	image, imageEr := icons[0].Image()
-	if imageEr != nil {
-		return webSearchIcon, fmt.Errorf("failed to get image for %s: %s", hostUrl, imageEr.Error())
-	}
-
-	woxImage, woxImageErr := common.NewWoxImage(*image)
-	if woxImageErr != nil {
-		return webSearchIcon, fmt.Errorf("failed to convert image for %s: %s", hostUrl, woxImageErr.Error())
-	}
-
-	// save to cache
-	saveErr := imaging.Save(*image, iconCachePath)
-	if saveErr != nil {
-		return woxImage, fmt.Errorf("failed to save image for %s: %s", hostUrl, saveErr.Error())
-	}
-
-	return woxImage, nil
+// GetWebsiteIconWithCache fetches a favicon or reuses the shared on-disk cache.
+func GetWebsiteIconWithCache(ctx context.Context, websiteUrl string) (common.WoxImage, error) {
+	return websiteicon.Fetch(ctx, websiteUrl)
 }
 
 // GetWebsiteIconFromCacheOnly checks if favicon exists in local cache without any network.
@@ -105,6 +51,9 @@ func GetWebsiteIconFromCacheOnly(ctx context.Context, websiteUrl string) (common
 // - Skips if cache already exists
 // - Uses short timeout per request
 func PrefetchWebsiteIcons(ctx context.Context, urls []string) {
+	if network.IsOffline() {
+		return
+	}
 	// build unique hostnames
 	domainSet := map[string]struct{}{}
 	for _, raw := range urls {
@@ -138,6 +87,9 @@ func PrefetchWebsiteIcons(ctx context.Context, urls []string) {
 					continue
 				}
 
+				if network.IsOffline() {
+					return
+				}
 				googleFaviconUrl := fmt.Sprintf("https://www.google.com/s2/favicons?sz=96&domain_url=%s", url.QueryEscape(domain))
 				// ensure https cache
 				if os.IsNotExist(httpsErr) {
@@ -189,67 +141,46 @@ func GetActiveWindowIcon(ctx context.Context) (common.WoxImage, error) {
 	return woxIcon, nil
 }
 
-func GetPasteToActiveWindowAction(ctx context.Context, api plugin.API, windowName string, windowPid int, windowIcon common.WoxImage, actionCallback func(context.Context) error) (plugin.QueryResultAction, error) {
+// GetPasteToActiveWindowAction uses the query's foreground window to label the action.
+func GetPasteToActiveWindowAction(ctx context.Context, api plugin.API, target plugin.QueryEnv, prepareClipboard func(context.Context) error) (plugin.QueryResultAction, error) {
+	option := plugin.PasteOption{}.WithClipboardPreparation(prepareClipboard)
+	return GetPasteToActiveWindowActionWithOptions(ctx, api, target, option, nil)
+}
+
+// GetPasteToActiveWindowActionWithOptions runs onSuccess only after focus and shortcut delivery succeed.
+func GetPasteToActiveWindowActionWithOptions(ctx context.Context, api plugin.API, target plugin.QueryEnv, option plugin.PasteOption, onSuccess func(context.Context)) (plugin.QueryResultAction, error) {
+	windowName, windowPid := target.ActiveWindowTitle, target.ActiveWindowPid
 	if windowName == "" {
+		windowName = window.GetWindowNameByPid(windowPid)
+	}
+	if windowName == "" && target.ActiveWindowId == "" && windowPid <= 0 {
 		return plugin.QueryResultAction{}, fmt.Errorf("no active window")
 	}
 
+	actionName := i18n.GetI18nManager().TranslateWox(ctx, "plugin_ai_command_paste")
+	if windowName != "" {
+		actionName = fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_paste_to_window"), window.CompactTitle(windowName, window.ActionTitleMaxRunes))
+	}
+
 	action := plugin.QueryResultAction{
-		Name:      fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_paste_to_window"), windowName),
-		IsDefault: true,
-		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-			if actionCallback != nil {
-				if err := actionCallback(ctx); err != nil {
-					api.Log(ctx, plugin.LogLevelError, err.Error())
-					api.Notify(ctx, err.Error())
-					return
-				}
+		Name:                   actionName,
+		Icon:                   icons.Get(icons.ActionPaste),
+		IsDefault:              true,
+		PreventHideAfterAction: true,
+		Action: func(ctx context.Context, _ plugin.ActionContext) {
+			if result := api.Paste(ctx, option); !result.Success {
+				api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: result.ErrMsg})
+				return
 			}
-			util.Go(ctx, "paste to active window", func() {
-				if err := pasteToActiveWindow(ctx, api, windowPid); err != nil {
-					api.Log(ctx, plugin.LogLevelError, err.Error())
-					api.Notify(ctx, err.Error())
-				}
-			})
+			if onSuccess != nil {
+				onSuccess(ctx)
+			}
 		},
 	}
 
-	if !windowIcon.IsEmpty() {
-		action.Icon = windowIcon
+	if !target.ActiveWindowIcon.IsEmpty() {
+		action.TailIcon = target.ActiveWindowIcon
 	}
 
 	return action, nil
-}
-
-func pasteTextToActiveWindow(ctx context.Context, api plugin.API, windowName string, windowPid int, text string) error {
-	if windowName == "" && windowPid <= 0 {
-		return fmt.Errorf("no active window")
-	}
-	if text == "" {
-		return fmt.Errorf("paste text is empty")
-	}
-	if err := clipboard.WriteText(text); err != nil {
-		return fmt.Errorf("write ai command answer to clipboard failed: %w", err)
-	}
-	return pasteToActiveWindow(ctx, api, windowPid)
-}
-
-func pasteToActiveWindow(ctx context.Context, api plugin.API, windowPid int) error {
-	// Shared paste helper: AI command Run And Paste needs the same activation
-	// delay as the existing paste action, but it must prepare clipboard content
-	// only after the model has produced a final answer.
-	if windowPid > 0 {
-		if !window.ActivateWindowByPid(windowPid) {
-			api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("activate window failed, pid=%d", windowPid))
-		}
-		time.Sleep(time.Millisecond * 150)
-	} else {
-		time.Sleep(time.Millisecond * 150)
-	}
-	if err := keyboard.SimulatePaste(); err != nil {
-		return fmt.Errorf("simulate paste clipboard failed, err=%s", err.Error())
-	}
-
-	api.Log(ctx, plugin.LogLevelInfo, "simulate paste clipboard success")
-	return nil
 }

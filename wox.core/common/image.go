@@ -22,20 +22,22 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"wox/network"
 	"wox/util"
 	"wox/util/fileicon"
+	_ "wox/util/ico"
 	"wox/util/imagecache"
-	woxsvg "wox/util/svg"
 	"wox/util/timetracking"
 
 	"github.com/disintegration/imaging"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 )
 
 type WoxImageType = string
 
 var NOT_PNG_ERR = errors.New("image is not png")
-
-var serverPort int
 
 var pngEncoderBufferPool = sync.Pool{
 	New: func() any {
@@ -90,6 +92,9 @@ func (p *pngBufferPool) Put(b *png.EncoderBuffer) {
 }
 
 func savePngFast(img image.Image, filename string) error {
+	if err := os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
+		return err
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -122,12 +127,17 @@ const (
 	WoxImageTypeUrl          = "url"
 	WoxImageTypeTheme        = "theme"
 	WoxImageTypeFileIcon     = "fileicon" // system associated file icon for given file absolute path
+	// Core-only lazy source, resolved before reaching a renderer or plugin SDK.
+	WoxImageTypeFileTypeIcon = "filetypeicon"
 	WoxImageTypeLazyLoad     = "lazyloadimage"
 )
 
 type WoxImage struct {
 	ImageType WoxImageType
 	ImageData string
+	// TemplateColor is presentation-only. Keep disk thumbnails and lazy
+	// source identities shared between differently tinted instances.
+	TemplateColor string `json:"-"`
 }
 
 // WoxLazyLoadImagePayload is an internal payload created by core after a plugin
@@ -137,27 +147,37 @@ type WoxImage struct {
 type WoxLazyLoadImagePayload struct {
 	Token       string    `json:"token,omitempty"`
 	CacheKey    string    `json:"cacheKey,omitempty"`
+	QueryID     string    `json:"queryId,omitempty"`
 	Placeholder WoxImage  `json:"placeholder"`
 	TargetSize  int       `json:"targetSize"`
 	Source      *WoxImage `json:"source,omitempty"`
+	CacheScope  string    `json:"cacheScope,omitempty"`
 }
 
-func (w *WoxImage) String() string {
+func (w WoxImage) String() string {
 	return fmt.Sprintf("%s:%s", w.ImageType, w.ImageData)
 }
 
-func (w *WoxImage) IsEmpty() bool {
+// IsDeviceLocal identifies filesystem references and process-local lazy image tokens
+// without probing paths that might trigger an automount on another device.
+func (w WoxImage) IsDeviceLocal() bool {
+	return w.ImageType == WoxImageTypeAbsolutePath || w.ImageType == WoxImageTypeFileIcon || w.ImageType == WoxImageTypeLazyLoad
+}
+
+func (w WoxImage) IsEmpty() bool {
 	return w.ImageData == ""
 }
 
 func (w *WoxImage) ToPng() (image.Image, error) {
+	if w.IsSVG() {
+		return w.ToImage()
+	}
 	if w.ImageType == WoxImageTypeBase64 {
 		if !strings.HasPrefix(w.ImageData, "data:image/png;") {
 			return nil, NOT_PNG_ERR
 		}
 
-		data := strings.Split(w.ImageData, ",")[1]
-		decodedData, base64DecodeErr := base64.StdEncoding.DecodeString(data)
+		decodedData, base64DecodeErr := w.base64ImageBytes()
 		if base64DecodeErr != nil {
 			return nil, base64DecodeErr
 		}
@@ -167,10 +187,6 @@ func (w *WoxImage) ToPng() (image.Image, error) {
 	}
 
 	if w.ImageType == WoxImageTypeAbsolutePath {
-		if isSvgFilePath(w.ImageData) {
-			return w.ToImage()
-		}
-
 		if !strings.EqualFold(filepath.Ext(w.ImageData), ".png") {
 			return nil, NOT_PNG_ERR
 		}
@@ -183,67 +199,76 @@ func (w *WoxImage) ToPng() (image.Image, error) {
 		return png.Decode(imgReader)
 	}
 
-	if w.ImageType == WoxImageTypeSvg {
-		img, imgErr := w.ToImage()
-		if imgErr != nil {
-			return nil, imgErr
-		}
-		return img, nil
-	}
-
 	return nil, NOT_PNG_ERR
 }
 
-func (w *WoxImage) ToImage() (image.Image, error) {
+func (w WoxImage) ToImage() (image.Image, error) {
 	return w.ToImageWithContext(util.NewTraceContext())
 }
 
-// ToImageWithContext converts an image while allowing remote fetch callers to apply cancellation or timeout.
-func (w *WoxImage) ToImageWithContext(ctx context.Context) (image.Image, error) {
-	return w.toImage(ctx, true)
+// WoxImageRenderOptions controls local-only conversion and explicit SVG theme paints.
+// The zero value allows remote fetches and uses black for the Wox icon color.
+type WoxImageRenderOptions struct {
+	LocalOnly bool
+	Dark      bool
+	// SVG target in physical pixels. A missing axis follows the aspect ratio.
+	// With neither axis supplied, bitmap exports use the intrinsic viewport.
+	PixelWidth, PixelHeight int
 }
 
-func (w *WoxImage) ToImageWithoutRemoteFetch() (image.Image, error) {
+// ToImageWithContext converts an image while allowing remote fetch callers to apply cancellation or timeout.
+func (w WoxImage) ToImageWithContext(ctx context.Context) (image.Image, error) {
+	return w.ToImageWithOptions(ctx, WoxImageRenderOptions{})
+}
+
+func (w WoxImage) ToImageWithoutRemoteFetch() (image.Image, error) {
 	// Some user-visible flows, such as screenshot success notifications, only need a best-effort icon.
 	// The previous implementation always routed emoji icons through Twemoji download on cache miss, which
 	// blocked those flows on network latency. Callers that need predictable completion can use this local-only path.
-	return w.toImage(util.NewTraceContext(), false)
+	return w.ToImageWithOptions(util.NewTraceContext(), WoxImageRenderOptions{LocalOnly: true})
 }
 
-func (w *WoxImage) toImage(ctx context.Context, allowRemoteFetch bool) (image.Image, error) {
+// ToImageWithOptions resolves Wox SVG paints without changing authored colors or currentColor.
+func (w WoxImage) ToImageWithOptions(ctx context.Context, options WoxImageRenderOptions) (image.Image, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	if w.ImageType == WoxImageTypeAbsolutePath {
-		if isSvgFilePath(w.ImageData) {
-			svgData, err := os.ReadFile(w.ImageData)
-			if err != nil {
-				return nil, err
-			}
-
-			return renderSvgImage(string(svgData))
+	if w.ImageType == WoxImageTypeUrl {
+		local, err := w.materializeURLImage(ctx, options.LocalOnly)
+		if err != nil {
+			return nil, err
 		}
-
-		return imaging.Open(w.ImageData)
+		w = local
+	}
+	if w.IsSVG() {
+		data, err := w.SVGSource()
+		if err != nil {
+			return nil, err
+		}
+		return renderSvgImage(data, options)
+	}
+	if w.ImageType == WoxImageTypeAbsolutePath {
+		img, err := imaging.Open(w.ImageData)
+		// Retain support for existing SVG files saved with a raster extension.
+		if err != nil && !MayBeSVGPath(w.ImageData) && fileLooksLikeSvg(w.ImageData) {
+			data, readErr := w.SVGSource()
+			if readErr != nil {
+				return nil, readErr
+			}
+			return renderSvgImage(data, options)
+		}
+		return img, err
 	}
 	if w.ImageType == WoxImageTypeBase64 {
-		parts := strings.SplitN(w.ImageData, ",", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid base64 image data")
+		data, err := w.base64ImageBytes()
+		if err != nil {
+			return nil, err
 		}
-
-		data := parts[1]
-		decodedData, base64DecodeErr := base64.StdEncoding.DecodeString(data)
-		if base64DecodeErr != nil {
-			return nil, base64DecodeErr
+		if IsSVGBytes(data) {
+			return renderSvgImage(string(data), options)
 		}
-
-		imgReader := bytes.NewReader(decodedData)
-		return imaging.Decode(imgReader)
-	}
-	if w.ImageType == WoxImageTypeSvg {
-		return renderSvgImage(w.ImageData)
+		return imaging.Decode(bytes.NewReader(data))
 	}
 	if w.ImageType == WoxImageTypeEmoji {
 		emojiPath, err := w.emojiImageCachePath(w.ImageData)
@@ -260,7 +285,7 @@ func (w *WoxImage) toImage(ctx context.Context, allowRemoteFetch bool) (image.Im
 			return img, nil
 		}
 
-		if !allowRemoteFetch {
+		if options.LocalOnly {
 			return nil, fmt.Errorf("emoji image cache miss: %s", w.ImageData)
 		}
 
@@ -274,35 +299,6 @@ func (w *WoxImage) toImage(ctx context.Context, allowRemoteFetch bool) (image.Im
 
 		return imaging.Open(emojiPath)
 	}
-	if w.ImageType == WoxImageTypeUrl {
-		cachePath, err := w.urlImageCachePath(w.ImageData)
-		if err != nil {
-			return nil, err
-		}
-
-		if img, ok, err := w.loadCachedURLImage(cachePath); err != nil {
-			return nil, err
-		} else if ok {
-			return img, nil
-		}
-
-		if !allowRemoteFetch {
-			return nil, fmt.Errorf("url image cache miss: %s", w.ImageData)
-		}
-
-		if err := w.warmURLImageCache(ctx, w.ImageData, cachePath); err != nil {
-			return nil, err
-		}
-
-		if img, ok, err := w.loadCachedURLImage(cachePath); err != nil {
-			return nil, err
-		} else if ok {
-			return img, nil
-		}
-
-		return nil, fmt.Errorf("url image cache miss after download: %s", w.ImageData)
-	}
-
 	return nil, fmt.Errorf("unsupported image type: %s", w.ImageType)
 }
 
@@ -317,6 +313,9 @@ func (w *WoxImage) emojiImageCachePath(emoji string) (string, error) {
 
 // downloadEmojiImage tries Twemoji filename variants because some assets omit text/presentation variation selectors.
 func (w *WoxImage) downloadEmojiImage(ctx context.Context, emoji string, dest string) error {
+	if network.IsOffline() {
+		return network.ErrOffline
+	}
 	codePoints, err := w.emojiImageCodePointCandidates(emoji)
 	if err != nil {
 		return err
@@ -370,7 +369,7 @@ func (w *WoxImage) emojiImageCodePointCandidates(emoji string) ([]string, error)
 	return candidates, nil
 }
 
-func (w *WoxImage) urlImageCachePath(rawURL string) (string, error) {
+func (w *WoxImage) urlImageCachePath(ctx context.Context, rawURL string) (string, error) {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return "", err
@@ -382,61 +381,75 @@ func (w *WoxImage) urlImageCachePath(rawURL string) (string, error) {
 	}
 
 	cacheName := fmt.Sprintf("remote_image_%x%s", md5.Sum([]byte(rawURL)), ext)
-	return path.Join(util.GetLocation().GetImageCacheDirectory(), cacheName), nil
+	return path.Join(imageCacheDirectory(ctx), cacheName), nil
 }
 
-func (w *WoxImage) loadCachedURLImage(cachePath string) (image.Image, bool, error) {
-	info, err := os.Stat(cachePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
+// urlImageCacheCandidates also checks an .svg sibling because gist-style URLs
+// have no suffix and are first cached as .img, then rewritten after sniffing.
+func urlImageCacheCandidates(cachePath string) []string {
+	candidates := []string{cachePath}
+	if svgPath := replaceImageCacheExt(cachePath, ".svg"); svgPath != cachePath {
+		candidates = append(candidates, svgPath)
 	}
-	if info.IsDir() || info.Size() == 0 {
-		return nil, false, nil
-	}
+	return candidates
+}
 
-	if isSvgFilePath(cachePath) {
-		svgData, err := os.ReadFile(cachePath)
-		if err != nil {
-			return nil, false, err
-		}
-		img, err := renderSvgImage(string(svgData))
-		if err != nil {
-			return nil, false, err
-		}
-		imagecache.Touch(util.NewTraceContext(), cachePath, info)
-		return img, true, nil
+func replaceImageCacheExt(cachePath string, ext string) string {
+	current := filepath.Ext(cachePath)
+	if current == "" {
+		return cachePath + ext
 	}
+	return cachePath[:len(cachePath)-len(current)] + ext
+}
 
-	img, err := imaging.Open(cachePath)
-	if err != nil {
-		return nil, false, err
+// existingURLImageCache returns the first populated cache file for a remote URL.
+func existingURLImageCache(cachePath string) (string, os.FileInfo, bool) {
+	for _, candidate := range urlImageCacheCandidates(cachePath) {
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			continue
+		}
+		return candidate, info, true
 	}
-	imagecache.Touch(util.NewTraceContext(), cachePath, info)
-	return img, true, nil
+	return "", nil, false
 }
 
 func (w *WoxImage) warmURLImageCache(ctx context.Context, rawURL string, cachePath string) error {
-	if err := os.MkdirAll(util.GetLocation().GetImageCacheDirectory(), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err != nil {
 		return err
 	}
 
-	data, err := util.HttpGet(ctx, rawURL)
+	resp, err := util.HttpOpen(ctx, rawURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(cachePath, data, 0644)
-}
+	dest := cachePath
+	if isSvgContentType(resp.Header.Get("Content-Type")) || IsSVGBytes(data) {
+		dest = replaceImageCacheExt(cachePath, ".svg")
+	}
 
-func isSvgFilePath(filePath string) bool {
-	return strings.EqualFold(filepath.Ext(filePath), ".svg")
-}
-
-func renderSvgImage(svg string) (image.Image, error) {
-	return woxsvg.Render(svg, 32, 32)
+	// The launcher and previews may request the same URL concurrently. Publish only complete sources.
+	tmp, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), dest)
 }
 
 func (w *WoxImage) IsValid() bool {
@@ -454,65 +467,199 @@ func (w *WoxImage) IsValid() bool {
 	return true
 }
 
-func (w *WoxImage) Hash() string {
+func (w WoxImage) Hash() string {
 	return util.Md5([]byte(w.ImageType + w.ImageData))
 }
 
 func (w *WoxImage) Overlay(overlay WoxImage, sizePercent, xPercent, yPercent float64) WoxImage {
-	backgroundImg, backErr := w.ToImage()
-	if backErr != nil {
-		return *w
-	}
-
-	overlayImage, overlayErr := overlay.ToImage()
-	if overlayErr != nil {
-		return *w
-	}
-
-	bgWidth := backgroundImg.Bounds().Dx()
-	bgHeight := backgroundImg.Bounds().Dy()
-
-	size := int(float64(bgWidth) * sizePercent)
-	x := int(float64(bgWidth) * xPercent)
-	y := int(float64(bgHeight) * yPercent)
-
-	resizedOverlayImg := imaging.Resize(overlayImage, size, size, imaging.Lanczos)
-	finalImg := imaging.Overlay(backgroundImg, resizedOverlayImg, image.Pt(x, y), 1)
-	overlayWoxImg, overlayWoxImgErr := NewWoxImage(finalImg)
-	if overlayWoxImgErr != nil {
-		return *w
-	}
-
-	return overlayWoxImg
+	return w.composite(overlay, sizePercent, xPercent, yPercent, false)
 }
 
 func (w *WoxImage) OverlayFullPercentage(overlay WoxImage, percentage float64) WoxImage {
-	backgroundImg, backErr := w.ToImage()
-	if backErr != nil {
-		return *w
-	}
-
-	overlayImage, overlayErr := overlay.ToImage()
-	if overlayErr != nil {
-		return *w
-	}
-
-	width := int(float64(backgroundImg.Bounds().Dx()) * percentage)
-	height := int(float64(backgroundImg.Bounds().Dy()) * percentage)
-	pt := image.Pt((backgroundImg.Bounds().Dx()-width)/2, (backgroundImg.Bounds().Dy()-height)/2)
-
-	resizedOverlayImg := imaging.Resize(overlayImage, width, height, imaging.Lanczos)
-	finalImg := imaging.Overlay(backgroundImg, resizedOverlayImg, pt, 1)
-	overlayWoxImg, overlayWoxImgErr := NewWoxImage(finalImg)
-	if overlayWoxImgErr != nil {
-		return *w
-	}
-
-	return overlayWoxImg
+	return w.composite(overlay, percentage, 0, 0, true)
 }
 
+// Compose at result resolution for vector backgrounds and native resolution for rasters.
+func (w *WoxImage) composite(overlay WoxImage, percentage, xPercent, yPercent float64, centered bool) WoxImage {
+	ctx := util.NewTraceContext()
+	background, err := w.ToImageWithOptions(ctx, WoxImageRenderOptions{PixelWidth: ResultListIconSize, PixelHeight: ResultListIconSize})
+	if err != nil {
+		return *w
+	}
+	bw, bh := background.Bounds().Dx(), background.Bounds().Dy()
+	width := int(float64(bw) * percentage)
+	height := width
+	pt := image.Pt(int(float64(bw)*xPercent), int(float64(bh)*yPercent))
+	if centered {
+		height = int(float64(bh) * percentage)
+		pt = image.Pt((bw-width)/2, (bh-height)/2)
+	}
+	if width <= 0 || height <= 0 {
+		return *w
+	}
+	foreground, err := overlay.ToImageWithOptions(ctx, WoxImageRenderOptions{PixelWidth: width, PixelHeight: height})
+	if err != nil {
+		return *w
+	}
+	if foreground.Bounds().Size() != image.Pt(width, height) {
+		foreground = imaging.Resize(foreground, width, height, imaging.Lanczos)
+	}
+	result, err := NewWoxImage(imaging.Overlay(background, foreground, pt, 1))
+	if err != nil {
+		return *w
+	}
+	return result
+}
+
+// IsGif reports GIF paths, URLs, and data URIs so conversion keeps the original
+// file and UI can decode every playback frame instead of a resized PNG.
 func (w *WoxImage) IsGif() bool {
-	return strings.HasSuffix(w.ImageData, ".gif")
+	data := strings.ToLower(strings.TrimSpace(w.ImageData))
+	if data == "" {
+		return false
+	}
+	if strings.HasPrefix(data, "data:image/gif") {
+		return true
+	}
+	if cut := strings.IndexAny(data, "?#"); cut >= 0 {
+		data = data[:cut]
+	}
+	return strings.HasSuffix(data, ".gif")
+}
+
+// IsAnimatedGif reports sources that must stay as the original GIF file, including
+// cached remote downloads whose filename extension is not .gif.
+func (w *WoxImage) IsAnimatedGif() bool {
+	if w.IsGif() {
+		return true
+	}
+	if w.ImageType != WoxImageTypeAbsolutePath || w.ImageData == "" {
+		return false
+	}
+	return isGIFFile(w.ImageData)
+}
+
+// ResolveAnimatedGIFPath returns a local GIF file path for clipboard copy.
+// cleanup removes temporary files created for URL or base64 sources.
+func (w *WoxImage) ResolveAnimatedGIFPath(ctx context.Context) (path string, cleanup func(), err error) {
+	cleanup = func() {}
+	if !w.IsAnimatedGif() {
+		return "", cleanup, fmt.Errorf("woximage: not an animated gif")
+	}
+
+	switch w.ImageType {
+	case WoxImageTypeAbsolutePath:
+		path = strings.TrimSpace(w.ImageData)
+		if path == "" || !isGIFFile(path) {
+			return "", cleanup, fmt.Errorf("woximage: gif file not found")
+		}
+		return path, cleanup, nil
+	case WoxImageTypeUrl:
+		localized, materializeErr := w.MaterializeURLImage(ctx)
+		if materializeErr != nil {
+			return "", cleanup, materializeErr
+		}
+		return localized.ResolveAnimatedGIFPath(ctx)
+	case WoxImageTypeBase64:
+		gifBytes, decodeErr := w.base64ImageBytes()
+		if decodeErr != nil {
+			return "", cleanup, decodeErr
+		}
+		if !isGIFBytes(gifBytes) {
+			return "", cleanup, fmt.Errorf("woximage: base64 data is not gif")
+		}
+		tmp, createErr := os.CreateTemp("", "wox-clipboard-*.gif")
+		if createErr != nil {
+			return "", cleanup, createErr
+		}
+		tmpPath := tmp.Name()
+		if _, writeErr := tmp.Write(gifBytes); writeErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", cleanup, writeErr
+		}
+		if closeErr := tmp.Close(); closeErr != nil {
+			_ = os.Remove(tmpPath)
+			return "", cleanup, closeErr
+		}
+		cleanup = func() {
+			_ = os.Remove(tmpPath)
+		}
+		return tmpPath, cleanup, nil
+	default:
+		return "", cleanup, fmt.Errorf("woximage: unsupported animated gif type %s", w.ImageType)
+	}
+}
+
+func (w *WoxImage) base64ImageBytes() ([]byte, error) {
+	parts := strings.SplitN(w.ImageData, ",", 2)
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid base64 image data")
+	}
+	return base64.StdEncoding.DecodeString(parts[1])
+}
+
+func isGIFBytes(data []byte) bool {
+	if len(data) < 6 {
+		return false
+	}
+	header := string(data[:6])
+	return header == "GIF87a" || header == "GIF89a"
+}
+
+// MaterializeURLImage downloads a remote image into the local cache and returns an absolute-path image.
+func (w *WoxImage) MaterializeURLImage(ctx context.Context) (WoxImage, error) {
+	return w.materializeURLImage(ctx, false)
+}
+
+// LocalSource resolves cached URLs without starting a network request.
+func (w WoxImage) LocalSource(ctx context.Context) (WoxImage, error) {
+	return w.materializeURLImage(ctx, true)
+}
+
+// materializeURLImage keeps the original payload available for every output size.
+func (w *WoxImage) materializeURLImage(ctx context.Context, localOnly bool) (WoxImage, error) {
+	if w.ImageType != WoxImageTypeUrl {
+		return *w, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	cachePath, err := w.urlImageCachePath(ctx, w.ImageData)
+	if err != nil {
+		return WoxImage{}, err
+	}
+	if resolved, info, ok := existingURLImageCache(cachePath); ok {
+		imagecache.Touch(ctx, resolved, info)
+		return NewWoxImageAbsolutePath(resolved), nil
+	}
+	if localOnly {
+		return WoxImage{}, fmt.Errorf("url image cache miss: %s", w.ImageData)
+	}
+	if err := w.warmURLImageCache(ctx, w.ImageData, cachePath); err != nil {
+		return WoxImage{}, err
+	}
+	resolved, info, ok := existingURLImageCache(cachePath)
+	if !ok {
+		return WoxImage{}, fmt.Errorf("url image cache miss after download: %s", w.ImageData)
+	}
+	imagecache.Touch(ctx, resolved, info)
+	return NewWoxImageAbsolutePath(resolved), nil
+}
+
+func isGIFFile(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	var header [6]byte
+	if _, err := io.ReadFull(file, header[:]); err != nil {
+		return false
+	}
+	return string(header[:]) == "GIF87a" || string(header[:]) == "GIF89a"
 }
 
 func NewWoxImageSvg(svg string) WoxImage {
@@ -534,6 +681,19 @@ func NewWoxImageFileIcon(filePath string) WoxImage {
 		ImageType: WoxImageTypeFileIcon,
 		ImageData: filePath,
 	}
+}
+
+// NewWoxImageFileTypeIcon identifies shared type artwork without probing a file.
+// This source stays inside core's lazy image store, not the plugin image API.
+func NewWoxImageFileTypeIcon(extension string) WoxImage {
+	extension = strings.ToLower(strings.TrimSpace(extension))
+	if extension == "" {
+		// An empty ImageData is rejected by lazy token registration.
+		extension = ".__unknown"
+	} else if !strings.HasPrefix(extension, ".") {
+		extension = "." + extension
+	}
+	return WoxImage{ImageType: WoxImageTypeFileTypeIcon, ImageData: extension}
 }
 
 func NewWoxImageBase64(data string) WoxImage {
@@ -567,25 +727,14 @@ func NewWoxImageEmoji(emoji string) WoxImage {
 	}
 }
 
-func NewWoxImageTheme(theme Theme) WoxImage {
-	themeJson, err := json.Marshal(theme)
-	if err != nil {
-		return WoxImage{}
-	}
-
-	return WoxImage{
-		ImageType: WoxImageTypeTheme,
-		ImageData: string(themeJson),
-	}
-}
-
-func NewWoxImageLazyLoad(token string, cacheKey string, placeholder WoxImage, targetSize int) WoxImage {
+func NewWoxImageLazyLoad(token string, cacheKey string, queryID string, placeholder WoxImage, targetSize int) WoxImage {
 	// LazyLoad is an internal image type: core serializes the placeholder and
 	// token together so UI can render immediately, then ask core for the
 	// resized raster only when the image widget is built.
 	payload, _ := json.Marshal(WoxLazyLoadImagePayload{
 		Token:       token,
 		CacheKey:    cacheKey,
+		QueryID:     queryID,
 		Placeholder: placeholder,
 		TargetSize:  targetSize,
 	})
@@ -595,12 +744,17 @@ func NewWoxImageLazyLoad(token string, cacheKey string, placeholder WoxImage, ta
 	}
 }
 
+// imageThumbnailPlaceholder is the conversion fallback inside common. This
+// package cannot import wox/common/icons without a cycle; the catalog registers
+// the same SVG as status.image-placeholder.
+var imageThumbnailPlaceholder = NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" fill="#E6E9F2"/><path fill="#A6B0C3" d="M7.5 9.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4"/><path fill="#7B879C" d="M5 18h14l-4.7-6.2a1.4 1.4 0 0 0-2.2 0l-2.5 3.3-1.1-1.4a1.3 1.3 0 0 0-2.1.1z"/></svg>`)
+
 func NewWoxImageLazyLoadCandidate(source WoxImage, targetSize int) WoxImage {
 	// Candidate lazy images are returned only inside core while polishing results.
 	// The manager replaces this source-bearing marker with a token-bearing
 	// lazyloadimage after it has registered the result in its cache.
 	payload, _ := json.Marshal(WoxLazyLoadImagePayload{
-		Placeholder: ImageThumbnailPlaceholderIcon,
+		Placeholder: imageThumbnailPlaceholder,
 		TargetSize:  targetSize,
 		Source:      &source,
 	})
@@ -720,7 +874,6 @@ func logIconConversionDiagnostics(ctx context.Context, diagnostics timetracking.
 	tracker.SetRawString("purpose", diagnostics.Purpose)
 	tracker.SetRawString("plugin", diagnostics.Plugin)
 	tracker.SetRawString("resultId", diagnostics.ResultId)
-	tracker.SetString("title", diagnostics.ResultTitle)
 	tracker.SetInt64("totalMs", timing.TotalCost)
 	tracker.SetInt64("totalUs", timing.TotalCostUs)
 	tracker.SetInt("size", size)
@@ -794,9 +947,23 @@ func convertIconWithSize(ctx context.Context, image WoxImage, pluginDirectory st
 		size = ResultListIconSize
 	}
 
+	// Defer before calling the OS: resolving every app's file icon can block a
+	// whole grid even when the extracted raster is too small for the lazy probe.
+	if allowLazy && (image.ImageType == WoxImageTypeFileTypeIcon || (size >= ResultGridIconSize && image.ImageType == WoxImageTypeFileIcon)) {
+		newImage = NewWoxImageLazyLoadCandidate(image, size)
+		timing.Lazy = true
+		timing.LazyReason = "native_icon"
+		timing.TotalCost = util.GetSystemTimestamp() - convertStart
+		timing.TotalCostUs = time.Since(convertTimingStart).Microseconds()
+		timing.OutputType = newImage.ImageType
+		timing.OutputDataLen = len(newImage.ImageData)
+		logIconConversionDiagnostics(ctx, diagnostics, timing, size, allowLazy, inputType, inputDataLen)
+		return newImage
+	}
+
 	fastCacheStart := util.GetSystemTimestamp()
 	fastCacheTimingStart := time.Now()
-	if isFinalResizeCacheImage(image, size) {
+	if isFinalResizeCacheImage(ctx, image, size) {
 		imagecache.Touch(ctx, image.ImageData, nil)
 		timing.CacheCost = util.GetSystemTimestamp() - fastCacheStart
 		timing.CacheCostUs = time.Since(fastCacheTimingStart).Microseconds()
@@ -826,7 +993,7 @@ func convertIconWithSize(ctx context.Context, image WoxImage, pluginDirectory st
 	// Keep SVG data and SVG files as-is so UI can render vectors directly.
 	svgCheckStart := util.GetSystemTimestamp()
 	svgCheckTimingStart := time.Now()
-	if newImage.ImageType == WoxImageTypeSvg || (newImage.ImageType == WoxImageTypeAbsolutePath && isSvgFilePath(newImage.ImageData)) {
+	if newImage.IsSVG() {
 		timing.SvgCheckCost = util.GetSystemTimestamp() - svgCheckStart
 		timing.SvgCheckCostUs = time.Since(svgCheckTimingStart).Microseconds()
 		timing.TotalCost = util.GetSystemTimestamp() - convertStart
@@ -897,12 +1064,13 @@ func convertIconWithSize(ctx context.Context, image WoxImage, pluginDirectory st
 
 	cropStart := util.GetSystemTimestamp()
 	cropTimingStart := time.Now()
-	newImage, timing.CropTiming = cropPngTransparentPaddingsWithTiming(ctx, newImage)
+	source, cropped, cropTiming := prepareIconResize(ctx, newImage)
+	timing.CropTiming = cropTiming
 	timing.CropCost = util.GetSystemTimestamp() - cropStart
 	timing.CropCostUs = time.Since(cropTimingStart).Microseconds()
 	resizeStart := util.GetSystemTimestamp()
 	resizeTimingStart := time.Now()
-	newImage, timing.ResizeTiming = resizeImageWithTiming(ctx, newImage, size)
+	newImage, timing.ResizeTiming = resizeImageWithTiming(ctx, source, size, cropped)
 	timing.ResizeCost = util.GetSystemTimestamp() - resizeStart
 	timing.ResizeCostUs = time.Since(resizeTimingStart).Microseconds()
 	timing.TotalCost = util.GetSystemTimestamp() - convertStart
@@ -919,14 +1087,18 @@ func convertIconWithSizeFast(ctx context.Context, image WoxImage, pluginDirector
 		size = ResultListIconSize
 	}
 
-	if isFinalResizeCacheImage(image, size) {
+	if allowLazy && (image.ImageType == WoxImageTypeFileTypeIcon || (size >= ResultGridIconSize && image.ImageType == WoxImageTypeFileIcon)) {
+		return NewWoxImageLazyLoadCandidate(image, size)
+	}
+
+	if isFinalResizeCacheImage(ctx, image, size) {
 		imagecache.Touch(ctx, image.ImageData, nil)
 		return image
 	}
 
 	newImage = ConvertFileIconToAbsolutePathWithSize(ctx, image, size)
 	newImage = ConvertRelativePathToAbsolutePath(ctx, newImage, pluginDirectory)
-	if newImage.ImageType == WoxImageTypeSvg || (newImage.ImageType == WoxImageTypeAbsolutePath && isSvgFilePath(newImage.ImageData)) {
+	if newImage.IsSVG() {
 		return newImage
 	}
 
@@ -940,8 +1112,8 @@ func convertIconWithSizeFast(ctx context.Context, image WoxImage, pluginDirector
 		return NewWoxImageLazyLoadCandidate(newImage, size)
 	}
 
-	newImage = cropPngTransparentPaddings(ctx, newImage)
-	newImage = resizeImage(ctx, newImage, size)
+	source, cropped, _ := prepareIconResize(ctx, newImage)
+	newImage, _ = resizeImageWithTiming(ctx, source, size, cropped)
 	return
 }
 
@@ -956,8 +1128,15 @@ func shouldLazyLoadImageIconDetailed(ctx context.Context, woxImage WoxImage, siz
 	if woxImage.ImageType == WoxImageTypeUrl {
 		return true, "remote_url", 0, 0
 	}
-	if woxImage.ImageType != WoxImageTypeAbsolutePath || woxImage.IsGif() || isSvgFilePath(woxImage.ImageData) {
+	if woxImage.ImageType != WoxImageTypeAbsolutePath || woxImage.IsAnimatedGif() || woxImage.IsSVG() {
 		return false, "not_absolute_raster", 0, 0
+	}
+
+	// Grid artwork is loaded only for visible cells. Even small cold rasters add
+	// significant crop/resize work across hundreds of results; warm caches have
+	// already returned above without opening or decoding the source.
+	if size >= ResultGridIconSize {
+		return true, "grid_raster", 0, 0
 	}
 
 	file, err := os.Open(woxImage.ImageData)
@@ -981,19 +1160,23 @@ func shouldLazyLoadImageIconDetailed(ctx context.Context, woxImage WoxImage, siz
 	return false, "small_raster", config.Width, config.Height
 }
 
-func resizeImageCachePath(image WoxImage, size int) string {
+func resizeImageCachePath(ctx context.Context, image WoxImage, size int) string {
 	imgHash := image.Hash()
-	return path.Join(util.GetLocation().GetImageCacheDirectory(), fmt.Sprintf("%s%d_%s.png", resizeImageCachePrefix, size, imgHash))
+	if image.ImageType == WoxImageTypeUrl {
+		// Legacy URL derivatives can be flattened SVGs, including URLs with no suffix.
+		imgHash = "raster_" + imgHash
+	}
+	return path.Join(imageCacheDirectory(ctx), fmt.Sprintf("%s%d_%s.png", resizeImageCachePrefix, size, imgHash))
 }
 
 // isFinalResizeCacheImage checks whether the image is already the final resized cache artifact for the requested surface size.
-func isFinalResizeCacheImage(image WoxImage, size int) bool {
+func isFinalResizeCacheImage(ctx context.Context, image WoxImage, size int) bool {
 	if image.ImageType != WoxImageTypeAbsolutePath || image.ImageData == "" {
 		return false
 	}
 
 	imagePath := filepath.Clean(image.ImageData)
-	cacheDir := filepath.Clean(util.GetLocation().GetImageCacheDirectory())
+	cacheDir := filepath.Clean(imageCacheDirectory(ctx))
 	if !strings.EqualFold(filepath.Dir(imagePath), cacheDir) {
 		return false
 	}
@@ -1008,7 +1191,7 @@ func cachedResizeImage(ctx context.Context, image WoxImage, size int) (WoxImage,
 }
 
 func cachedResizeImageDetailed(ctx context.Context, image WoxImage, size int) (WoxImage, bool, string) {
-	resizeImgPath := resizeImageCachePath(image, size)
+	resizeImgPath := resizeImageCachePath(ctx, image, size)
 	if imagecache.IsKnownExistingDerivedPath(resizeImgPath) {
 		imagecache.Touch(ctx, resizeImgPath, nil)
 		return NewWoxImageAbsolutePath(resizeImgPath), true, "memory"
@@ -1021,16 +1204,14 @@ func cachedResizeImageDetailed(ctx context.Context, image WoxImage, size int) (W
 	return WoxImage{}, false, "miss"
 }
 
-// cachedCroppedResizeImageDetailed returns the final crop+resize cache entry
-// before the lazy-size probe opens the original image. Warm app icons commonly
-// have both derived files already, so this avoids repeated DecodeConfig and stat
-// work on the query polish path.
+// Older caches keyed the final icon by the intermediate crop path. Check them
+// before the lazy-size probe needs to open the original image.
 func cachedCroppedResizeImageDetailed(ctx context.Context, image WoxImage, size int) (WoxImage, bool, string) {
-	if image.ImageType == WoxImageTypeEmoji || image.IsGif() {
+	if image.ImageType == WoxImageTypeEmoji || image.IsAnimatedGif() {
 		return WoxImage{}, false, "skipped"
 	}
 
-	cropImgPath := cropPngTransparentPaddingCachePath(image)
+	cropImgPath := cropPngTransparentPaddingCachePath(ctx, image)
 	cropCacheSource := ""
 	if imagecache.IsKnownExistingDerivedPath(cropImgPath) {
 		imagecache.Touch(ctx, cropImgPath, nil)
@@ -1051,12 +1232,9 @@ func cachedCroppedResizeImageDetailed(ctx context.Context, image WoxImage, size 
 	return WoxImage{}, false, fmt.Sprintf("cropped_%s_resize_miss", cropCacheSource)
 }
 
-func resizeImage(ctx context.Context, image WoxImage, size int) (newImage WoxImage) {
-	newImage, _ = resizeImageWithTiming(ctx, image, size)
-	return newImage
-}
-
-func resizeImageWithTiming(ctx context.Context, image WoxImage, size int) (newImage WoxImage, timing timetracking.IconResizeTiming) {
+// A fresh crop shares the decoded PNG until resizing finishes. Its final icon
+// uses the original source key, just like icons that never needed cropping.
+func resizeImageWithTiming(ctx context.Context, image WoxImage, size int, img image.Image) (newImage WoxImage, timing timetracking.IconResizeTiming) {
 	timing.CacheSource = "not_checked"
 	timing.Result = "unknown"
 
@@ -1065,14 +1243,14 @@ func resizeImageWithTiming(ctx context.Context, image WoxImage, size int) (newIm
 		timing.Result = "skipped_emoji"
 		return image, timing
 	}
-	if image.IsGif() {
+	if image.ImageType != WoxImageTypeUrl && image.IsAnimatedGif() {
 		timing.Result = "skipped_gif"
 		return image, timing
 	}
 
 	newImage = image
 
-	resizeImgPath := resizeImageCachePath(image, size)
+	resizeImgPath := resizeImageCachePath(ctx, image, size)
 	cacheStart := util.GetSystemTimestamp()
 	if cached, ok, cacheSource := cachedResizeImageDetailed(ctx, image, size); ok {
 		timing.CacheSource = cacheSource
@@ -1084,11 +1262,29 @@ func resizeImageWithTiming(ctx context.Context, image WoxImage, size int) (newIm
 	timing.DecodeMs = util.GetSystemTimestamp() - cacheStart
 
 	decodeStart := util.GetSystemTimestamp()
-	img, imgErr := image.ToImage()
-	timing.DecodeMs = util.GetSystemTimestamp() - decodeStart
-	if imgErr != nil {
-		timing.Result = "decode_error"
-		return image, timing
+	// Resolve only on a cache miss, after the lazy path. Keep the original URL as
+	// the raster cache key, but return vectors and animations without resizing.
+	source := image
+	if image.ImageType == WoxImageTypeUrl {
+		local, err := image.MaterializeURLImage(ctx)
+		if err != nil {
+			timing.Result = "decode_error"
+			return image, timing
+		}
+		if local.IsSVG() || local.IsAnimatedGif() {
+			timing.Result = "original_source"
+			return local, timing
+		}
+		source = local
+	}
+	if img == nil {
+		var imgErr error
+		img, imgErr = source.ToImageWithOptions(ctx, WoxImageRenderOptions{PixelWidth: size, PixelHeight: size})
+		timing.DecodeMs = util.GetSystemTimestamp() - decodeStart
+		if imgErr != nil {
+			timing.Result = "decode_error"
+			return image, timing
+		}
 	}
 
 	// Respect the original ratio and never enlarge the source. Upscaling a small
@@ -1126,45 +1322,42 @@ func resizeImageWithTiming(ctx context.Context, image WoxImage, size int) (newIm
 	return NewWoxImageAbsolutePath(resizeImgPath), timing
 }
 
-func cropPngTransparentPaddings(ctx context.Context, woxImage WoxImage) (newImage WoxImage) {
-	newImage, _ = cropPngTransparentPaddingsWithTiming(ctx, woxImage)
-	return newImage
-}
-
-func cropPngTransparentPaddingsWithTiming(ctx context.Context, woxImage WoxImage) (newImage WoxImage, timing timetracking.IconCropTiming) {
+// prepareIconResize accepts existing crop files but keeps new crops in memory.
+// This avoids an extra PNG encode and decode before downsampling large app icons.
+func prepareIconResize(ctx context.Context, woxImage WoxImage) (source WoxImage, cropped image.Image, timing timetracking.IconCropTiming) {
 	timing.CacheSource = "not_checked"
 	timing.Result = "unknown"
 	// skip emoji images
 	if woxImage.ImageType == WoxImageTypeEmoji {
 		timing.Result = "skipped_emoji"
-		return woxImage, timing
+		return woxImage, nil, timing
 	}
-	if woxImage.IsGif() {
+	if woxImage.IsAnimatedGif() {
 		timing.Result = "skipped_gif"
-		return woxImage, timing
+		return woxImage, nil, timing
 	}
 
-	imgHash := woxImage.Hash()
+	imgHash := filepath.Join(imageCacheDirectory(ctx), woxImage.Hash())
 	if isKnownTransparentPaddingBypass(imgHash) {
 		timing.CacheSource = "bypass_memory"
 		timing.Result = "bypassed"
-		return woxImage, timing
+		return woxImage, nil, timing
 	}
 
 	//try load from cache first
-	cropImgPath := cropPngTransparentPaddingCachePath(woxImage)
+	cropImgPath := cropPngTransparentPaddingCachePath(ctx, woxImage)
 	if imagecache.IsKnownExistingDerivedPath(cropImgPath) {
 		imagecache.Touch(ctx, cropImgPath, nil)
 		timing.CacheSource = "memory"
 		timing.Result = "cache_hit"
-		return NewWoxImageAbsolutePath(cropImgPath), timing
+		return NewWoxImageAbsolutePath(cropImgPath), nil, timing
 	}
 	if info, err := os.Stat(cropImgPath); err == nil {
 		imagecache.RememberDerivedPathExists(cropImgPath)
 		imagecache.Touch(ctx, cropImgPath, info)
 		timing.CacheSource = "stat"
 		timing.Result = "cache_hit"
-		return NewWoxImageAbsolutePath(cropImgPath), timing
+		return NewWoxImageAbsolutePath(cropImgPath), nil, timing
 	}
 	timing.CacheSource = "miss"
 	metadataStart := util.GetSystemTimestamp()
@@ -1176,7 +1369,7 @@ func cropPngTransparentPaddingsWithTiming(ctx context.Context, woxImage WoxImage
 			// and let the resize cache own the bounded icon output.
 			rememberTransparentPaddingBypass(imgHash)
 			timing.Result = "metadata_large_bypass"
-			return woxImage, timing
+			return woxImage, nil, timing
 		}
 		if !metadata.mayContainTransparency {
 			// RGB screenshots cannot have transparent padding, so decoding, scanning every pixel,
@@ -1185,7 +1378,7 @@ func cropPngTransparentPaddingsWithTiming(ctx context.Context, woxImage WoxImage
 			// bypass cache avoids repeating this metadata read on the steady warm path.
 			rememberTransparentPaddingBypass(imgHash)
 			timing.Result = "metadata_no_alpha_bypass"
-			return woxImage, timing
+			return woxImage, nil, timing
 		}
 	} else {
 		timing.MetadataMs = util.GetSystemTimestamp() - metadataStart
@@ -1199,28 +1392,18 @@ func cropPngTransparentPaddingsWithTiming(ctx context.Context, woxImage WoxImage
 			util.GetLogger().Error(ctx, fmt.Sprintf("failed to convert image to png: %s", pngErr.Error()))
 		}
 		timing.Result = "not_png_or_decode_error"
-		return woxImage, timing
+		return woxImage, nil, timing
 	}
 
 	cropStart := util.GetSystemTimestamp()
 	cropImg := cropTransparentPaddings(pngImg)
 	timing.CropMs = util.GetSystemTimestamp() - cropStart
-	saveStart := util.GetSystemTimestamp()
-	saveErr := savePngFast(cropImg, cropImgPath)
-	timing.SaveMs = util.GetSystemTimestamp() - saveStart
-	if saveErr != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("failed to save crop image: %s", saveErr.Error()))
-		timing.Result = "save_error"
-		return woxImage, timing
-	}
-
-	imagecache.RememberDerivedPathExists(cropImgPath)
-	timing.Result = "saved"
-	return NewWoxImageAbsolutePath(cropImgPath), timing
+	timing.Result = "cropped"
+	return woxImage, cropImg, timing
 }
 
-func cropPngTransparentPaddingCachePath(woxImage WoxImage) string {
-	return path.Join(util.GetLocation().GetImageCacheDirectory(), fmt.Sprintf("crop_padding_%s.png", woxImage.Hash()))
+func cropPngTransparentPaddingCachePath(ctx context.Context, woxImage WoxImage) string {
+	return path.Join(imageCacheDirectory(ctx), fmt.Sprintf("crop_padding_%s.png", woxImage.Hash()))
 }
 
 // absolutePngCropMetadata reads only PNG metadata before IDAT. Any malformed,
@@ -1301,37 +1484,45 @@ func absolutePngCropMetadata(woxImage WoxImage) (pngCropMetadata, bool) {
 	}
 }
 
+// Only the first and last painted pixels of each row can expand the crop.
+// RGBA64At avoids boxing every pixel and preserves even the lowest 16-bit alpha.
 func cropTransparentPaddings(pngImg image.Image) image.Image {
 	bounds := pngImg.Bounds()
-	minX, minY, maxX, maxY := bounds.Max.X, bounds.Max.Y, bounds.Min.X, bounds.Min.Y
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			_, _, _, a := pngImg.At(x, y).RGBA()
-			if a != 0 {
-				// not transparent
-				if x < minX {
-					minX = x
-				}
-				if x+1 > maxX { // add 1 to maxX
-					maxX = x + 1
-				}
-				if y < minY {
-					minY = y
-				}
-				if y+1 > maxY { // add 1 to maxY
-					maxY = y + 1
-				}
-			}
+	typed, _ := pngImg.(image.RGBA64Image)
+	painted := func(x, y int) bool {
+		if typed != nil {
+			return typed.RGBA64At(x, y).A != 0
 		}
+		_, _, _, alpha := pngImg.At(x, y).RGBA()
+		return alpha != 0
 	}
-	if maxX > bounds.Max.X {
-		maxX = bounds.Max.X
+	crop := image.Rectangle{Min: bounds.Max, Max: bounds.Min}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		left := bounds.Min.X
+		for left < bounds.Max.X && !painted(left, y) {
+			left++
+		}
+		if left == bounds.Max.X {
+			continue
+		}
+		right := bounds.Max.X
+		for right > left+1 && !painted(right-1, y) {
+			right--
+		}
+		crop.Min.X = min(crop.Min.X, left)
+		crop.Min.Y = min(crop.Min.Y, y)
+		crop.Max.X = max(crop.Max.X, right)
+		crop.Max.Y = y + 1
 	}
-	if maxY > bounds.Max.Y {
-		maxY = bounds.Max.Y
+	if crop.Empty() || crop == bounds {
+		return pngImg
 	}
-
-	return imaging.Crop(pngImg, image.Rect(minX, minY, maxX, maxY))
+	if src, ok := pngImg.(interface {
+		SubImage(image.Rectangle) image.Image
+	}); ok {
+		return src.SubImage(crop)
+	}
+	return imaging.Crop(pngImg, crop)
 }
 
 func ConvertRelativePathToAbsolutePath(ctx context.Context, image WoxImage, pluginDirectory string) (newImage WoxImage) {
@@ -1351,6 +1542,12 @@ func ConvertFileIconToAbsolutePath(ctx context.Context, image WoxImage) (newImag
 
 func ConvertFileIconToAbsolutePathWithSize(ctx context.Context, image WoxImage, size int) (newImage WoxImage) {
 	newImage = image
+	if image.ImageType == WoxImageTypeFileTypeIcon {
+		if absPath, err := fileicon.GetFileTypeIconWithSize(ctx, image.ImageData, size); err == nil {
+			return NewWoxImageAbsolutePath(absPath)
+		}
+		return imageThumbnailPlaceholder
+	}
 
 	if image.ImageType == WoxImageTypeFileIcon {
 		absPath, err := fileicon.GetFileIconByPathWithSize(ctx, image.ImageData, size)
@@ -1361,13 +1558,4 @@ func ConvertFileIconToAbsolutePathWithSize(ctx context.Context, image WoxImage, 
 	}
 
 	return newImage
-}
-
-func SetServerPort(port int) {
-	serverPort = port
-}
-
-// GetServerPort returns the loopback port used by Wox's local HTTP services.
-func GetServerPort() int {
-	return serverPort
 }

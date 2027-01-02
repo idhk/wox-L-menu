@@ -3,17 +3,20 @@ package tool
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"wox/ai"
 	"wox/common"
-
-	"github.com/tmc/langchaingo/jsonschema"
+	"wox/common/jsonschema"
+	"wox/network"
+	"wox/util/shell"
 )
 
 const (
@@ -29,7 +32,7 @@ func init() {
 func BashTool() common.Tool {
 	return common.Tool{
 		Name:        "bash",
-		Description: "Execute a bash/shell command and return stdout and stderr. Output is truncated to the last 256KB. Optionally provide a timeout in seconds (max 600).",
+		Description: fmt.Sprintf("Execute a command using %s on %s and return stdout and stderr. Use this shell's syntax; cmd uses Windows commands, not Bash or PowerShell syntax. Output is truncated to the last 256KB. Optionally provide a timeout in seconds (max 600).", getShell(), runtime.GOOS),
 		Parameters: jsonschema.Definition{
 			Type: jsonschema.Object,
 			Properties: map[string]jsonschema.Definition{
@@ -44,6 +47,11 @@ func BashTool() common.Tool {
 }
 
 func bashCallback(ctx context.Context, args map[string]any) (common.ToolResult, error) {
+	ctx, release, offlineErr := network.Default.Begin(ctx)
+	if offlineErr != nil {
+		return common.ToolResult{}, offlineErr
+	}
+	defer release()
 	command, _ := args["command"].(string)
 	if command == "" {
 		return common.ToolResult{}, fmt.Errorf("command is required")
@@ -57,16 +65,24 @@ func bashCallback(ctx context.Context, args map[string]any) (common.ToolResult, 
 		}
 	}
 
-	var cmd *exec.Cmd
-	shell := getShell()
 	if timeoutSec > 0 {
-		cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
-		cmd = exec.CommandContext(cmdCtx, shell, "-c", command)
-	} else {
-		cmd = exec.CommandContext(ctx, shell, "-c", command)
+	}
+	shellPath := getShell()
+	cmd := shell.BuildCommandContext(ctx, shellPath, nil, "-c", command)
+	cmd.Dir = common.AIWorkingDirectory(ctx)
+	if runtime.GOOS == "windows" && strings.TrimSuffix(strings.ToLower(filepath.Base(shellPath)), ".exe") == "cmd" {
+		configureBashCMD(cmd, command)
 	}
 
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			shell.TerminateProcessTree(cmd.Process.Pid)
+		}
+		return nil
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -96,8 +112,11 @@ func bashCallback(ctx context.Context, args map[string]any) (common.ToolResult, 
 	}
 
 	if err != nil {
-		if ctx.Err() != nil {
-			return common.ToolResult{}, fmt.Errorf("%s\n\nCommand timed out after %d seconds", output, timeoutSec)
+		if cause := context.Cause(ctx); cause != nil {
+			if errors.Is(cause, context.DeadlineExceeded) && timeoutSec > 0 {
+				return common.ToolResult{}, fmt.Errorf("%s\n\nCommand timed out after %d seconds: %w", output, timeoutSec, cause)
+			}
+			return common.ToolResult{}, fmt.Errorf("%s\n\n%w", output, cause)
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return common.ToolResult{}, fmt.Errorf("%s\n\nCommand exited with code %d", output, exitErr.ExitCode())

@@ -64,11 +64,85 @@ func TestHyprlandBindingConflictsIgnoreWoxAndSubmaps(t *testing.T) {
 	}
 }
 
+func TestHyprlandKeyNameUsesXkbPunctuationNames(t *testing.T) {
+	for _, expected := range []struct {
+		key  Key
+		name string
+	}{
+		{KeyComma, "COMMA"},
+		{KeyPeriod, "PERIOD"},
+		{KeySlash, "SLASH"},
+		{KeySemicolon, "SEMICOLON"},
+		{KeyApostrophe, "APOSTROPHE"},
+		{KeyLeftBracket, "BRACKETLEFT"},
+		{KeyRightBracket, "BRACKETRIGHT"},
+		{KeyBackslash, "BACKSLASH"},
+		{KeyMinus, "MINUS"},
+		{KeyEqual, "EQUAL"},
+	} {
+		if got := hyprlandKeyName(expected.key); got != expected.name {
+			t.Fatalf("hyprland key name for %s = %q, want %q", expected.key.Character(), got, expected.name)
+		}
+	}
+}
+
 func TestHyprlandKeyToModMask(t *testing.T) {
 	modifiers := ModifierCtrl | ModifierAlt | ModifierShift | ModifierSuper
 	if got := hyprlandKeyToModMask(modifiers); got != 77 {
 		t.Fatalf("Hyprland modifier mask = %d, want 77", got)
 	}
+}
+
+func TestReloadHyprlandBindsSkipsWhenInactive(t *testing.T) {
+	setHyprlandBindsActiveForTest(t, false)
+	var calls int
+	restored, err := reloadHyprlandBindsWith(func(string) error {
+		calls++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored || calls != 0 {
+		t.Fatalf("restored=%v hyprctl calls=%d", restored, calls)
+	}
+}
+
+func TestReloadHyprlandBindsReevaluatesActiveFile(t *testing.T) {
+	setHyprlandBindsActiveForTest(t, true)
+	var got string
+	restored, err := reloadHyprlandBindsWith(func(luaPath string) error {
+		got = luaPath
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !restored || !strings.HasSuffix(got, hyprlandBindsLuaName) {
+		t.Fatalf("restored=%v bind file=%q", restored, got)
+	}
+}
+
+func TestHyprlandHotkeyConfigReloadedEvent(t *testing.T) {
+	if !hyprlandConfigReloaded("configreloaded>>\n") || !hyprlandConfigReloaded("  configreloaded>>done") {
+		t.Fatal("config reload event was not recognized")
+	}
+	if hyprlandConfigReloaded("openwindow>>configreloaded") || hyprlandConfigReloaded("configreloaded") {
+		t.Fatal("unrelated event looked like a config reload")
+	}
+}
+
+func setHyprlandBindsActiveForTest(t *testing.T, active bool) {
+	t.Helper()
+	hyprlandMu.Lock()
+	previous := hyprlandBindsActive
+	hyprlandBindsActive = active
+	hyprlandMu.Unlock()
+	t.Cleanup(func() {
+		hyprlandMu.Lock()
+		hyprlandBindsActive = previous
+		hyprlandMu.Unlock()
+	})
 }
 
 func TestUnregisterHyprlandHotkeyCallbacks(t *testing.T) {
@@ -89,5 +163,19 @@ func TestUnregisterHyprlandHotkeyCallbacks(t *testing.T) {
 	}
 	if _, ok := hyprlandCallbacks[retainedKey]; !ok {
 		t.Fatalf("callback for %q was removed unexpectedly", retainedKey)
+	}
+}
+
+// Doctor must recognize native registrations without a portal session.
+func TestWaylandHotkeyBindingsOnHyprland(t *testing.T) {
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	t.Setenv("WAYLAND_DISPLAY", "wayland-1")
+	t.Setenv("XDG_CURRENT_DESKTOP", "Hyprland")
+	for _, active := range []bool{true, false} {
+		setHyprlandBindsActiveForTest(t, active)
+		bound, usesPortal := WaylandHotkeyBindingStatus()
+		if bound != active || usesPortal {
+			t.Fatalf("active=%v: bound=%v usesPortal=%v", active, bound, usesPortal)
+		}
 	}
 }

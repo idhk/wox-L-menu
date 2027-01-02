@@ -9,9 +9,9 @@
         <key>CFBundleName</key>
         <string>Wox</string>
         <key>CFBundleVersion</key>
-        <string>2.4.1</string>
+        <string>2.5.4</string>
         <key>LSMinimumSystemVersion</key>
-        <string>12.0</string>
+        <string>13.0.0</string>
         <key>CFBundleExecutable</key>
         <string>wox</string>
         <key>CFBundleInfoDictionaryVersion</key>
@@ -19,7 +19,7 @@
         <key>CFBundlePackageType</key>
         <string>APPL</string>
         <key>CFBundleShortVersionString</key>
-        <string>2.4.1</string>
+        <string>2.5.4</string>
         <key>CFBundleURLTypes</key>
         <array>
             <dict>
@@ -29,6 +29,84 @@
                 <array>
                     <string>wox</string>
                 </array>
+            </dict>
+        </array>
+        <key>CFBundleDocumentTypes</key>
+        <array>
+            <dict>
+                <key>CFBundleTypeName</key>
+                <string>Wox Plugin Package</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>app.icns</string>
+                <key>LSHandlerRank</key>
+                <string>Owner</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                    <string>wox</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                    <string>com.github.wox.plugin</string>
+                </array>
+            </dict>
+            <dict>
+                <key>CFBundleTypeName</key>
+                <string>Wox Theme Package</string>
+                <key>CFBundleTypeRole</key>
+                <string>Viewer</string>
+                <key>CFBundleTypeIconFile</key>
+                <string>app.icns</string>
+                <key>LSHandlerRank</key>
+                <string>Owner</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                    <string>wox-theme</string>
+                </array>
+                <key>LSItemContentTypes</key>
+                <array>
+                    <string>com.github.wox.theme</string>
+                </array>
+            </dict>
+        </array>
+        <key>UTExportedTypeDeclarations</key>
+        <array>
+            <dict>
+                <key>UTTypeConformsTo</key>
+                <array>
+                    <string>public.data</string>
+                    <string>public.zip-archive</string>
+                </array>
+                <key>UTTypeDescription</key>
+                <string>Wox Plugin Package</string>
+                <key>UTTypeIdentifier</key>
+                <string>com.github.wox.plugin</string>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                    <key>public.filename-extension</key>
+                    <array>
+                        <string>wox</string>
+                    </array>
+                </dict>
+            </dict>
+            <dict>
+                <key>UTTypeConformsTo</key>
+                <array>
+                    <string>public.data</string>
+                    <string>public.zip-archive</string>
+                </array>
+                <key>UTTypeDescription</key>
+                <string>Wox Theme Package</string>
+                <key>UTTypeIdentifier</key>
+                <string>com.github.wox.theme</string>
+                <key>UTTypeTagSpecification</key>
+                <dict>
+                    <key>public.filename-extension</key>
+                    <array>
+                        <string>wox-theme</string>
+                    </array>
+                </dict>
             </dict>
         </array>
         <key>NSHighResolutionCapable</key>

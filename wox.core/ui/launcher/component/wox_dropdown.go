@@ -1,6 +1,7 @@
 package component
 
 import (
+	"fmt"
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
 )
@@ -17,7 +18,8 @@ type DropdownProps struct {
 	Outline       woxui.Color
 	Foreground    woxui.Color
 	Secondary     woxui.Color
-	Theme         Theme
+	Theme         ControlTheme
+	Paint         *ControlPaint
 	Focused       bool
 	OnKey         func(woxui.KeyEvent) bool
 	OnFocusChange func(bool)
@@ -43,57 +45,89 @@ func WoxDropdown(props DropdownProps) woxwidget.Widget {
 	if label == "" {
 		label = props.Value
 	}
-	return woxwidget.Semantics{
+	semantics := woxwidget.Semantics{
 		Key: key, AutomationID: props.ID, Role: woxui.AccessibilityRoleButton, Label: label, Value: props.Value,
 		Actions: actions, Disabled: disabled, Child: woxwidget.Focusable{
-			Key: key, Autofocus: props.Focused, Disabled: disabled, FocusRingColor: props.Theme.Cursor, FocusRingRadius: 4,
+			Key: key, Autofocus: props.Focused, Disabled: disabled, FocusRingColor: props.Theme.Focus, FocusRingRadius: 4,
 			OnKey: props.OnKey, OnFocusChange: props.OnFocusChange, Child: trigger,
 		},
 	}
+	if props.OnTap != nil && props.OnTapBounds == nil {
+		semantics.OnAction = func(action woxui.AccessibilityAction, _ string) error {
+			if action != woxui.AccessibilityActionActivate {
+				return fmt.Errorf("unsupported dropdown action %q", action)
+			}
+			props.OnTap()
+			return nil
+		}
+	}
+	return semantics
 }
 
 func woxDropdownTrigger(props DropdownProps, hovered bool, onHoverAt func(bool, woxui.Rect)) woxwidget.Widget {
 	const horizontalPadding = float32(8)
 	const indicatorWidth = float32(24)
-	contentWidth := max(float32(0), props.Width-horizontalPadding*2-indicatorWidth)
-	children := make([]woxwidget.Widget, 0, 5)
+	if props.Paint != nil && props.Paint.Foreground != nil {
+		props.Foreground = *props.Paint.Foreground
+	}
+	children := make([]woxwidget.Widget, 0, 6)
 	if props.Leading != nil {
 		children = append(children,
 			woxwidget.Align{Width: 18, Height: props.Height, Vertical: 0.5, Child: woxwidget.Image{Source: props.Leading, Width: 18, Height: 18}},
 			woxwidget.Container{Width: 8, Height: props.Height},
 		)
-		contentWidth = max(float32(0), contentWidth-26)
 	}
-	trailingWidth := float32(0)
+	// Keep the trailer on its measured text width. A reserved 80-unit column
+	// clipped labels such as "Stable channel" next to a short version like v2.4.4.
+	children = append(children, woxwidget.Expanded{Child: woxwidget.Align{Height: props.Height, Vertical: 0.5, Child: woxwidget.TextBlock{
+		Value: props.Value, Height: props.Theme.Scaled(18), LineHeight: props.Theme.Scaled(18), MaxLines: 1, Style: woxui.TextStyle{Size: props.Theme.Scaled(SettingsControlFontSize)}, Color: props.Foreground,
+	}}})
 	if props.Trailing != "" {
-		trailingWidth = min(float32(80), max(float32(0), contentWidth-60))
-		contentWidth = max(float32(0), contentWidth-trailingWidth-10)
-	}
-	children = append(children, woxwidget.Align{Width: contentWidth, Height: props.Height, Vertical: 0.5, Child: woxwidget.TextBlock{
-		Value: props.Value, Width: contentWidth, Height: 18, LineHeight: 18, MaxLines: 1, Style: woxui.TextStyle{Size: SettingsControlFontSize}, Color: props.Foreground,
-	}})
-	if trailingWidth > 0 {
 		secondary := props.Secondary
 		if secondary.A == 0 {
 			secondary = props.Foreground
 		}
 		children = append(children,
 			woxwidget.Container{Width: 10, Height: props.Height},
-			woxwidget.Align{Width: trailingWidth, Height: props.Height, Horizontal: 1, Vertical: 0.5, Child: woxwidget.Text{
-				Value: props.Trailing, Style: woxui.TextStyle{Size: SettingsSecondaryFontSize}, Color: secondary,
-			}},
+			woxwidget.Text{Value: props.Trailing, Style: woxui.TextStyle{Size: props.Theme.Scaled(SettingsSecondaryFontSize)}, Color: secondary},
 		)
 	}
 	children = append(children, WoxDropdownIndicator(indicatorWidth, props.Height, props.Foreground))
 	background := woxui.Color{}
+	outline := props.Outline
+	if props.Theme.FilledDropdowns {
+		background = props.Theme.InputBackground
+		if outline.A == 0 {
+			outline = props.Theme.Border
+		}
+	}
+	if outline.A == 0 {
+		// Keep the outline on the value text token so ResultSubtitle cannot restyle Settings chrome.
+		outline = withAlpha(props.Foreground, 80)
+	}
 	if hovered {
 		background = controlHoverColor(background, props.Foreground)
 	}
-	return woxwidget.Gesture{ID: props.ID, OnTap: props.OnTap, OnTapBounds: props.OnTapBounds, OnHoverAt: onHoverAt, Child: woxwidget.Container{
-		Width: props.Width, Height: props.Height, Radius: 4, Color: background, BorderColor: props.Outline, BorderWidth: 1,
+	radius, borderWidth := float32(4), float32(1)
+	if paint := props.Paint; paint != nil {
+		if paint.Background != nil {
+			background = *paint.Background
+		}
+		if paint.BorderColor != nil {
+			outline = *paint.BorderColor
+		}
+		if paint.BorderWidth != nil {
+			borderWidth = *paint.BorderWidth
+		}
+		if paint.Radius != nil {
+			radius = *paint.Radius
+		}
+	}
+	return woxwidget.Gesture{ID: props.ID, OnTap: props.OnTap, OnTapBounds: props.OnTapBounds, OnHoverAt: onHoverAt, Child: props.Paint.paintContainer(props.ID, woxwidget.Container{
+		Width: props.Width, Height: props.Height, Radius: radius, Color: background, BorderColor: outline, BorderWidth: borderWidth,
 		Padding: woxwidget.Insets{Left: horizontalPadding, Right: horizontalPadding},
-		Child:   woxwidget.Flex{Axis: woxwidget.Horizontal, Children: children},
-	}}
+		Child:   woxwidget.Flex{Axis: woxwidget.Horizontal, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: children},
+	})}
 }
 
 // WoxDropdownIndicator builds the shared dropdown arrow without its trigger surface.

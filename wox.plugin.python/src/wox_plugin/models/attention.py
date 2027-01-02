@@ -14,6 +14,7 @@ class AttentionActionType(str, Enum):
     """Supported action types for attention items."""
 
     CHANGE_QUERY = "change_query"
+    OPEN_PLUGIN_SETTINGS = "open_plugin_settings"
 
 
 @dataclass
@@ -30,6 +31,23 @@ class AttentionAction:
             "type": self.type,
             "query": self.query,
         }
+
+
+@dataclass
+class MarkAttentionReadOption:
+    """Identify an item by the same plugin-scoped key used in push_attention."""
+
+    key: str
+
+    def to_json(self) -> str:
+        return json.dumps({"key": self.key})
+
+
+@dataclass
+class MarkAttentionReadResult:
+    """Success includes items that are already read or absent."""
+
+    success: bool = False
 
 
 @dataclass

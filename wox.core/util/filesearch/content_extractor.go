@@ -2,13 +2,18 @@ package filesearch
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
 	"sort"
 	"strings"
+	"testing"
+	"time"
 	"unicode"
+	"wox/util"
+	"wox/util/diagnostic"
 
 	pdf "github.com/ledongthuc/pdf"
 )
@@ -84,6 +89,36 @@ func readPlainContentFile(path string, maxBytes int64) (string, error) {
 // extractPDFText indexes the embedded text layer only. Scanned image-only PDFs
 // need OCR and intentionally stay outside the lightweight content index path.
 func extractPDFText(path string, maxBytes int64) (string, error) {
+	if testing.Testing() {
+		return extractPDFTextDirect(path, maxBytes)
+	}
+	return extractPDFTextViaHelper(context.Background(), path, maxBytes)
+}
+
+func extractPDFTextDirect(path string, maxBytes int64) (text string, err error) {
+	if maxBytes <= 0 {
+		return "", nil
+	}
+
+	ctx := util.NewTraceContext()
+	started := time.Now()
+	pageNum := 0
+	// Log before entering the parser: fatal OOMs cannot run deferred error logging.
+	util.GetLogger().Info(ctx, fmt.Sprintf("PDF content extraction started: pathKind=%s", diagnostic.PathKind(path)))
+	defer func() {
+		// Page lookup also uses panic-based errors, outside GetPlainText's recovery.
+		if recovered := recover(); recovered != nil {
+			text = ""
+			err = fmt.Errorf("PDF parser panic: %v", recovered)
+		}
+		if err != nil {
+			err = fmt.Errorf("extract PDF %q page %d: %w", path, pageNum, err)
+			util.GetLogger().Warn(ctx, fmt.Sprintf("PDF content extraction failed: pathKind=%s page=%d elapsed=%s error=%s", diagnostic.PathKind(path), pageNum, time.Since(started), diagnostic.ErrorKind(err)))
+			return
+		}
+		util.GetLogger().Info(ctx, fmt.Sprintf("PDF content extraction finished: pathKind=%s elapsed=%s textBytes=%d", diagnostic.PathKind(path), time.Since(started), len(text)))
+	}()
+
 	f, reader, err := pdf.Open(path)
 	if err != nil {
 		return "", err
@@ -92,7 +127,7 @@ func extractPDFText(path string, maxBytes int64) (string, error) {
 
 	builder := newContentTextBuilder(maxBytes)
 	fonts := map[string]*pdf.Font{}
-	for pageNum := 1; pageNum <= reader.NumPage() && !builder.Done(); pageNum++ {
+	for pageNum = 1; pageNum <= reader.NumPage() && !builder.Done(); pageNum++ {
 		page := reader.Page(pageNum)
 		if page.V.IsNull() {
 			continue

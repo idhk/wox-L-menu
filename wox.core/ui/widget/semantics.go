@@ -15,6 +15,7 @@ type semanticBehavior struct {
 	liveRegion       woxui.AccessibilityLiveRegion
 	enabled          bool
 	selected         bool
+	hovered          bool
 	checked          bool
 	expanded         bool
 	readOnly         bool
@@ -24,6 +25,7 @@ type semanticBehavior struct {
 	hasTextSelection bool
 	selectionStart   int
 	selectionEnd     int
+	textLines        []woxui.AccessibilityTextLine
 	onAction         func(action woxui.AccessibilityAction, value string) error
 }
 
@@ -57,7 +59,7 @@ func (w Keyed) layout(ctx context, available constraints) *node {
 	if w.Child == nil {
 		return &node{key: w.Key, kind: "keyed"}
 	}
-	child := w.Child.layout(ctx, available)
+	child := layoutBehaviorChild(ctx, available, w.Child)
 	child.key = w.Key
 	if child.kind == "" {
 		child.kind = "keyed"
@@ -77,18 +79,27 @@ type Semantics struct {
 	LiveRegion     woxui.AccessibilityLiveRegion
 	Disabled       bool
 	Selected       bool
+	Hovered        bool
 	Checked        bool
 	Expanded       bool
 	ReadOnly       bool
 	Protected      bool
 	Hidden         bool
 	NativeBoundary bool
-	OnAction       func(action woxui.AccessibilityAction, value string) error
-	Child          Widget
+	// HasTextSelection marks that SelectionStart/SelectionEnd are rune offsets in Value.
+	HasTextSelection bool
+	SelectionStart   int
+	SelectionEnd     int
+	OnAction         func(action woxui.AccessibilityAction, value string) error
+	Child            Widget
 }
 
 func (w Semantics) layout(ctx context, available constraints) *node {
 	child := layoutBehaviorChild(ctx, available, w.Child)
+	if child.semantic != nil && child.semantic.automationID != "" && child.semantic.automationID != w.AutomationID {
+		// Nested semantic controls must keep separate automation identities.
+		child = &node{bounds: woxui.Rect{Width: child.bounds.Width, Height: child.bounds.Height}, children: []*node{child}}
+	}
 	if w.Key != "" {
 		child.key = w.Key
 	}
@@ -96,22 +107,26 @@ func (w Semantics) layout(ctx context, available constraints) *node {
 		child.kind = "semantics"
 	}
 	child.semantic = &semanticBehavior{
-		automationID:   w.AutomationID,
-		role:           w.Role,
-		label:          w.Label,
-		description:    w.Description,
-		value:          w.Value,
-		actions:        append([]woxui.AccessibilityAction(nil), w.Actions...),
-		liveRegion:     w.LiveRegion,
-		enabled:        !w.Disabled,
-		selected:       w.Selected,
-		checked:        w.Checked,
-		expanded:       w.Expanded,
-		readOnly:       w.ReadOnly,
-		protected:      w.Protected,
-		hidden:         w.Hidden,
-		nativeBoundary: w.NativeBoundary,
-		onAction:       w.OnAction,
+		automationID:     w.AutomationID,
+		role:             w.Role,
+		label:            w.Label,
+		description:      w.Description,
+		value:            w.Value,
+		actions:          append([]woxui.AccessibilityAction(nil), w.Actions...),
+		liveRegion:       w.LiveRegion,
+		enabled:          !w.Disabled,
+		selected:         w.Selected,
+		hovered:          w.Hovered,
+		checked:          w.Checked,
+		expanded:         w.Expanded,
+		readOnly:         w.ReadOnly,
+		protected:        w.Protected,
+		hidden:           w.Hidden,
+		nativeBoundary:   w.NativeBoundary,
+		hasTextSelection: w.HasTextSelection,
+		selectionStart:   w.SelectionStart,
+		selectionEnd:     w.SelectionEnd,
+		onAction:         w.OnAction,
 	}
 	return child
 }
@@ -194,6 +209,7 @@ type EditableText struct {
 	SelectionStart   int
 	SelectionEnd     int
 	HasTextSelection bool
+	TextLines        []woxui.AccessibilityTextLine
 	FocusRingColor   woxui.Color
 	FocusRingRadius  float32
 	FocusRingOutsets Insets
@@ -283,12 +299,20 @@ func (w EditableText) layout(ctx context, available constraints) *node {
 		child.semantic.selectionStart = w.SelectionStart
 		child.semantic.selectionEnd = w.SelectionEnd
 	}
+	if len(w.TextLines) > 0 {
+		child.semantic.textLines = append([]woxui.AccessibilityTextLine(nil), w.TextLines...)
+	}
 	return child
 }
 
+// layoutBehaviorChild isolates retained roots from mutations by outer behavior widgets.
 func layoutBehaviorChild(ctx context, available constraints, child Widget) *node {
 	if child == nil {
 		return &node{bounds: woxui.Rect{Width: available.width, Height: available.height}}
 	}
-	return child.layout(ctx, available)
+	result := child.layout(ctx, available)
+	if result.boundary != nil {
+		return &node{bounds: woxui.Rect{Width: result.bounds.Width, Height: result.bounds.Height}, children: []*node{result}}
+	}
+	return result
 }

@@ -1,32 +1,12 @@
-# Theme Generation
+# Creating Themes with AI Agents
 
-AI theme generation creates a Wox theme from a short description. Configure [AI Settings](./settings.md) first.
+Wox uses external AI coding agents to design, validate, and install themes — the same workflow used for plugins.
 
-## Generate a Theme
+1. Run `theme create` in Wox (optionally followed by your idea, e.g. `theme create monochrome ink paper`) and press Enter to copy the creation prompt.
+2. Paste the prompt into your AI coding agent. It guides the agent to fetch the latest `wox-theme-creator` skill (with a fallback to the copy bundled in your Wox data directory).
+3. Enable **Settings → General → Developer → Local HTTP API**. On supported builds, have the agent render the draft with `scripts/preview_wox_theme.py ./theme.json ./preview.png --state searching --time-ms 500 --seed 42`. Compare idle, search, actions and preview scenes before installing. Examine the PNG and the diagnostic hints together.
+4. Once the draft is ready, use `scripts/install_wox_theme.py` or `POST /api/v1/themes/install` to install and apply it. Check live transparency and interaction on the target desktop.
 
-Open Wox and run:
+See [Local HTTP API](../usage/local-api.md#preview-a-theme) for request and response details.
 
-```text
-theme ai dark graphite with teal accents
-```
-
-Try prompts that describe contrast, mood, and accent colors:
-
-```text
-theme ai light theme, warm background, blue accent, low contrast borders
-theme ai high contrast black theme with orange selection
-theme ai macOS style translucent gray with green accent
-```
-
-![AI Theme](/images/ai_theme.jpg)
-
-## Review Before Keeping
-
-AI-generated themes can be close but still need judgment. Check:
-
-- Search text is readable in normal and selected states.
-- The selected result is obvious.
-- Subtitles, tails, and action labels have enough contrast.
-- The theme still works in the window size you normally use.
-
-If the generated theme is not right, run another prompt with more concrete color and contrast instructions.
+The built-in Settings Theme Editor and `theme ai` command have been removed. Use **Settings → Installed Themes** to browse, apply, and create Auto (light/dark) theme pairs.

@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
-	"time"
 
 	"wox/test/automationdriver"
 	"wox/test/smoke"
@@ -18,15 +18,15 @@ import (
 )
 
 // Test007LauncherQueryShellCommandSettings verifies configured commands remain executable through add, edit, and delete.
-// Flow: add a Python command in Shell settings -> run it -> edit and rerun it -> delete it and query again.
-// Evidence: the command artifact changes from added to edited, then the deleted alias has no result.
+// Flow: run a default-enabled preset, opt it into selection queries, then invoke it on two files.
+// Evidence: the output contains both selected paths and the deleted alias disappears from search.
 func Test007LauncherQueryShellCommandSettings(t *testing.T) {
 	const alias = "woxsmoketable"
 
 	smoke.Case(t, func(ctx context.Context, client *automationdriver.Client) {
 		artifactPath := filepath.Join(os.Getenv(automationdriver.SharedDataDirectoryEnvironment), "shell-command-settings-smoke.txt")
 		addedCommand := fmt.Sprintf("open(%q, \"w\").write(%q)", artifactPath, "added")
-		editedCommand := fmt.Sprintf("open(%q, \"w\").write(%q)", artifactPath, "edited")
+		editedCommand := fmt.Sprintf(`open(%q, "wb").write("\n".join({wox:selected_file}).encode("utf-8"))`, artifactPath)
 
 		openShellCommandSettings(t, ctx, client)
 		if err := client.Perform(ctx, "plugin-settings-field-3-add", woxui.AccessibilityActionActivate, ""); err != nil {
@@ -36,15 +36,6 @@ func Test007LauncherQueryShellCommandSettings(t *testing.T) {
 		setFormTableRowText(t, ctx, client, 0, alias)
 		setFormTableRowText(t, ctx, client, 1, addedCommand)
 		smoke.SelectSettingChoiceByLabel(t, ctx, client, "form-table-row-field-2", "Python")
-		if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-			_, found := automationdriver.Find(snapshot, "form-table-row-field-4")
-			return found
-		}); err != nil {
-			t.Fatalf("wait for Shell command enabled field: %v", err)
-		}
-		if err := client.Perform(ctx, "form-table-row-field-4", woxui.AccessibilityActionToggle, ""); err != nil {
-			t.Fatalf("enable Shell command row: %v", err)
-		}
 		if err := client.Perform(ctx, "form-table-row-save", woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("save added Shell command: %v", err)
 		}
@@ -60,32 +51,50 @@ func Test007LauncherQueryShellCommandSettings(t *testing.T) {
 		}
 		waitForFormTableRowEditor(t, ctx, client)
 		setFormTableRowText(t, ctx, client, 1, editedCommand)
+		if err := client.Perform(ctx, "form-table-row-field-6", woxui.AccessibilityActionToggle, ""); err != nil {
+			t.Fatalf("enable selection queries for preset: %v", err)
+		}
 		if err := client.Perform(ctx, "form-table-row-save", woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("save edited Shell command: %v", err)
 		}
 		waitForShellCommandRow(t, ctx, client)
 		confirmShellCommandRowPersisted(t, ctx, client, "editing", editedCommand)
 
-		runConfiguredShellCommand(t, ctx, client, alias, artifactPath, "edited")
+		files := []string{filepath.Join(t.TempDir(), "first file.txt"), filepath.Join(t.TempDir(), "second.txt")}
+		for _, path := range files {
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := client.OpenFileSelectionQuery(ctx, files); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WaitForWindowState(ctx, "selection", func(state automationdriver.WindowState) bool { return state.Exists && state.Visible }); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.FocusInstance(ctx, "selection"); err != nil {
+			t.Fatal(err)
+		}
+		resultID := waitForShellResult(t, ctx, client, alias)
+		if err := client.Perform(ctx, resultID, woxui.AccessibilityActionActivate, ""); err != nil {
+			t.Fatal(err)
+		}
+		smoke.WaitForFile(t, ctx, artifactPath, func(data []byte) bool { return string(data) == strings.Join(files, "\n") })
+		if err := client.FocusInstance(ctx, "primary"); err != nil {
+			t.Fatal(err)
+		}
 
 		openShellCommandSettings(t, ctx, client)
 		waitForShellCommandRow(t, ctx, client)
 		if err := client.Perform(ctx, "plugin-settings-field-3-row-0-delete", woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("delete Shell command row: %v", err)
 		}
-		if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-			_, found := automationdriver.Find(snapshot, "form-table-delete-confirm")
-			return found
-		}); err != nil {
-			t.Fatalf("wait for Shell command delete confirmation: %v", err)
-		}
-		if err := client.Perform(ctx, "form-table-delete-confirm", woxui.AccessibilityActionActivate, ""); err != nil {
+		if err := client.Perform(ctx, "plugin-settings-field-3-row-0-delete", woxui.AccessibilityActionActivate, ""); err != nil {
 			t.Fatalf("confirm Shell command deletion: %v", err)
 		}
 		if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 			_, rowFound := automationdriver.Find(snapshot, "plugin-settings-field-3-row-0-edit")
-			_, dialogFound := automationdriver.Find(snapshot, "form-table-delete-dialog")
-			return !rowFound && !dialogFound
+			return !rowFound
 		}); err != nil {
 			t.Fatalf("wait for Shell command row deletion: %v", err)
 		}
@@ -159,9 +168,10 @@ func confirmShellCommandRowPersisted(t *testing.T, ctx context.Context, client *
 	if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 		command, commandFound := automationdriver.Find(snapshot, "form-table-row-field-1")
 		interpreter, interpreterFound := automationdriver.Find(snapshot, "form-table-row-field-2")
-		enabled, enabledFound := automationdriver.Find(snapshot, "form-table-row-field-4")
+		disabled, disabledFound := automationdriver.Find(snapshot, "form-table-row-field-4")
 		silent, silentFound := automationdriver.Find(snapshot, "form-table-row-field-5")
-		return commandFound && command.Value == expectedCommand && interpreterFound && interpreter.Value == "Python" && enabledFound && enabled.Checked && silentFound && !silent.Checked
+		selection, selectionFound := automationdriver.Find(snapshot, "form-table-row-field-6")
+		return selectionFound && selection.Checked == (operation == "editing") && commandFound && command.Value == expectedCommand && interpreterFound && interpreter.Value == "Python" && disabledFound && !disabled.Checked && silentFound && !silent.Checked
 	}); err != nil {
 		t.Fatalf("confirm Shell command values after %s: %v", operation, err)
 	}
@@ -177,10 +187,11 @@ func confirmShellCommandRowPersisted(t *testing.T, ctx context.Context, client *
 func waitForShellCommandRow(t *testing.T, ctx context.Context, client *automationdriver.Client) {
 	t.Helper()
 	if _, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
-		_, editFound := automationdriver.Find(snapshot, "plugin-settings-field-3-row-0-edit")
-		_, deleteFound := automationdriver.Find(snapshot, "plugin-settings-field-3-row-0-delete")
+		add, addFound := automationdriver.Find(snapshot, "plugin-settings-field-3-add")
+		edit, editFound := automationdriver.Find(snapshot, "plugin-settings-field-3-row-0-edit")
+		remove, deleteFound := automationdriver.Find(snapshot, "plugin-settings-field-3-row-0-delete")
 		_, editorFound := automationdriver.Find(snapshot, "form-table-row-save")
-		return editFound && deleteFound && !editorFound
+		return addFound && add.Enabled && editFound && edit.Enabled && deleteFound && remove.Enabled && !editorFound
 	}); err != nil {
 		t.Fatalf("wait for Shell command row: %v", err)
 	}
@@ -195,19 +206,14 @@ func runConfiguredShellCommand(t *testing.T, ctx context.Context, client *automa
 	if err := client.PressKey(ctx, woxui.KeyEnter, 0); err != nil {
 		t.Fatalf("execute configured Shell command %q: %v", alias, err)
 	}
+	lastRunTemplate := smoke.LocalizedText(t, ctx, client, "plugin_shell_command_last_run")
 	snapshot, err := client.WaitFor(ctx, func(snapshot woxwidget.AutomationSnapshot) bool {
 		resultID, found := shellResult(snapshot, alias)
 		if !found {
 			return false
 		}
 		result, found := automationdriver.Find(snapshot, resultID)
-		if !found {
-			return false
-		}
-		if _, parseErr := time.Parse("2006-01-02 15:04:05", result.Description); parseErr != nil {
-			return false
-		}
-		return true
+		return found && isShellLastRunDescription(result.Description, lastRunTemplate)
 	})
 	if err != nil {
 		t.Fatalf("wait for configured Shell command %q completion: %v", alias, err)

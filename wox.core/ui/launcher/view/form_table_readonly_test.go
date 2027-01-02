@@ -15,18 +15,35 @@ func TestReadonlyFormTableRowDisablesOperationActions(t *testing.T) {
 		ID: "roots", EditLabel: "Edit", CloneLabel: "Clone", DeleteLabel: "Delete",
 		EditIcon: icon, CloneIcon: icon, DeleteIcon: icon,
 		DisabledEditIcon: disabledIcon, DisabledCloneIcon: disabledIcon, DisabledDeleteIcon: disabledIcon,
-		Theme: woxcomponent.Theme{},
+		Theme: woxcomponent.ControlTheme{},
 	}, FormTableRow{Index: -1, ReadOnly: true}, 130, false).(woxwidget.Container)
 	actions := cell.Child.(woxwidget.Align).Child.(woxwidget.Flex)
 	if len(actions.Children) != 3 {
 		t.Fatalf("readonly operation count = %d, want the same edit, clone, and delete buttons", len(actions.Children))
 	}
 	for index, action := range actions.Children {
-		button := action.(woxwidget.Stateful).Widget.(woxcomponent.IconButtonProps)
+		button := formTableOperationIconButton(action)
 		glyph, _ := button.Icon.(woxwidget.Image)
 		if !button.Disabled || button.OnTap != nil || button.HoverBackground.A != 0 || glyph.Source != disabledIcon {
 			t.Fatalf("readonly action %d = %+v, want a visible faded disabled icon button", index, button)
 		}
+	}
+}
+
+func TestReadonlyFormTableGivesLeftoverWidthToFlexibleColumn(t *testing.T) {
+	columns := []FormTableColumn{{Label: "Name", Width: 140}, {Label: "Description"}, {Label: "Enabled", Width: 50}}
+	widths := formTableColumnWidthsWithOperation(columns, 800, false)
+	if widths[2] > 70 {
+		t.Fatalf("enabled column width = %.0f, want a compact switch column", widths[2])
+	}
+	if widths[1] < 500 {
+		t.Fatalf("description column width = %.0f, want leftover space", widths[1])
+	}
+
+	beforeEnabled := widths[2]
+	formTableExpandFlexibleColumn(columns, widths, 120)
+	if widths[2] != beforeEnabled {
+		t.Fatalf("enabled column grew to %.0f after leftover expansion", widths[2])
 	}
 }
 
@@ -38,9 +55,9 @@ func TestReadonlyFormTableUsesFullWidthAndCellTooltip(t *testing.T) {
 	}
 
 	icon := &woxui.Image{}
-	cell := formTableDataCellAt(FormTableFieldProps{ID: "notes", InfoIcon: icon, Theme: woxcomponent.Theme{}}, 2, 1, FormTableCell{Text: "Platform sync", Tooltip: "Per platform"}, 220, false)
-	alignment := cell.(woxwidget.Container).Child.(woxwidget.Align)
-	content := alignment.Child.(woxwidget.Flex)
+	cell := formTableDataCellAt(FormTableFieldProps{ID: "notes", InfoIcon: icon, Theme: woxcomponent.ControlTheme{}}, FormTableRow{}, 2, 1, FormTableCell{Text: "Platform sync", Tooltip: "Per platform"}, 220, false)
+	_, alignment, raw := formTableDataCellSlot(t, cell)
+	content := formTableDataCellInner(raw).(woxwidget.Flex)
 	if len(content.Children) != 2 {
 		t.Fatalf("tooltip cell children = %d, want text and shared tooltip trigger", len(content.Children))
 	}
@@ -62,17 +79,17 @@ func TestReadonlyFormTableUsesFullWidthAndCellTooltip(t *testing.T) {
 
 func TestFormTableCellSupportsCustomContent(t *testing.T) {
 	child := woxwidget.Text{Value: "Restore"}
-	cell := formTableDataCell(FormTableFieldProps{Theme: woxcomponent.Theme{}}, FormTableCell{Child: child}, 220).(woxwidget.Container)
-	content, ok := cell.Child.(woxwidget.Align)
-	if !ok || content.Width != 206 || content.Height != tableSurfaceRowHeight || content.Vertical != 0.5 || cell.Padding.Top != 0 {
+	cell := formTableDataCell(FormTableFieldProps{Theme: woxcomponent.ControlTheme{}}, FormTableCell{Child: child}, 220).(woxwidget.Container)
+	_, content, inner := formTableDataCellSlot(t, cell)
+	if content.Width != 196 || cell.Padding.Top != 0 || formTableDataCellInner(inner) != child {
 		t.Fatalf("custom table cell alignment = %#v with padding top %.0f, want a full-height centered slot", cell.Child, cell.Padding.Top)
 	}
 }
 
 func TestFormTableCellUsesRequestedIconSize(t *testing.T) {
-	cell := formTableDataCell(FormTableFieldProps{Theme: woxcomponent.Theme{}}, FormTableCell{Icon: &woxui.Image{}, IconSize: 24}, 120).(woxwidget.Container)
-	alignment := cell.Child.(woxwidget.Align)
-	content := alignment.Child.(woxwidget.Flex)
+	cell := formTableDataCell(FormTableFieldProps{Theme: woxcomponent.ControlTheme{}}, FormTableCell{Icon: &woxui.Image{}, IconSize: 24}, 120).(woxwidget.Container)
+	_, alignment, raw := formTableDataCellSlot(t, cell)
+	content := formTableDataCellInner(raw).(woxwidget.Flex)
 	icon := content.Children[0].(woxwidget.Image)
 
 	if icon.Width != 24 || icon.Height != 24 || cell.Padding.Top != 0 || alignment.Height != tableSurfaceRowHeight || alignment.Vertical != 0.5 {
@@ -81,7 +98,7 @@ func TestFormTableCellUsesRequestedIconSize(t *testing.T) {
 }
 
 func TestFormTableListRowCentersLabel(t *testing.T) {
-	list := FormTableList(FormTableListProps{Width: 240, Height: 180, Rows: []string{"shortcut"}, Theme: woxcomponent.Theme{}}).(woxwidget.Flex)
+	list := FormTableList(FormTableListProps{Width: 240, Height: 180, Rows: []string{"shortcut"}, Theme: woxcomponent.ControlTheme{}}).(woxwidget.Flex)
 	scroll := list.Children[0].(woxwidget.Stateful).Widget.(woxcomponent.ScrollViewProps)
 	row := scroll.Content.(woxwidget.Flex).Children[0].(woxwidget.Gesture).Child.(woxwidget.Container)
 	if row.Padding.Top != 0 || row.Padding.Bottom != 0 {
@@ -95,7 +112,7 @@ func TestFormTableListRowCentersLabel(t *testing.T) {
 
 func TestFormTableHeaderCellCentersLabel(t *testing.T) {
 	icon := &woxui.Image{}
-	cell := formTableHeaderCell(FormTableFieldProps{ID: "commands", InfoIcon: icon, Theme: woxcomponent.Theme{}}, FormTableColumn{Label: "快捷键", Tooltip: "alias tip"}, 160, 0).(woxwidget.Container)
+	cell := formTableHeaderCell(FormTableFieldProps{ID: "commands", InfoIcon: icon, Theme: woxcomponent.ControlTheme{}}, FormTableColumn{Label: "快捷键", Tooltip: "alias tip"}, 160, 0).(woxwidget.Container)
 	if cell.Padding.Top != 0 || cell.Padding.Bottom != 0 {
 		t.Fatalf("header padding = %#v, want horizontal insets only", cell.Padding)
 	}
@@ -104,11 +121,11 @@ func TestFormTableHeaderCellCentersLabel(t *testing.T) {
 		t.Fatalf("header alignment = %#v, want a full-height centered slot", cell.Child)
 	}
 	content := alignment.Child.(woxwidget.Flex)
-	if content.CrossAxisAlignment != woxwidget.CrossAxisCenter {
+	if content.CrossAxisAlignment != woxwidget.CrossAxisCenter || len(content.Children) != 1 {
 		t.Fatalf("header row alignment = %v, want vertical center", content.CrossAxisAlignment)
 	}
 	label := content.Children[0].(woxwidget.TextBlock)
-	if label.Height != 18 || label.LineHeight != 18 || label.AlignmentY != 0.5 {
-		t.Fatalf("header label slot = height %v line height %v alignment %v, want an 18px optically centered slot", label.Height, label.LineHeight, label.AlignmentY)
+	if label.Height != 0 || label.LineHeight != 0 || label.MinLineHeight != 18 || label.AlignmentY != 0.5 {
+		t.Fatalf("header text = %+v, want a measured line with an 18-unit minimum", label)
 	}
 }

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image/png"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,40 +16,46 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"wox/account"
+	"wox/ai"
 	"wox/analytics"
 	"wox/common"
-	"wox/diagnostic"
+	"wox/common/icons"
+	"wox/developerapi"
 	corehotkey "wox/hotkey"
 	"wox/i18n"
 	"wox/plugin"
-	dictationplugin "wox/plugin/system/dictation"
-	"wox/plugin/system/shell/terminal"
 	"wox/privacy"
 	"wox/resource"
 	"wox/setting"
+	"wox/supervisor"
 	"wox/ui/contract"
+	"wox/ui/omarchytheme"
+	"wox/ui/pluginwindow"
 	woxui "wox/ui/runtime"
 	"wox/updater"
 	"wox/util"
 	"wox/util/appearance"
-	"wox/util/autostart"
+	"wox/util/clipboard"
+	"wox/util/diagnostic"
 	"wox/util/fuzzymatch"
 	utilhotkey "wox/util/hotkey"
 	"wox/util/ime"
 	"wox/util/keyboard"
 	"wox/util/osvariant"
+	"wox/util/overlay/confettioverlay"
+	"wox/util/permission"
+	"wox/util/processmemory"
 	"wox/util/screen"
 	"wox/util/selection"
+	"wox/util/shell"
+	"wox/util/sqlitememory"
 	"wox/util/tray"
 	"wox/util/window"
 
-	"github.com/Masterminds/semver/v3"
-	"github.com/fsnotify/fsnotify"
 	"github.com/google/uuid"
-	"github.com/mitchellh/go-homedir"
-	cp "github.com/otiai10/copy"
 	"github.com/samber/lo"
 )
 
@@ -59,34 +65,62 @@ var logger *util.Log
 
 const mainHotkeyRegistrationToolbarMessageID = "wox-main-hotkey-registration-failed"
 
+type resolvedThemeCacheEntry struct {
+	revision  uint64
+	targetKey string
+	theme     common.Theme
+}
+
 type Manager struct {
-	hotkeyService      *corehotkey.Service
-	ui                 common.UI
-	viewMu             sync.RWMutex
-	primaryView        contract.View
-	views              map[string]contract.View
-	serverPort         int
-	themes             *util.HashMap[string, common.Theme]
+	activeQueries *util.HashMap[string, *sessionQuery]
+	hotkeyService *corehotkey.Service
+	ui            common.UI
+	viewMu        sync.RWMutex
+	primaryView   contract.View
+	views         map[string]contract.View
+
+	themes         *util.HashMap[string, common.Theme]
+	resolvedThemes *util.HashMap[string, resolvedThemeCacheEntry]
+	themeRevision  atomic.Uint64
+	themeFileIDs   *util.HashMap[string, string]
+	// Only the most recently selected file-backed document stays warm.
+	selectedFileTheme atomic.Pointer[resolvedThemeCacheEntry]
+	themePaths        *util.HashMap[string, string]
+	themeReloadTimers *util.HashMap[string, *time.Timer]
+	themeWatchIgnored *util.HashMap[string, int64]
+	// themeWatchMu serializes package replacement with watch changes. The callback releases
+	// a package's subscriptions and returns a function that watches its final directory again.
+	themeWatchMu       sync.Mutex
+	themeWatchSuspend  func(string) func()
 	systemThemeIds     []string
 	isUIReadyHandled   bool
 	isSystemDark       bool
 	exitOnce           sync.Once
 	hyprlandToggleMu   sync.Mutex
 	hyprlandToggleLast time.Time
+	omarchyReloadMu    sync.Mutex
+	omarchyReloadTimer *time.Timer
+	hiddenTrimMu       sync.Mutex
+	cancelHiddenTrim   context.CancelFunc
 
-	activeWindowSnapshot    common.ActiveWindowSnapshot // cached active window snapshot
-	activeWindowSnapshotMu  sync.RWMutex
-	activeWindowSnapshotSeq uint64
-	pendingStartupNotify    *common.NotifyMsg
-	mainHotkeyWarningMu     sync.RWMutex
-	mainHotkeyWarning       string
-	trayEmojiWarmMu         sync.Mutex
-	trayEmojiWarmInFlight   map[string]struct{}
+	activeWindowSnapshot        common.ActiveWindowSnapshot // cached active window snapshot
+	activeWindowSnapshotMu      sync.RWMutex
+	activeWindowSnapshotSeq     uint64
+	pendingStartupToast         *common.ToastMsg
+	pendingStartupConfetti      bool
+	mainHotkeyWarningMu         sync.RWMutex
+	mainHotkeyWarning           string
+	mainHotkeyRegistrationError string
+	startupHotkeysPending       atomic.Bool
+	trayEmojiWarmMu             sync.Mutex
+	trayEmojiWarmInFlight       map[string]struct{}
+	trayMu                      sync.Mutex
+	trayVisible                 bool
 }
 
 func GetUIManager() *Manager {
 	managerOnce.Do(func() {
-		managerInstance = &Manager{}
+		managerInstance = &Manager{activeQueries: util.NewHashMap[string, *sessionQuery]()}
 		managerInstance.hotkeyService = corehotkey.NewService(corehotkey.Callbacks{
 			OnMain: func(combineKey string) {
 				managerInstance.handleMainHotkeyTrigger(combineKey)
@@ -97,33 +131,28 @@ func GetUIManager() *Manager {
 			OnQuery: func(combineKey string, queryHotkey setting.QueryHotkey) {
 				managerInstance.handleQueryHotkeyTrigger(combineKey, queryHotkey)
 			},
-			OnDictationHoldPress: func(ctx context.Context, actionID string) {
-				managerInstance.handleDictationHotkeyPress(ctx, actionID)
+			OnResult: func(combineKey string, binding setting.ResultBinding) {
+				managerInstance.handleResultBindingHotkeyTrigger(combineKey, binding)
 			},
-			OnDictationHoldRelease: func(ctx context.Context, actionID string) {
-				managerInstance.handleDictationHotkeyRelease(ctx, actionID)
-			},
-			OnDictationPressAction: func(ctx context.Context, actionID string) {
-				managerInstance.handleDictationHotkeyPressAction(ctx, actionID)
-			},
+			QueryCanTriggerBeforeRelease: queryCanTriggerBeforeRelease,
 		})
-		managerInstance.ui = &uiImpl{
-			isVisible:       false, // Initially hidden
-			isInSettingView: false,
-		}
-		terminal.GetSessionManager().SetEmitter(terminal.EventEmitter{
-			Chunk: func(ctx context.Context, uiSessionID string, chunk terminal.TerminalChunk) {
-				managerInstance.applyTerminalChunk(ctx, uiSessionID, chunk)
-			},
-			State: func(ctx context.Context, uiSessionID string, state terminal.SessionState) {
-				managerInstance.applyTerminalState(ctx, uiSessionID, state)
-			},
-		})
+		managerInstance.ui = &uiImpl{}
 		managerInstance.themes = util.NewHashMap[string, common.Theme]()
+		managerInstance.resolvedThemes = util.NewHashMap[string, resolvedThemeCacheEntry]()
+		managerInstance.themeFileIDs = util.NewHashMap[string, string]()
+		managerInstance.themePaths = util.NewHashMap[string, string]()
+		managerInstance.themeReloadTimers = util.NewHashMap[string, *time.Timer]()
+		managerInstance.themeWatchIgnored = util.NewHashMap[string, int64]()
 		logger = util.GetLogger()
-		// Inject the UI Manager as the dictation hotkey registrar to break the
-		// import cycle between ui and plugin/system/dictation.
-		dictationplugin.SetHotkeyRegistrar(managerInstance)
+		plugin.SetProcessReviewPresenter(showProcessReview)
+		plugin.SetNetworkPermissionReviewPresenter(showNetworkPermissionReview)
+		plugin.SetFilesystemPermissionReviewPresenter(showFilesystemPermissionReview)
+		plugin.SetWindowFactory(func(id string, option plugin.CreateWindowOption, emit func(plugin.WindowEvent), translate func(string) string) (plugin.WindowDriver, error) {
+			return pluginwindow.CreateWithWorkArea(id, option, emit, pluginWindowWorkArea, translate)
+		})
+		plugin.SetHotkeyBindingApplier(managerInstance.hotkeyService.ApplyPluginBindings)
+		plugin.GetPluginManager().SetResultBindingApplier(managerInstance.applyResultBindings)
+		selection.SetInternalSelectedTextProvider(woxui.SelectedTextFromFocusedWindow)
 	})
 	return managerInstance
 }
@@ -137,12 +166,58 @@ func (m *Manager) AttachView(view contract.View) {
 		m.views[view.SessionID()] = view
 	}
 	m.viewMu.Unlock()
+	if view != nil {
+		// Plugin init can publish unread counts before the launcher view exists.
+		plugin.PublishAttentionUnreadCount(util.NewTraceContext())
+	}
 }
 
 func (m *Manager) getView() contract.View {
 	m.viewMu.RLock()
 	defer m.viewMu.RUnlock()
 	return m.primaryView
+}
+
+// MemoryDiagnostics sums memory explicitly owned by the active UI views.
+func (m *Manager) MemoryDiagnostics() (decodedImageBytes, rendererBytes uint64) {
+	m.viewMu.RLock()
+	views := make([]contract.View, 0, len(m.views)+1)
+	if len(m.views) > 0 {
+		for _, view := range m.views {
+			views = append(views, view)
+		}
+	} else if m.primaryView != nil {
+		views = append(views, m.primaryView)
+	}
+	m.viewMu.RUnlock()
+
+	for _, view := range views {
+		if reporter, ok := view.(interface{ MemoryDiagnostics() (uint64, uint64) }); ok {
+			images, renderer := reporter.MemoryDiagnostics()
+			decodedImageBytes += images
+			rendererBytes += renderer
+		}
+	}
+	return decodedImageBytes, rendererBytes
+}
+
+// GPUMemoryUsage describes graphics memory the driver attributes to the Wox process. It mirrors
+// the runtime layer's type so plugins can read renderer diagnostics without depending on the
+// native UI runtime package.
+type GPUMemoryUsage struct {
+	SystemBytes          uint64
+	SystemBudgetBytes    uint64
+	DedicatedBytes       uint64
+	DedicatedBudgetBytes uint64
+	UnifiedMemory        bool
+	Available            bool
+}
+
+// GPUMemoryDiagnostics reports what the graphics driver currently attributes to this process.
+// System usage is the driver's VidMm / shared-system total. On Windows those pages are
+// kernel-managed and must not be treated as a subset of the process private working set.
+func (m *Manager) GPUMemoryDiagnostics() GPUMemoryUsage {
+	return GPUMemoryUsage(woxui.ProcessGPUMemoryUsage())
 }
 
 // RegisterView adds one secondary launcher without changing the primary command target.
@@ -163,6 +238,7 @@ func (m *Manager) UnregisterView(sessionID string) {
 	if sessionID == "" {
 		return
 	}
+	m.cancelSessionQuery(sessionID)
 	m.viewMu.Lock()
 	if m.primaryView == nil || m.primaryView.SessionID() != sessionID {
 		delete(m.views, sessionID)
@@ -171,57 +247,52 @@ func (m *Manager) UnregisterView(sessionID string) {
 }
 
 func (m *Manager) getViewForSession(sessionID string) contract.View {
+	if util.IsHeadlessSession(sessionID) {
+		return nil
+	}
 	m.viewMu.RLock()
 	defer m.viewMu.RUnlock()
-	if sessionID != "" {
-		if view := m.views[sessionID]; view != nil {
-			return view
-		}
+	// Only untargeted and Core-initiated calls implicitly target the launcher.
+	if sessionID == "" || strings.HasPrefix(sessionID, "core-") {
+		return m.primaryView
 	}
-	return m.primaryView
-}
-
-func (m *Manager) applyTerminalChunk(ctx context.Context, uiSessionID string, chunk terminal.TerminalChunk) {
-	view := m.getViewForSession(uiSessionID)
-	if view == nil {
-		logger.Warn(ctx, "UI view not ready, skipping terminal chunk")
-		return
-	}
-	if err := view.ApplyTerminalChunk(ctx, uiSessionID, chunk); err != nil {
-		logger.Error(ctx, fmt.Sprintf("apply terminal UI chunk failed: %v", err))
-	}
-}
-
-func (m *Manager) applyTerminalState(ctx context.Context, uiSessionID string, state terminal.SessionState) {
-	view := m.getViewForSession(uiSessionID)
-	if view == nil {
-		logger.Warn(ctx, "UI view not ready, skipping terminal state")
-		return
-	}
-	if err := view.ApplyTerminalState(ctx, uiSessionID, state); err != nil {
-		logger.Error(ctx, fmt.Sprintf("apply terminal UI state failed: %v", err))
-	}
-}
-
-// CollectDictationHotkeys implements the dictation.HotkeyRegistrar interface.
-func (m *Manager) CollectDictationHotkeys(ctx context.Context, bindings []corehotkey.DictationBinding, registerNow bool) {
-	if err := m.hotkeyService.UpdateDictationBindings(ctx, bindings, registerNow); err != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to update dictation hotkeys: %s", err.Error()))
-	}
+	return m.views[sessionID]
 }
 
 // CollectWoxSettingHotkeys collects startup Wox-setting hotkeys before plugins load.
 func (m *Manager) CollectWoxSettingHotkeys(ctx context.Context, woxSetting *setting.WoxSetting) {
-	m.hotkeyService.CollectWoxSettings(ctx, woxSetting)
+	m.hotkeyService.CollectWoxSettings(ctx, corehotkey.WoxConfigFromSetting(woxSetting), util.IsKDEWayland())
+}
+
+// RegisterStartupHotkeys lets desktops with session-wide approvals collect plugin bindings first.
+func (m *Manager) RegisterStartupHotkeys(ctx context.Context) {
+	if util.IsKDEWayland() {
+		m.registerKDEStartupHotkeys(ctx)
+		return
+	}
+	if err := m.RegisterAllHotkeys(ctx); err != nil {
+		util.GetLogger().Error(ctx, "failed to register hotkeys: "+err.Error())
+	}
 }
 
 // RegisterAllHotkeys performs a single registration pass of all collected
 // hotkeys. This is the registration-phase entry point called after all sources
-// (Wox settings + dictation plugin) have populated the collector.
+// have populated the collector.
 func (m *Manager) RegisterAllHotkeys(ctx context.Context) error {
-	err := m.hotkeyService.RegisterAll(ctx)
-	mainHotkey := setting.GetSettingManager().GetWoxSetting(ctx).MainHotkey.Get()
-	m.syncMainHotkeyToolbarWarning(ctx, mainHotkey)
+	settings := setting.GetSettingManager().GetWoxSetting(ctx)
+	var err error
+	if settings.AnyCrossPlatformHotkeySyncEnabled() {
+		err = m.hotkeyService.ApplySyncedConfig(ctx, corehotkey.WoxConfigFromSetting(settings), nil)
+	} else {
+		err = m.hotkeyService.RegisterAll(ctx)
+	}
+	if bindingErr := m.hotkeyService.ResultBindingRegistrationError(); bindingErr != nil {
+		util.GetLogger().Warn(ctx, bindingErr.Error())
+		m.notifyResultHotkeyRegistrationFailure(ctx)
+	}
+	mainHotkey := settings.MainHotkey.Get()
+	m.syncMainHotkeyToolbarWarning(ctx, mainHotkey, err)
+	m.refreshDoctorToolbar(ctx)
 	return err
 }
 
@@ -237,6 +308,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		theme.IsInstalled = true
 		theme.IsSystem = true
 		m.themes.Store(theme.ThemeId, theme)
+		m.invalidateResolvedTheme(theme.ThemeId)
 		m.systemThemeIds = append(m.systemThemeIds, theme.ThemeId)
 	}
 
@@ -247,69 +319,52 @@ func (m *Manager) Start(ctx context.Context) error {
 		return readErr
 	}
 	for _, entry := range dirEntry {
-		if entry.IsDir() {
+		themePath := filepath.Join(userThemesDirectory, entry.Name())
+		if strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-
-		themeData, readThemeErr := os.ReadFile(userThemesDirectory + "/" + entry.Name())
+		if entry.IsDir() {
+			themePath = filepath.Join(themePath, "theme.json")
+		}
+		themeData, readThemeErr := os.ReadFile(themePath)
 		if readThemeErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to read user theme: %s, %s", entry.Name(), readThemeErr.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to read user theme: %s", diagnostic.ErrorKind(readThemeErr)))
 			continue
 		}
 
 		theme, themeErr := m.parseTheme(string(themeData))
 		if themeErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to parse user theme: %s, %s", entry.Name(), themeErr.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to parse user theme: %s", diagnostic.ErrorKind(themeErr)))
 			continue
 		}
-		m.themes.Store(theme.ThemeId, theme)
+		if err := theme.LoadThemeAssets(filepath.Dir(themePath)); err != nil {
+			util.GetLogger().Warn(ctx, fmt.Sprintf("load theme assets: %s", diagnostic.ErrorKind(err)))
+		}
+		m.rememberUserThemeFile(themePath, theme.ThemeId)
+		m.StoreTheme(theme)
 	}
 
+	// Omarchy Auto is registered only on Omarchy, before theme file watches start,
+	// so a user file cannot replace this system theme id.
+	m.loadOmarchyAutoTheme(ctx)
+	if omarchytheme.Available() {
+		util.Go(ctx, "watch omarchy theme", func() {
+			m.watchOmarchyTheme(ctx)
+		})
+	}
+
+	// Dropping a JSON into the user theme directory loads it without a restart,
+	// matching single-file plugin discovery. Built-in JSON is watched only in
+	// dev so editing resource/themes hot-reloads the active system theme.
+	util.Go(ctx, "watch user themes", func() {
+		m.startUserThemeMonitoring(ctx, userThemesDirectory)
+	})
 	if util.IsDev() {
-		var onThemeChange = func(e fsnotify.Event) {
-			var themePath = e.Name
-
-			//skip temp file
-			if strings.HasSuffix(themePath, ".json~") {
-				return
-			}
-
-			if e.Op == fsnotify.Write || e.Op == fsnotify.Create {
-				logger.Info(ctx, fmt.Sprintf("user theme changed: %s", themePath))
-				themeData, readThemeErr := os.ReadFile(themePath)
-				if readThemeErr != nil {
-					logger.Error(ctx, fmt.Sprintf("failed to read user theme: %s, %s", themePath, readThemeErr.Error()))
-					return
-				}
-
-				changedTheme, themeErr := m.parseTheme(string(themeData))
-				if themeErr != nil {
-					logger.Error(ctx, fmt.Sprintf("failed to parse user theme: %s, %s", themePath, themeErr.Error()))
-					return
-				}
-
-				//replace theme if current theme is the same
-				if _, ok := m.themes.Load(changedTheme.ThemeId); ok {
-					m.themes.Store(changedTheme.ThemeId, changedTheme)
-					logger.Info(ctx, fmt.Sprintf("theme updated: %s", changedTheme.ThemeName))
-					if m.GetCurrentTheme(ctx).ThemeId == changedTheme.ThemeId {
-						m.ChangeTheme(ctx, changedTheme)
-					}
-				}
-			}
-		}
-
-		//watch embed themes folder
 		util.Go(ctx, "watch embed themes", func() {
 			workingDirectory, wdErr := os.Getwd()
 			if wdErr == nil {
-				util.WatchDirectoryChanges(ctx, filepath.Join(workingDirectory, "resource", "ui", "themes"), onThemeChange)
+				m.startEmbedThemeMonitoring(ctx, filepath.Join(workingDirectory, "resource", "themes"))
 			}
-		})
-
-		//watch user themes folder and reload themes
-		util.Go(ctx, "watch user themes", func() {
-			util.WatchDirectoryChanges(ctx, userThemesDirectory, onThemeChange)
 		})
 	}
 
@@ -363,63 +418,71 @@ func (m *Manager) RegisterSelectionHotkey(ctx context.Context, combineKey string
 	return m.registerWoxHotkeys(ctx, config, true)
 }
 
-// handleDictationHotkeyPress finds the loaded DictationPlugin and starts
-// the recording session.
-func (m *Manager) handleDictationHotkeyPress(ctx context.Context, actionID string) {
-	sp := plugin.GetPluginManager().GetSystemPlugin("a3f7b8c2-d1e4-4f6a-9b0c-7e2d1a5f8b3e")
-	if sp == nil {
-		logger.Error(ctx, fmt.Sprintf("dictation plugin not found for hotkey press callback: action=%s", actionID))
-		return
+// RegisterQueryHotkeys re-registers all hotkeys with a new query hotkey list and fails when a
+// newly added, changed or re-enabled query hotkey could not be bound natively.
+func (m *Manager) RegisterQueryHotkeys(ctx context.Context, queryHotkeys []setting.QueryHotkey) error {
+	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+	previousConfig := corehotkey.WoxConfigFromSetting(woxSetting)
+
+	// Snapshot before registering: registerWoxHotkeys replaces the service's registered list.
+	previouslyRegistered := map[string]bool{}
+	for _, qh := range previousConfig.QueryHotkeys {
+		key := strings.TrimSpace(qh.Hotkey)
+		if key != "" && !qh.Disabled {
+			previouslyRegistered[key] = m.hotkeyService.IsRegistered(corehotkey.SourceQuery, key)
+		}
 	}
-	type dictationStarter interface {
-		StartDictation(ctx context.Context, actionID string)
+
+	config := previousConfig
+	config.QueryHotkeys = queryHotkeys
+	if err := m.registerWoxHotkeys(ctx, config, true); err != nil {
+		return err
 	}
-	if ds, ok := sp.(dictationStarter); ok {
-		ds.StartDictation(ctx, actionID)
+
+	missing := findUnregisteredQueryHotkey(previousConfig.QueryHotkeys, queryHotkeys,
+		func(key string) bool { return previouslyRegistered[key] },
+		func(key string) bool { return m.hotkeyService.IsRegistered(corehotkey.SourceQuery, key) })
+	if missing == "" {
+		return nil
 	}
+
+	registerErr := fmt.Errorf("failed to register query hotkey: %s", missing)
+	if restoreErr := m.registerWoxHotkeys(ctx, previousConfig, false); restoreErr != nil {
+		return errors.Join(corehotkey.ErrRestoreFailed, registerErr, restoreErr)
+	}
+	return registerErr
 }
 
-// handleDictationHotkeyRelease finds the loaded DictationPlugin and stops
-// the recording session, producing the recognized text.
-func (m *Manager) handleDictationHotkeyRelease(ctx context.Context, actionID string) {
-	logger.Info(ctx, fmt.Sprintf("dictation: handleDictationHotkeyRelease enter, action=%s", actionID))
-	sp := plugin.GetPluginManager().GetSystemPlugin("a3f7b8c2-d1e4-4f6a-9b0c-7e2d1a5f8b3e")
-	if sp == nil {
-		logger.Error(ctx, fmt.Sprintf("dictation plugin not found for hotkey release callback: action=%s", actionID))
-		return
+// findUnregisteredQueryHotkey returns the first enabled hotkey in next that is not registered.
+// Hotkeys that were already unavailable before the change are tolerated (once per occurrence),
+// so an unrelated synced hotkey that fails on this machine does not block editing other rows.
+func findUnregisteredQueryHotkey(previous, next []setting.QueryHotkey, wasRegistered, isRegistered func(string) bool) string {
+	previouslyUnavailable := map[string]int{}
+	for _, qh := range previous {
+		key := strings.TrimSpace(qh.Hotkey)
+		if key != "" && !qh.Disabled && !wasRegistered(key) {
+			previouslyUnavailable[key]++
+		}
 	}
-	type dictationStopper interface {
-		StopDictation(ctx context.Context, actionID string)
+	for _, qh := range next {
+		key := strings.TrimSpace(qh.Hotkey)
+		if key == "" || qh.Disabled || isRegistered(key) {
+			continue
+		}
+		if previouslyUnavailable[key] > 0 {
+			previouslyUnavailable[key]--
+			continue
+		}
+		return key
 	}
-	if ds, ok := sp.(dictationStopper); ok {
-		logger.Info(ctx, fmt.Sprintf("dictation: calling StopDictation, action=%s", actionID))
-		ds.StopDictation(ctx, actionID)
-	} else {
-		logger.Error(ctx, "dictation: plugin does not implement dictationStopper")
-	}
-}
-
-// handleDictationHotkeyPressAction finds the loaded DictationPlugin and runs
-// the press-triggered dictation action.
-func (m *Manager) handleDictationHotkeyPressAction(ctx context.Context, actionID string) {
-	sp := plugin.GetPluginManager().GetSystemPlugin("a3f7b8c2-d1e4-4f6a-9b0c-7e2d1a5f8b3e")
-	if sp == nil {
-		logger.Error(ctx, fmt.Sprintf("dictation plugin not found for hotkey callback: action=%s", actionID))
-		return
-	}
-	type dictationPressHandler interface {
-		PressDictationHotkey(ctx context.Context, actionID string)
-	}
-	if handler, ok := sp.(dictationPressHandler); ok {
-		handler.PressDictationHotkey(ctx, actionID)
-	}
+	return ""
 }
 
 // handleMainHotkeyTrigger runs the main shortcut callback shared by native and
 // portal-backed registrations.
 func (m *Manager) handleMainHotkeyTrigger(combineKey string) {
 	triggerCtx := util.NewTraceContext()
-	logger.Info(triggerCtx, fmt.Sprintf("main hotkey callback received: hotkey=%s recordingActive=%t", combineKey, m.isHotkeyRecordingActive()))
+	logger.Info(triggerCtx, fmt.Sprintf("main hotkey callback received: recordingActive=%t", m.isHotkeyRecordingActive()))
 	if m.recordHotkeyIfRecording(triggerCtx, combineKey) {
 		return
 	}
@@ -429,7 +492,7 @@ func (m *Manager) handleMainHotkeyTrigger(combineKey string) {
 	activationStartedAt := util.GetSystemTimestamp()
 	m.ui.ToggleApp(triggerCtx, common.ShowContext{
 		SelectAll:           true,
-		ShowSource:          common.ShowSourceDefault,
+		ShowSource:          common.ShowSourceMainHotkey,
 		ActivationStartedAt: activationStartedAt,
 	})
 }
@@ -438,9 +501,9 @@ func (m *Manager) handleMainHotkeyTrigger(combineKey string) {
 // native and portal-backed registrations.
 func (m *Manager) handleSelectionHotkeyTrigger(combineKey string) {
 	triggerCtx := util.NewTraceContext()
-	logger.Info(triggerCtx, fmt.Sprintf("selection hotkey callback received: hotkey=%s recordingActive=%t", combineKey, m.isHotkeyRecordingActive()))
-	if util.IsLinuxWaylandSession() {
-		logger.Info(triggerCtx, "selection hotkey ignored: selection capture is unavailable on Wayland")
+	logger.Info(triggerCtx, fmt.Sprintf("selection hotkey callback received: recordingActive=%t", m.isHotkeyRecordingActive()))
+	if !selection.SupportsSelectionQuery() {
+		logger.Info(triggerCtx, "selection hotkey ignored: selection capture is unavailable on this desktop")
 		return
 	}
 	if m.recordHotkeyIfRecording(triggerCtx, combineKey) {
@@ -452,11 +515,18 @@ func (m *Manager) handleSelectionHotkeyTrigger(combineKey string) {
 	m.QuerySelection(triggerCtx)
 }
 
+// queryCanTriggerBeforeRelease waits only when query setup needs the current selection.
+// Selection capture may simulate Ctrl+C, which the Caps hook swallows until Caps is released.
+func queryCanTriggerBeforeRelease(queryHotkey setting.QueryHotkey) bool {
+	return !strings.Contains(queryHotkey.Query, plugin.QueryVariableSelectedText) &&
+		!strings.Contains(queryHotkey.Query, plugin.QueryVariableSelectedFile)
+}
+
 // handleQueryHotkeyTrigger runs a query shortcut callback shared by native and
 // portal-backed registrations.
 func (m *Manager) handleQueryHotkeyTrigger(combineKey string, queryHotkey setting.QueryHotkey) {
 	queryCtx := util.WithCoreSessionContext(util.NewTraceContext())
-	logger.Info(queryCtx, fmt.Sprintf("query hotkey callback received: hotkey=%s query=%s recordingActive=%t", combineKey, queryHotkey.Query, m.isHotkeyRecordingActive()))
+	logger.Info(queryCtx, fmt.Sprintf("query hotkey callback received: recordingActive=%t", m.isHotkeyRecordingActive()))
 	if m.recordHotkeyIfRecording(queryCtx, combineKey) {
 		return
 	}
@@ -464,15 +534,45 @@ func (m *Manager) handleQueryHotkeyTrigger(combineKey string, queryHotkey settin
 		return
 	}
 	if err := m.triggerQueryHotkey(queryCtx, queryHotkey); err != nil {
-		logger.Error(queryCtx, fmt.Sprintf("failed to trigger query hotkey: %s", err.Error()))
+		logger.Error(queryCtx, fmt.Sprintf("failed to trigger query hotkey: %s", diagnostic.ErrorKind(err)))
 	}
+}
+
+// handleResultBindingHotkeyTrigger restores one bound result and executes it without showing Wox.
+func (m *Manager) handleResultBindingHotkeyTrigger(combineKey string, binding setting.ResultBinding) {
+	queryCtx := util.WithCoreSessionContext(util.NewTraceContext())
+	util.GetLogger().Info(queryCtx, "result binding hotkey callback received")
+	if m.recordHotkeyIfRecording(queryCtx, combineKey) {
+		return
+	}
+	if m.shouldIgnoreHotkeyTrigger(queryCtx) {
+		return
+	}
+	m.RefreshActiveWindowSnapshotBlocking(queryCtx)
+	if err := plugin.GetPluginManager().ExecuteResultBindingHotkey(queryCtx, binding); err != nil {
+		util.GetLogger().Error(queryCtx, fmt.Sprintf("failed to trigger result binding hotkey: %s", diagnostic.ErrorKind(err)))
+	}
+}
+
+// applyResultBindings registers result hotkeys first and persists only after registration succeeds.
+func (m *Manager) applyResultBindings(ctx context.Context, bindings []setting.ResultBinding) error {
+	if err := plugin.GetPluginManager().ValidateResultBindings(ctx, bindings); err != nil {
+		return err
+	}
+	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+	bindings = setting.CloneResultBindings(bindings)
+	if err := m.hotkeyService.ApplyResultBindings(ctx, bindings, func() error { return woxSetting.ResultBindings.Set(bindings) }); err != nil {
+		return err
+	}
+	m.ui.ReloadSetting(ctx)
+	return nil
 }
 
 // QuerySelection captures the current text selection and opens a Wox query for it.
 func (m *Manager) QuerySelection(ctx context.Context) {
 	newCtx := util.NewTraceContext()
-	if util.IsLinuxWaylandSession() {
-		logger.Info(newCtx, "skip selection query: selection capture is unavailable on Wayland")
+	if !selection.SupportsSelectionQuery() {
+		logger.Info(newCtx, "skip selection query: selection capture is unavailable on this desktop")
 		return
 	}
 
@@ -511,6 +611,42 @@ func selectionShowContext(hideOnLostFocus bool) common.ShowContext {
 	return common.ShowContext{ShowSource: common.ShowSourceSelection, HideOnBlur: hideOnLostFocus}
 }
 
+// showPluginPackageInstaller opens the local .wox installer from a file association.
+func (m *Manager) showPluginPackageInstaller(ctx context.Context, rawPath string) {
+	filePath, ok := util.PluginPackagePathFromArg(rawPath)
+	if !ok {
+		logger.Warn(ctx, "ignored plugin package install deeplink with an invalid path")
+		return
+	}
+
+	// Hide-on-blur would close the installer when Explorer/Finder refocuses
+	// after a double-click, before the user can confirm the install.
+	m.RefreshActiveWindowSnapshot(ctx)
+	// File-open deeplinks belong to the primary launcher, even though their
+	// payload uses a selection query to offer install/reinstall actions.
+	m.ui.OpenWoxInstance(ctx, common.OpenWoxInstanceRequest{
+		Role: common.WoxInstanceRolePrimary,
+		Query: common.PlainQuery{
+			QueryId:   uuid.NewString(),
+			QueryType: plugin.QueryTypeSelection,
+			QuerySelection: selection.Selection{
+				Type:      selection.SelectionTypeFile,
+				FilePaths: []string{filePath},
+			},
+		},
+		ShowApp: pluginPackageInstallShowContext(),
+	})
+}
+
+func pluginPackageInstallShowContext() common.ShowContext {
+	return common.ShowContext{ShowSource: common.ShowSourceSelection, HideOnBlur: false}
+}
+
+// deeplinkQueryShowContext keeps a wox://query payload visible under Fresh launch mode.
+func deeplinkQueryShowContext() common.ShowContext {
+	return common.ShowContext{ShowSource: common.ShowSourceDeeplink}
+}
+
 // openSecondaryInstance preserves the primary launcher while opening a session-owned query window.
 func (m *Manager) openSecondaryInstance(ctx context.Context, instanceName string, query common.PlainQuery, showContext common.ShowContext) {
 	if query.QueryId == "" {
@@ -521,10 +657,43 @@ func (m *Manager) openSecondaryInstance(ctx context.Context, instanceName string
 	})
 }
 
+func isPreviewQueryHotkey(queryHotkey setting.QueryHotkey) bool {
+	return !queryHotkey.IsSilentExecution && queryHotkey.HideQueryBox && queryHotkey.HideToolbar
+}
+
+func previewQueryHotkeyInstanceName(hotkey string) string {
+	return "query-hotkey:" + normalizeHotkeyForCompare(hotkey)
+}
+
+// toggleVisibleSecondaryInstance handles Quake-style toggle for an already-visible named secondary.
+func (m *Manager) toggleVisibleSecondaryInstance(ctx context.Context, instanceName string, focusIfUnfocused bool) (contract.InstanceToggleResult, error) {
+	if util.IsHeadlessSession(util.GetContextSessionId(ctx)) {
+		return contract.InstanceToggleResultOpen, nil
+	}
+	view := m.getView()
+	if view == nil {
+		return contract.InstanceToggleResultOpen, nil
+	}
+	return view.ToggleVisibleInstance(ctx, instanceName, focusIfUnfocused)
+}
+
 // triggerQueryHotkey builds and executes a query hotkey action.
 func (m *Manager) triggerQueryHotkey(ctx context.Context, queryHotkey setting.QueryHotkey) error {
 	queryCtx := util.WithCoreSessionContext(ctx)
 	queryCtx = util.WithShowSourceContext(queryCtx, string(common.ShowSourceQueryHotkey))
+	if isPreviewQueryHotkey(queryHotkey) {
+		result, err := m.toggleVisibleSecondaryInstance(
+			queryCtx,
+			previewQueryHotkeyInstanceName(queryHotkey.Hotkey),
+			!plugin.HasDynamicQueryVariable(queryHotkey.Query),
+		)
+		if err != nil {
+			return err
+		}
+		if result == contract.InstanceToggleResultHidden || result == contract.InstanceToggleResultFocused {
+			return nil
+		}
+	}
 	plainQuery := plugin.GetPluginManager().ReplaceQueryVariable(queryCtx, queryHotkey.Query)
 	plainQuery.QueryId = uuid.NewString()
 
@@ -537,19 +706,21 @@ func (m *Manager) triggerQueryHotkey(ctx context.Context, queryHotkey setting.Qu
 	if queryHotkey.IsSilentExecution {
 		success := plugin.GetPluginManager().QuerySilent(queryCtx, q)
 		if !success {
-			return fmt.Errorf("failed to execute silent query: %s", plainQuery.String())
+			return fmt.Errorf("failed to execute silent query")
 		}
-		logger.Info(queryCtx, fmt.Sprintf("silent query executed: %s", plainQuery.String()))
+		logger.Info(queryCtx, "silent query executed")
 		return nil
 	}
 
 	showContext := common.ShowContext{
-		SelectAll:      false,
-		HideQueryBox:   queryHotkey.HideQueryBox,
-		HideToolbar:    queryHotkey.HideToolbar,
-		WindowWidth:    normalizedWindowWidth(queryHotkey.Width),
-		MaxResultCount: normalizedMaxResultCount(queryHotkey.MaxResultCount),
-		ShowSource:     common.ShowSourceQueryHotkey,
+		SelectAll:       false,
+		HideQueryBox:    queryHotkey.HideQueryBox,
+		HideToolbar:     queryHotkey.HideToolbar,
+		HideResults:     queryHotkey.HideResults,
+		HidePreviewTags: queryHotkey.HidePreviewTags,
+		WindowWidth:     normalizedWindowWidth(queryHotkey.Width),
+		MaxResultCount:  normalizedMaxResultCount(queryHotkey.MaxResultCount),
+		ShowSource:      common.ShowSourceQueryHotkey,
 	}
 	if position, ok := m.getQueryHotkeyWindowPosition(queryCtx, queryHotkey); ok {
 		showContext.WindowPosition = &position
@@ -557,7 +728,7 @@ func (m *Manager) triggerQueryHotkey(ctx context.Context, queryHotkey setting.Qu
 	// Preview-only hotkeys (e.g. webview panels) reuse the same chrome as selection quick look.
 	if queryHotkey.HideQueryBox && queryHotkey.HideToolbar {
 		showContext.ShowPreviewTitleBar = true
-		m.openSecondaryInstance(queryCtx, "query-hotkey:"+normalizeHotkeyForCompare(queryHotkey.Hotkey), plainQuery, showContext)
+		m.openSecondaryInstance(queryCtx, previewQueryHotkeyInstanceName(queryHotkey.Hotkey), plainQuery, showContext)
 		return nil
 	}
 
@@ -572,12 +743,37 @@ func (m *Manager) registerWoxHotkeys(ctx context.Context, config corehotkey.WoxC
 	if err != nil {
 		mainHotkey = setting.GetSettingManager().GetWoxSetting(ctx).MainHotkey.Get()
 	}
-	m.syncMainHotkeyToolbarWarning(ctx, mainHotkey)
+	m.syncMainHotkeyToolbarWarning(ctx, mainHotkey, err)
+	m.refreshDoctorToolbar(ctx)
 	return err
 }
 
-// syncMainHotkeyToolbarWarning tracks registration health and updates an attached launcher immediately.
-func (m *Manager) syncMainHotkeyToolbarWarning(ctx context.Context, mainHotkey string) {
+// showCapsLockPermissionToast points users to the same authorization flow as onboarding.
+func (m *Manager) showCapsLockPermissionToast(ctx context.Context) {
+	m.ui.ShowToast(ctx, common.ToastMsg{
+		Text:           i18n.GetI18nManager().TranslateWox(ctx, "i18n:ui_hotkey_caps_lock_permission_required"),
+		Icon:           icons.Get(icons.StatusWarning).String(),
+		DisplaySeconds: 8,
+		Action: &common.ToastAction{Name: "i18n:plugin_sys_open_system_settings", Action: func(ctx context.Context) {
+			m.ui.OpenMacOSPermissionFlow(ctx, string(permission.MacOSPermissionAccessibility))
+		}},
+	})
+}
+
+// notifyResultHotkeyRegistrationFailure links the warning to the relevant settings table.
+func (m *Manager) notifyResultHotkeyRegistrationFailure(ctx context.Context) {
+	m.ui.ShowToast(ctx, common.ToastMsg{
+		Status:         common.ToastStatusWarning,
+		Text:           i18n.GetI18nManager().TranslateWox(ctx, "plugin_manager_result_hotkey_registration_failed"),
+		DisplaySeconds: 5,
+		Action: &common.ToastAction{Name: "i18n:ui_toolbar_open_result_hotkeys", Action: func(ctx context.Context) {
+			m.ui.OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/hotkeys", Param: "ResultBindings"})
+		}},
+	})
+}
+
+// syncMainHotkeyToolbarWarning tracks registration health and updates all attached launchers.
+func (m *Manager) syncMainHotkeyToolbarWarning(ctx context.Context, mainHotkey string, registerErr error) {
 	mainHotkey = strings.TrimSpace(mainHotkey)
 	if mainHotkey != "" && m.hotkeyService.IsRegistered(corehotkey.SourceMain, "main") {
 		mainHotkey = ""
@@ -585,22 +781,39 @@ func (m *Manager) syncMainHotkeyToolbarWarning(ctx context.Context, mainHotkey s
 
 	m.mainHotkeyWarningMu.Lock()
 	m.mainHotkeyWarning = mainHotkey
+	m.mainHotkeyRegistrationError = ""
+	if mainHotkey != "" {
+		m.mainHotkeyRegistrationError = corehotkey.RegistrationErrorKey(registerErr)
+	}
 	m.mainHotkeyWarningMu.Unlock()
 
-	if m.getView() == nil {
-		return
+	m.viewMu.RLock()
+	sessionIDs := make([]string, 0, len(m.views)+1)
+	for sessionID := range m.views {
+		sessionIDs = append(sessionIDs, sessionID)
 	}
-	if mainHotkey == "" {
-		m.ui.ClearToolbarMsg(ctx, mainHotkeyRegistrationToolbarMessageID)
-		return
+	if m.primaryView != nil {
+		primarySessionID := m.primaryView.SessionID()
+		if _, registered := m.views[primarySessionID]; !registered {
+			sessionIDs = append(sessionIDs, primarySessionID)
+		}
 	}
-	m.showMainHotkeyToolbarWarning(ctx)
+	m.viewMu.RUnlock()
+	for _, sessionID := range sessionIDs {
+		sessionCtx := util.WithSessionContext(ctx, sessionID)
+		if mainHotkey == "" {
+			m.ui.ClearSystemToolbarMsg(sessionCtx, mainHotkeyRegistrationToolbarMessageID)
+		} else {
+			m.showMainHotkeyToolbarWarning(sessionCtx)
+		}
+	}
 }
 
 // showMainHotkeyToolbarWarning presents the current non-expiring launcher fallback, if any.
 func (m *Manager) showMainHotkeyToolbarWarning(ctx context.Context) {
 	m.mainHotkeyWarningMu.RLock()
 	mainHotkey := m.mainHotkeyWarning
+	registrationError := m.mainHotkeyRegistrationError
 	m.mainHotkeyWarningMu.RUnlock()
 	if mainHotkey == "" {
 		return
@@ -608,43 +821,71 @@ func (m *Manager) showMainHotkeyToolbarWarning(ctx context.Context) {
 
 	title := i18n.GetI18nManager().TranslateWox(ctx, "i18n:ui_main_hotkey_registration_failed")
 	title = strings.ReplaceAll(title, "{hotkey}", mainHotkey)
-	m.ui.ShowToolbarMsg(ctx, plugin.ToolbarMsgUI{
-		Id:       mainHotkeyRegistrationToolbarMessageID,
-		Title:    title,
-		Icon:     common.ErrorIcon,
-		Fallback: true,
+	if registrationError == "i18n:ui_hotkey_registration_unsupported" {
+		title = i18n.GetI18nManager().TranslateWox(ctx, registrationError)
+	}
+	m.ui.ShowSystemToolbarMsg(ctx, common.SystemToolbarMsg{
+		Id: mainHotkeyRegistrationToolbarMessageID, Title: title, Icon: icons.Get(icons.ActionError),
+		Priority: common.SystemToolbarPriorityWarning,
+		Actions:  []common.SystemToolbarAction{{Id: "open-main-hotkey-settings", Name: "i18n:ui_toolbar_change_main_hotkey", Icon: icons.Get(icons.ActionSettings), SettingsPath: "/hotkeys", SettingsParam: "MainHotkey"}},
 	})
 }
 
 func (m *Manager) hasMainHotkeyToolbarWarning() bool {
+	return m.mainHotkeyToolbarWarning() != ""
+}
+
+func (m *Manager) mainHotkeyToolbarWarning() string {
 	m.mainHotkeyWarningMu.RLock()
 	defer m.mainHotkeyWarningMu.RUnlock()
-	return m.mainHotkeyWarning != ""
+	return m.mainHotkeyWarning
+}
+
+func (m *Manager) mainHotkeyRegistrationErrorKey() string {
+	m.mainHotkeyWarningMu.RLock()
+	defer m.mainHotkeyWarningMu.RUnlock()
+	return m.mainHotkeyRegistrationError
 }
 
 type HotkeyAvailability struct {
-	Available     bool
-	ConflictType  string
-	ConflictValue string
+	Available         bool
+	NeedsConfirmation bool
+	ConflictType      string
+	ConflictValue     string
+	PluginID          string
+	SettingKey        string
+	ItemID            string
+	ColumnKey         string
 }
 
 const (
 	hotkeyConflictTypeMain      = "main"
 	hotkeyConflictTypeSelection = "selection"
 	hotkeyConflictTypeQuery     = "query"
-	hotkeyConflictTypeDictation = "dictation"
+	hotkeyConflictTypePlugin    = "plugin"
 	hotkeyConflictTypeSystem    = "system"
 )
 
 // CheckHotkeyAvailability checks Wox-owned settings before probing the platform registry.
 func (m *Manager) CheckHotkeyAvailability(ctx context.Context, hotkeyStr string) HotkeyAvailability {
 	if conflict := m.findConfiguredHotkeyConflict(ctx, hotkeyStr); conflict.ConflictType != "" {
-		logger.Info(ctx, fmt.Sprintf("hotkey availability check: hotkey=%s available=false reason=wox_setting conflictType=%s conflictValue=%s", hotkeyStr, conflict.ConflictType, conflict.ConflictValue))
+		logger.Info(ctx, fmt.Sprintf("hotkey availability check: available=false reason=wox_setting conflictType=%s", conflict.ConflictType))
 		return conflict
 	}
 
-	isAvailable := utilhotkey.IsHotkeyAvailable(ctx, hotkeyStr)
-	logger.Info(ctx, fmt.Sprintf("hotkey availability check: hotkey=%s available=%t reason=platform_probe", hotkeyStr, isAvailable))
+	isAvailable, err := utilhotkey.CheckHotkeyAvailability(ctx, hotkeyStr)
+	if errors.Is(err, keyboard.ErrHotkeyNeedsConfirmation) {
+		return HotkeyAvailability{NeedsConfirmation: true}
+	}
+	if err != nil && !errors.Is(err, keyboard.ErrHotkeyConflict) {
+		logger.Warn(ctx, fmt.Sprintf("hotkey availability check failed: error=%s", diagnostic.ErrorKind(err)))
+		kind := "registration_failed"
+		if errors.Is(err, keyboard.ErrGlobalHotkeysUnavailable) {
+			kind = "unsupported"
+		}
+		return HotkeyAvailability{ConflictType: kind}
+	}
+	logger.Info(ctx, fmt.Sprintf("hotkey availability check: available=%t reason=platform_probe", isAvailable))
 	if !isAvailable {
 		return HotkeyAvailability{Available: false, ConflictType: hotkeyConflictTypeSystem}
 	}
@@ -676,24 +917,53 @@ func (m *Manager) findConfiguredHotkeyConflict(ctx context.Context, hotkeyStr st
 			continue
 		}
 		if hotkeyCompareKeysIntersect(candidateKeys, hotkeyCompareKeys(queryHotkey.Hotkey)) {
+			// A saved query hotkey that failed native registration (taken by the OS or synced from
+			// another platform) does not own the chord, so fall through to the platform probe.
+			if m.hotkeyService != nil && !m.hotkeyService.IsRegistered(corehotkey.SourceQuery, strings.TrimSpace(queryHotkey.Hotkey)) {
+				continue
+			}
 			return HotkeyAvailability{Available: false, ConflictType: hotkeyConflictTypeQuery, ConflictValue: queryHotkey.DisplayName()}
 		}
 	}
 
-	// Dictation hotkeys are collected into the same collector; check all
-	// entries for conflicts by source.
-	for _, entry := range m.hotkeyService.Snapshot() {
-		if entry.Source == corehotkey.SourceDictation {
-			if hotkeyCompareKeysIntersect(candidateKeys, hotkeyCompareKeys(entry.CombineKey)) {
-				return HotkeyAvailability{Available: false, ConflictType: hotkeyConflictTypeDictation, ConflictValue: entry.ID}
+	return hotkeyEntryConflict(candidateKeys, m.hotkeyService.Snapshot())
+}
+
+// hotkeyEntryConflict identifies Wox-owned plugin bindings before the OS probe.
+func hotkeyEntryConflict(candidateKeys map[string]bool, entries []corehotkey.Entry) HotkeyAvailability {
+	for _, entry := range entries {
+		if !hotkeyCompareKeysIntersect(candidateKeys, hotkeyCompareKeys(entry.CombineKey)) {
+			continue
+		}
+		switch entry.Source {
+		case corehotkey.SourcePlugin:
+			parts := strings.Split(entry.ID, "\x00")
+			if len(parts) == 4 && parts[0] == entry.Owner {
+				return HotkeyAvailability{ConflictType: hotkeyConflictTypePlugin, PluginID: entry.Owner, SettingKey: parts[1], ItemID: parts[2], ColumnKey: parts[3]}
 			}
+			return HotkeyAvailability{ConflictType: hotkeyConflictTypePlugin}
 		}
 	}
-
 	return HotkeyAvailability{Available: true}
 }
 
 func hotkeyCompareKeys(hotkeyStr string) map[string]bool {
+	// Compare the physical chord so Win aliases and the hold prefix
+	// cannot hide a conflict with the launcher's new single-Win shortcut.
+	if key, err := utilhotkey.BindingKey(hotkeyStr); err == nil && key != "" {
+		return map[string]bool{key: true}
+	}
+	// Parse legacy UI aliases without collapsing side-specific chords.
+	tokens := strings.Split(hotkeyStr, "+")
+	for i, token := range tokens {
+		tokens[i] = normalizeHotkeyToken(token)
+		if tokens[i] == "meta" {
+			tokens[i] = "cmd"
+		}
+	}
+	if key, err := utilhotkey.BindingKey(strings.Join(tokens, "+")); err == nil && key != "" {
+		return map[string]bool{key: true}
+	}
 	normalized := normalizeHotkeyForCompare(hotkeyStr)
 	if normalized == "" {
 		return map[string]bool{}
@@ -791,63 +1061,183 @@ func isHotkeyModifierToken(token string) bool {
 	return token == "ctrl" || token == "shift" || token == "alt" || token == "meta"
 }
 
-func (m *Manager) UpdateServerPort(port int) {
-	m.serverPort = port
-}
-
 func (m *Manager) GetCurrentTheme(ctx context.Context) common.Theme {
-	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
-	if v, ok := m.themes.Load(woxSetting.ThemeId.Get()); ok {
-		// If it's an auto appearance theme, return the actual applied theme (light or dark)
-		if v.IsAutoAppearance {
-			return m.getActualTheme(ctx, v)
-		}
-		return m.resolvePlatformTheme(ctx, v)
-	}
-
-	return common.Theme{}
+	return m.currentTheme(ctx, true)
 }
 
-// getActualTheme returns the actual theme to apply based on system appearance
-// It copies the auto theme's ID and flags but uses the light/dark theme's properties
-func (m *Manager) getActualTheme(ctx context.Context, autoTheme common.Theme) common.Theme {
-	var targetThemeId string
-	if m.isSystemDark {
-		targetThemeId = autoTheme.DarkThemeId
-	} else {
-		targetThemeId = autoTheme.LightThemeId
-	}
+// GetOverlayTheme resolves colors without loading and validating launcher image assets.
+func (m *Manager) GetOverlayTheme(ctx context.Context) common.Theme {
+	return m.currentTheme(ctx, false)
+}
 
-	if targetTheme, ok := m.themes.Load(targetThemeId); ok {
-		// Copy the target theme's properties but keep auto theme's identity
-		result := targetTheme
-		result.ThemeId = autoTheme.ThemeId
-		result.IsAutoAppearance = autoTheme.IsAutoAppearance
-		result.DarkThemeId = autoTheme.DarkThemeId
-		result.LightThemeId = autoTheme.LightThemeId
-		return m.resolvePlatformTheme(ctx, result)
-	}
+// Sizing uses the catalog's resolved fields. Scanning WoxView documents and
+// reading packaged images on every hotkey press can delay the first frame.
+func (m *Manager) currentTheme(ctx context.Context, includeAssets bool) common.Theme {
+	id := setting.GetSettingManager().GetWoxSetting(ctx).ThemeId.Get()
+	return m.selectedTheme(ctx, id, includeAssets)
+}
 
-	// Fallback to auto theme if target not found
-	return m.resolvePlatformTheme(ctx, autoTheme)
+// Select the concrete theme before loading assets so an auto theme uses
+// its light/dark package while retaining the selected identity.
+func (m *Manager) selectedTheme(ctx context.Context, id string, includeAssets bool) common.Theme {
+	if !omarchyAutoThemeForDisplay(id) {
+		// A synced Omarchy choice remains saved even on a different desktop.
+		id = setting.DefaultThemeId
+	}
+	revision := m.themeRevision.Load()
+	selected, ok := m.themes.Load(id)
+	if !ok {
+		return common.Theme{}
+	}
+	theme := selected
+	if selected.IsAutoAppearance {
+		targetID := selected.LightThemeId
+		if m.isSystemDark {
+			targetID = selected.DarkThemeId
+		}
+		if target, found := m.themes.Load(targetID); found {
+			theme = target
+		}
+	}
+	if !theme.IsCatalogSummary() && m.selectedFileTheme.Load() != nil {
+		m.selectedFileTheme.Store(nil)
+	}
+	theme = m.resolvedCatalogTheme(ctx, theme, revision, util.GetCurrentPlatform(), osvariant.GetCurrentPlatformVariant(), woxui.ThemeCapabilities())
+	if theme.ThemeId == "" {
+		return common.Theme{}
+	}
+	if includeAssets {
+		theme = m.ThemeWithAssets(ctx, theme)
+	}
+	if selected.IsAutoAppearance {
+		theme.ThemeId = selected.ThemeId
+		theme.IsAutoAppearance = true
+		theme.DarkThemeId = selected.DarkThemeId
+		theme.LightThemeId = selected.LightThemeId
+	}
+	return theme
+}
+
+// Only the returned copy owns the package's image bytes.
+func (m *Manager) ThemeWithAssets(ctx context.Context, theme common.Theme) common.Theme {
+	if theme.IsCatalogSummary() {
+		theme = m.GetThemeById(theme.ThemeId)
+	}
+	if len(theme.AssetFiles) > 0 || m.themePaths == nil {
+		return theme
+	}
+	file, ok := m.themePaths.Load(theme.ThemeId)
+	if !ok {
+		return theme
+	}
+	if err := theme.LoadThemeAssets(filepath.Dir(file)); err != nil {
+		util.GetLogger().Warn(ctx, fmt.Sprintf("load theme assets for %s failed: %s", theme.ThemeId, diagnostic.ErrorKind(err)))
+	}
+	return theme
+}
+
+// stripThemeAssets returns the theme without its asset bytes for long-lived storage.
+func stripThemeAssets(theme common.Theme) common.Theme {
+	theme.AssetFiles = nil
+	return theme
+}
+
+func resolvedThemeTargetKey(platformName, variantName string, capabilities []string) string {
+	return platformName + "|" + variantName + "|" + strings.Join(capabilities, ",")
+}
+
+func (m *Manager) invalidateResolvedTheme(themeID string) {
+	m.selectedFileTheme.Store(nil)
+	if m.resolvedThemes == nil {
+		m.themeRevision.Add(1)
+		return
+	}
+	// Invalidate and advance together so an in-flight resolver cannot
+	// republish the old version between eviction and the revision change.
+	m.resolvedThemes.Compute(themeID, func(resolvedThemeCacheEntry, bool) (resolvedThemeCacheEntry, bool) {
+		m.themeRevision.Add(1)
+		return resolvedThemeCacheEntry{}, false
+	})
+}
+
+// A file reload can replace a theme while its overrides are being resolved.
+// Only publish results from the same catalog revision that supplied the input.
+func (m *Manager) resolvedCatalogTheme(ctx context.Context, theme common.Theme, revision uint64, platformName, variantName string, capabilities []string) common.Theme {
+	key := resolvedThemeTargetKey(platformName, variantName, capabilities)
+	if theme.IsCatalogSummary() {
+		if cached := m.selectedFileTheme.Load(); cached != nil && cached.revision == revision && cached.targetKey == key && cached.theme.ThemeId == theme.ThemeId {
+			return cached.theme
+		}
+		full := m.GetThemeById(theme.ThemeId)
+		if full.ThemeId == "" {
+			return common.Theme{}
+		}
+		resolved := resolvePlatformThemeForTarget(ctx, full, platformName, variantName, capabilities...)
+		if m.themeRevision.Load() == revision {
+			m.selectedFileTheme.Store(&resolvedThemeCacheEntry{revision: revision, targetKey: key, theme: resolved})
+		}
+		return resolved
+	}
+	if m.resolvedThemes != nil {
+		if cached, ok := m.resolvedThemes.Load(theme.ThemeId); ok && cached.targetKey == key {
+			return cached.theme
+		}
+	}
+	resolved := resolvePlatformThemeForTarget(ctx, theme, platformName, variantName, capabilities...)
+	if m.resolvedThemes != nil {
+		m.resolvedThemes.Compute(theme.ThemeId, func(previous resolvedThemeCacheEntry, exists bool) (resolvedThemeCacheEntry, bool) {
+			if m.themeRevision.Load() != revision {
+				return previous, exists
+			}
+			return resolvedThemeCacheEntry{targetKey: key, theme: resolved}, true
+		})
+	}
+	return resolved
 }
 
 func (m *Manager) GetAllThemes(ctx context.Context) []common.Theme {
+	platformName := util.GetCurrentPlatform()
+	variantName := osvariant.GetCurrentPlatformVariant()
+	capabilities := woxui.ThemeCapabilities()
+	revision := m.themeRevision.Load()
 	var themes []common.Theme
 	m.themes.Range(func(key string, value common.Theme) bool {
-		themes = append(themes, m.resolvePlatformTheme(ctx, value))
+		if omarchyAutoThemeForDisplay(key) {
+			if !value.IsCatalogSummary() {
+				value = m.resolvedCatalogTheme(ctx, value, revision, platformName, variantName, capabilities)
+			}
+			themes = append(themes, value)
+		}
 		return true
 	})
 	return themes
 }
 
 func (m *Manager) AddTheme(ctx context.Context, theme common.Theme) {
-	m.themes.Store(theme.ThemeId, theme)
+	m.StoreTheme(theme)
 	m.ChangeTheme(ctx, theme)
 }
 
+// StoreTheme keeps the full document only when there is no file to reload.
+func (m *Manager) StoreTheme(theme common.Theme) {
+	if m.themePaths != nil {
+		if _, known := m.themePaths.Load(theme.ThemeId); known {
+			theme = m.resolvePlatformTheme(context.Background(), theme).CatalogSummary()
+		}
+	}
+	m.themes.Store(theme.ThemeId, theme)
+	m.invalidateResolvedTheme(theme.ThemeId)
+}
+
 func (m *Manager) RemoveTheme(ctx context.Context, theme common.Theme) {
+	if m.themePaths != nil {
+		if file, ok := m.themePaths.Load(theme.ThemeId); ok {
+			m.themePaths.Delete(theme.ThemeId)
+			m.themeFileIDs.Delete(file)
+		}
+	}
 	m.themes.Delete(theme.ThemeId)
+	m.invalidateResolvedTheme(theme.ThemeId)
 }
 
 func (m *Manager) ChangeToDefaultTheme(ctx context.Context) {
@@ -868,151 +1258,46 @@ func (m *Manager) RestoreTheme(ctx context.Context) {
 	m.ChangeToDefaultTheme(ctx)
 }
 
+// GetThemeById reloads the authored document for editing or rendering.
+// A file replacement may race the watcher, so verify the requested identity.
 func (m *Manager) GetThemeById(themeId string) common.Theme {
-	if v, ok := m.themes.Load(themeId); ok {
-		return v
+	theme, ok := m.themes.Load(themeId)
+	if !ok || !theme.IsCatalogSummary() {
+		return theme
 	}
+	file, ok := m.themePaths.Load(themeId)
+	if !ok {
+		return common.Theme{}
+	}
+	data, err := os.ReadFile(file)
+	if err == nil {
+		var full common.Theme
+		full, err = common.ParseThemeDocument(data, updater.CURRENT_VERSION)
+		if err == nil && full.ThemeId == themeId {
+			full.IsInstalled, full.IsSystem = theme.IsInstalled, theme.IsSystem
+			return full
+		}
+	}
+	util.GetLogger().Warn(context.Background(), "could not reload installed theme document")
 	return common.Theme{}
 }
 
 func (m *Manager) parseTheme(themeJson string) (common.Theme, error) {
-	var theme common.Theme
-	parseErr := json.Unmarshal([]byte(themeJson), &theme)
-	if parseErr != nil {
-		return common.Theme{}, parseErr
-	}
-	return theme, nil
+	return common.ParseThemeDocument([]byte(themeJson), updater.CURRENT_VERSION)
 }
 
 func (m *Manager) resolvePlatformTheme(ctx context.Context, theme common.Theme) common.Theme {
-	return resolvePlatformThemeForTarget(ctx, theme, util.GetCurrentPlatform(), osvariant.GetCurrentPlatformVariant())
+	return resolvePlatformThemeForTarget(ctx, theme, util.GetCurrentPlatform(), osvariant.GetCurrentPlatformVariant(), woxui.ThemeCapabilities()...)
 }
 
-func resolvePlatformThemeForTarget(ctx context.Context, theme common.Theme, platformName string, variantName string) common.Theme {
-	platformNodeName, platformOverride := getThemePlatformOverrideForTarget(theme, platformName)
-	if platformOverride == nil || len(*platformOverride) == 0 {
-		return clearThemePlatformOverrides(theme)
+func resolvePlatformThemeForTarget(ctx context.Context, theme common.Theme, platformName string, variantName string, capabilities ...string) common.Theme {
+	resolved, err := theme.ResolveForTarget(platformName, variantName, capabilities...)
+	if err != nil {
+		util.GetLogger().Error(ctx, fmt.Sprintf("resolve theme %s failed: %s", theme.ThemeId, diagnostic.ErrorKind(err)))
+		theme.Windows, theme.MacOS, theme.Linux = nil, nil, nil
+		return theme
 	}
-
-	// New feature: platform nodes are preserved on the stored Theme, but UI
-	// still expects the old flat payload. Merge the current OS override here so
-	// every caller receives the same effective style without teaching the UI about
-	// platform-specific schema details.
-	themeJSON, marshalErr := json.Marshal(theme)
-	if marshalErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to marshal theme %s for platform override %s: %s", theme.ThemeId, platformNodeName, marshalErr.Error()))
-		return clearThemePlatformOverrides(theme)
-	}
-
-	var merged map[string]json.RawMessage
-	unmarshalErr := json.Unmarshal(themeJSON, &merged)
-	if unmarshalErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to prepare theme %s for platform override %s: %s", theme.ThemeId, platformNodeName, unmarshalErr.Error()))
-		return clearThemePlatformOverrides(theme)
-	}
-
-	applyThemeOverrideFields(merged, *platformOverride)
-
-	if variantName != "" {
-		variantOverride, variantErr := getThemePlatformVariantOverride(*platformOverride, variantName)
-		if variantErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to prepare theme %s for platform override %s variant %s: %s", theme.ThemeId, platformNodeName, variantName, variantErr.Error()))
-			return clearThemePlatformOverrides(theme)
-		}
-		if variantOverride != nil {
-			applyThemeOverrideFields(merged, *variantOverride)
-		}
-	}
-
-	delete(merged, "windows")
-	delete(merged, "macos")
-	delete(merged, "linux")
-
-	resolvedJSON, marshalErr := json.Marshal(merged)
-	if marshalErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to encode resolved theme %s for platform override %s: %s", theme.ThemeId, platformNodeName, marshalErr.Error()))
-		return clearThemePlatformOverrides(theme)
-	}
-
-	var resolvedTheme common.Theme
-	unmarshalErr = json.Unmarshal(resolvedJSON, &resolvedTheme)
-	if unmarshalErr != nil {
-		logger.Error(ctx, fmt.Sprintf("failed to resolve theme %s for platform override %s: %s", theme.ThemeId, platformNodeName, unmarshalErr.Error()))
-		return clearThemePlatformOverrides(theme)
-	}
-
-	return clearThemePlatformOverrides(resolvedTheme)
-}
-
-func (m *Manager) getThemePlatformOverride(theme common.Theme) (string, *common.ThemePlatformOverride) {
-	return getThemePlatformOverrideForTarget(theme, util.GetCurrentPlatform())
-}
-
-func getThemePlatformOverrideForTarget(theme common.Theme, platformName string) (string, *common.ThemePlatformOverride) {
-	switch platformName {
-	case util.PlatformWindows:
-		return "windows", theme.Windows
-	case util.PlatformMacOS:
-		return "macos", theme.MacOS
-	case "macos":
-		return "macos", theme.MacOS
-	case util.PlatformLinux:
-		return "linux", theme.Linux
-	default:
-		return platformName, nil
-	}
-}
-
-func applyThemeOverrideFields(merged map[string]json.RawMessage, override common.ThemePlatformOverride) {
-	// Legacy border aliases must still work inside platform and variant overrides.
-	// If an override uses the old alias, remove the canonical base value first so
-	// the existing alias parser can treat the alias as the effective value.
-	if _, ok := override["ResultItemBorderLeft"]; ok {
-		delete(merged, "ResultItemBorderLeftWidth")
-	}
-	if _, ok := override["ResultItemActiveBorderLeft"]; ok {
-		delete(merged, "ResultItemActiveBorderLeftWidth")
-	}
-	for fieldName, value := range override {
-		if fieldName == "variants" {
-			continue
-		}
-		merged[fieldName] = value
-	}
-}
-
-func getThemePlatformVariantOverride(platformOverride common.ThemePlatformOverride, variantName string) (*common.ThemePlatformOverride, error) {
-	variantsValue, ok := platformOverride["variants"]
-	if !ok || string(variantsValue) == "null" {
-		return nil, nil
-	}
-
-	var variants map[string]json.RawMessage
-	if err := json.Unmarshal(variantsValue, &variants); err != nil {
-		return nil, err
-	}
-
-	variantValue, ok := variants[variantName]
-	if !ok || string(variantValue) == "null" {
-		return nil, nil
-	}
-
-	var variantOverride common.ThemePlatformOverride
-	if err := json.Unmarshal(variantValue, &variantOverride); err != nil {
-		return nil, err
-	}
-	if len(variantOverride) == 0 {
-		return nil, nil
-	}
-
-	return &variantOverride, nil
-}
-
-func clearThemePlatformOverrides(theme common.Theme) common.Theme {
-	theme.Windows = nil
-	theme.MacOS = nil
-	theme.Linux = nil
-	return theme
+	return resolved
 }
 
 func (m *Manager) ChangeTheme(ctx context.Context, theme common.Theme) {
@@ -1025,7 +1310,16 @@ func (m *Manager) ChangeTheme(ctx context.Context, theme common.Theme) {
 		m.isSystemDark = appearance.IsDark()
 		m.applyAutoAppearanceThemeIfNeed(ctx)
 	} else {
-		m.GetUI(ctx).ChangeTheme(ctx, m.resolvePlatformTheme(ctx, theme))
+		// Share the selected document with subsequent layout and overlay requests.
+		if theme.IsCatalogSummary() {
+			theme = m.selectedTheme(ctx, theme.ThemeId, true)
+		} else {
+			m.selectedFileTheme.Store(nil)
+			theme = m.ThemeWithAssets(ctx, theme)
+		}
+		if theme.ThemeId != "" {
+			m.GetUI(ctx).ChangeTheme(ctx, m.resolvePlatformTheme(ctx, theme))
+		}
 	}
 }
 
@@ -1084,14 +1378,7 @@ func (m *Manager) PostUIReady(ctx context.Context) {
 	}
 	m.isUIReadyHandled = true
 	if impl, ok := m.ui.(*uiImpl); ok {
-		sessionID := util.GetContextSessionId(ctx)
-		impl.sessionMu.Lock()
-		impl.primarySessionID = sessionID
-		if impl.sessionVisible == nil {
-			impl.sessionVisible = map[string]bool{}
-		}
-		impl.sessionVisible[sessionID] = false
-		impl.sessionMu.Unlock()
+		impl.registerPrimary(util.GetContextSessionId(ctx))
 	}
 
 	// Apply auto appearance theme on startup
@@ -1111,36 +1398,55 @@ func (m *Manager) PostUIReady(ctx context.Context) {
 }
 
 func (m *Manager) PostOnShow(ctx context.Context) {
-	// Update cached visibility state
+	isPrimary := true
 	if impl, ok := m.ui.(*uiImpl); ok {
-		sessionID := util.GetContextSessionId(ctx)
-		impl.sessionMu.Lock()
-		if impl.sessionVisible == nil {
-			impl.sessionVisible = map[string]bool{}
-		}
-		impl.sessionVisible[sessionID] = true
-		isPrimary := sessionID == "" || sessionID == impl.primarySessionID
-		impl.sessionMu.Unlock()
-		if isPrimary {
-			impl.isVisible = true
-			impl.isInSettingView = false
-			impl.isRecordingHotkey = false
-		}
+		isPrimary = impl.setLauncherVisible(util.GetContextSessionId(ctx), true)
 	}
+	m.hiddenTrimMu.Lock()
+	if m.cancelHiddenTrim != nil {
+		m.cancelHiddenTrim()
+		m.cancelHiddenTrim = nil
+	}
+	m.hiddenTrimMu.Unlock()
 
 	analytics.TrackUIOpened(ctx)
 	m.showMainHotkeyToolbarWarning(ctx)
+	if isPrimary {
+		m.refreshDoctorToolbar(ctx)
+	}
 
-	if m.pendingStartupNotify != nil {
-		logger.Info(ctx, "showing pending startup notify")
-		m.ui.Notify(ctx, *m.pendingStartupNotify)
-		m.pendingStartupNotify = nil
+	if m.pendingStartupToast != nil {
+		logger.Info(ctx, "showing pending startup toast")
+		m.ui.ShowToast(ctx, *m.pendingStartupToast)
+		m.pendingStartupToast = nil
+	}
+	if isPrimary && m.showPendingUpdateNotice(ctx) {
+		if err := confettioverlay.Show(); err != nil {
+			logger.Warn(ctx, "show startup confetti: "+err.Error())
+		}
 	}
 }
 
-func (m *Manager) SetStartupNotify(msg common.NotifyMsg) {
-	logger.Info(util.NewTraceContext(), "setting pending startup notify")
-	m.pendingStartupNotify = &msg
+// SetStartupToast queues a toast until the launcher is first shown.
+func (m *Manager) SetStartupToast(msg common.ToastMsg) {
+	logger.Info(util.NewTraceContext(), "setting pending startup toast")
+	m.pendingStartupToast = &msg
+}
+
+// SetStartupConfetti queues the update confirmation and celebration for the primary launcher.
+func (m *Manager) SetStartupConfetti() { m.pendingStartupConfetti = true }
+
+// showPendingUpdateNotice delivers the one-shot confirmation independently of plugin messages.
+func (m *Manager) showPendingUpdateNotice(ctx context.Context) bool {
+	if !m.pendingStartupConfetti {
+		return false
+	}
+	m.pendingStartupConfetti = false
+	m.ui.ShowSystemToolbarMsg(ctx, common.SystemToolbarMsg{
+		Id: "wox-update-success", Title: i18n.GetI18nManager().TranslateWox(ctx, "ui_update_success"),
+		Icon: icons.Get(icons.StatusInstalled), Priority: common.SystemToolbarPriorityConfirmation, DisplaySeconds: 5,
+	})
+	return true
 }
 
 func (m *Manager) PostOnQueryBoxFocus(ctx context.Context) {
@@ -1155,60 +1461,84 @@ func (m *Manager) PostOnQueryBoxFocus(ctx context.Context) {
 }
 
 func (m *Manager) PostOnHide(ctx context.Context) {
-	// Update cached visibility state
+	sessionID := util.GetContextSessionId(ctx)
+	// Keep the current query running so a continued session can show results received while hidden.
 	if impl, ok := m.ui.(*uiImpl); ok {
-		sessionID := util.GetContextSessionId(ctx)
-		impl.sessionMu.Lock()
-		if impl.sessionVisible == nil {
-			impl.sessionVisible = map[string]bool{}
-		}
-		impl.sessionVisible[sessionID] = false
-		isPrimary := sessionID == "" || sessionID == impl.primarySessionID
-		impl.sessionMu.Unlock()
-		if isPrimary {
-			impl.isVisible = impl.isInOnboardingView
-			impl.isInSettingView = false
-			impl.isRecordingHotkey = false
-		}
+		impl.setLauncherVisible(sessionID, false)
 	}
+	plugin.GetPluginManager().TrimHiddenSessionQueryCache(ctx, sessionID)
 	m.releaseHiddenCoreMemory(ctx)
 }
 
 // releaseHiddenCoreMemory lets Go return idle heap pages after hide cleanup settles.
 func (m *Manager) releaseHiddenCoreMemory(ctx context.Context) {
+	// The hide notification returns before the idle cleanup deadlines.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	m.hiddenTrimMu.Lock()
+	if m.cancelHiddenTrim != nil {
+		m.cancelHiddenTrim()
+	}
+	m.cancelHiddenTrim = cancel
+	m.hiddenTrimMu.Unlock()
 	util.Go(ctx, "release hidden core memory", func() {
-		time.Sleep(10 * time.Second)
-
-		if impl, ok := m.ui.(*uiImpl); ok && impl.hasAnyVisibleSession() {
+		defer cancel()
+		waitWhileHidden := func(delay time.Duration) bool {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return false
+			case <-timer.C:
+				impl, ok := m.ui.(*uiImpl)
+				return ctx.Err() == nil && (!ok || !impl.HasAnyVisibleSession())
+			}
+		}
+		if !waitWhileHidden(10 * time.Second) {
 			return
 		}
 
-		// Drop process-wide memoization caches before returning heap pages so their
-		// backing memory is included in the release. Both rebuild lazily after show.
+		// Drop process-wide memoization caches and unused SQLite page cache before
+		// returning heap pages so their backing memory is included in the release.
 		fuzzymatch.ReleaseIdleCaches()
 		woxui.ReleaseIdleTextMetricsCache()
+		sqlitememory.ReleaseIdleMemory(ctx)
 		debug.FreeOSMemory()
+
+		// The character table is several megabytes of map buckets and is only
+		// needed while matching Chinese text. Drop it once the launcher has
+		// stayed hidden as long as the renderer trim, then return those pages.
+		if !waitWhileHidden(20 * time.Second) {
+			return
+		}
+		// Drop prepared search text before the pinyin table. Those indexes hold the
+		// table's syllable slices, so the table cannot be collected while they remain.
+		plugin.GetPluginManager().ReleasePreparedSearchText()
+		// Queries finishing during the first trim may have repopulated pinyin
+		// segments, which hold dictionary slices even after the dictionary drops.
+		fuzzymatch.ReleaseIdleCaches()
+		fuzzymatch.ReleasePinyinDictionary()
+		debug.FreeOSMemory()
+
+		// Native windows release their renderers on an independent 30-second
+		// timer. Let that cleanup finish before asking Windows to decommit LFH
+		// caches; Go's scavenger cannot return these native heap pages.
+		if !waitWhileHidden(5 * time.Second) {
+			return
+		}
+		// Background indexing and screenshot persistence can refill SQLite after
+		// the first trim. Return those idle pages before decommitting native heaps.
+		sqlitememory.ReleaseIdleMemory(ctx)
+		if err := processmemory.ReleaseIdleNativeHeap(); err != nil {
+			util.GetLogger().Warn(ctx, fmt.Sprintf("release idle native heap: %v", err))
+		}
 	})
 }
 
 func (m *Manager) PostOnSetting(ctx context.Context, isInSettingView bool) {
 	if impl, ok := m.ui.(*uiImpl); ok {
-		impl.isInSettingView = isInSettingView
-		if !isInSettingView {
-			impl.isRecordingHotkey = false
-		}
-		if isInSettingView {
-			// Settings can be opened while the launcher is hidden. Marking the
-			// application visible here keeps backend notification routing in
-			// sync without waiting for launcher-specific onShow.
-			impl.isVisible = true
-			impl.isInOnboardingView = false
-			impl.sessionMu.Lock()
-			if impl.sessionVisible == nil {
-				impl.sessionVisible = map[string]bool{}
-			}
-			impl.sessionVisible[util.GetContextSessionId(ctx)] = true
-			impl.sessionMu.Unlock()
+		if impl.setSettingsOpen(isInSettingView) {
+			// A disconnected Settings helper cannot send its final stop request.
+			utilhotkey.StopRecordingSession()
 		}
 	}
 }
@@ -1220,25 +1550,15 @@ func (m *Manager) PostOnInstanceDestroyed(ctx context.Context) {
 		return
 	}
 	if impl, ok := m.ui.(*uiImpl); ok {
-		impl.sessionMu.Lock()
-		delete(impl.sessionVisible, sessionID)
-		impl.sessionMu.Unlock()
+		impl.forgetSecondary(sessionID)
 	}
 	plugin.GetPluginManager().ClearSessionState(ctx, sessionID)
 }
 
 func (m *Manager) PostOnOnboarding(ctx context.Context, isInOnboardingView bool) {
 	if impl, ok := m.ui.(*uiImpl); ok {
-		impl.isInOnboardingView = isInOnboardingView
-		if !isInOnboardingView {
-			impl.isRecordingHotkey = false
-			impl.sessionMu.RLock()
-			impl.isVisible = impl.sessionVisible[impl.primarySessionID] || impl.isInSettingView
-			impl.sessionMu.RUnlock()
-		}
-		if isInOnboardingView {
-			impl.isVisible = true
-			impl.isInSettingView = false
+		if impl.setOnboardingOpen(isInOnboardingView) {
+			utilhotkey.StopRecordingSession()
 		}
 	}
 }
@@ -1247,23 +1567,23 @@ func (m *Manager) PostOnOnboarding(ctx context.Context, isInOnboardingView bool)
 // recording session used by settings hotkey controls.
 func (m *Manager) PostOnHotkeyRecording(ctx context.Context, isRecording bool, purpose string, allowedKinds []string) (utilhotkey.RecordingCapability, error) {
 	if impl, ok := m.ui.(*uiImpl); ok {
-		impl.isRecordingHotkey = isRecording
+		impl.setRecording(isRecording)
 		if isRecording {
 			capability, err := utilhotkey.StartRecordingSession(allowedKinds, func(result utilhotkey.RecordingResult) {
 				m.ui.RecordHotkey(util.NewTraceContext(), result.Hotkey, result.Kind)
 			})
-			logger.Info(ctx, fmt.Sprintf("hotkey recording state changed: %t purpose=%s raw=%t fallback=%v", isRecording, purpose, capability.RawRecorderAvailable, capability.FallbackAllowedKinds))
+			util.GetLogger().Info(ctx, fmt.Sprintf("hotkey recording state changed: %t purpose=%s raw=%t fallback=%v", isRecording, purpose, capability.RawRecorderAvailable, capability.FallbackAllowedKinds))
 			return capability, err
 		} else {
 			utilhotkey.StopRecordingSession()
 		}
-		logger.Info(ctx, fmt.Sprintf("hotkey recording state changed: %t purpose=%s", isRecording, purpose))
+		util.GetLogger().Info(ctx, fmt.Sprintf("hotkey recording state changed: %t purpose=%s", isRecording, purpose))
 	}
 	return utilhotkey.RecordingCapability{}, nil
 }
 
 func (m *Manager) PostHotkeyRecordingCandidate(ctx context.Context, hotkeyStr string) error {
-	logger.Info(ctx, fmt.Sprintf("received hotkey recording fallback candidate: %s", hotkeyStr))
+	logger.Info(ctx, "received hotkey recording fallback candidate")
 	return utilhotkey.SubmitRecordingFallbackCandidate(hotkeyStr)
 }
 
@@ -1272,20 +1592,23 @@ func (m *Manager) IsSystemTheme(id string) bool {
 }
 
 func (m *Manager) IsThemeUpgradable(id string, version string) bool {
-	theme := m.GetThemeById(id)
-	if theme.ThemeId != "" {
-		existingVersion, existingErr := semver.NewVersion(theme.Version)
-		currentVersion, currentErr := semver.NewVersion(version)
-		if existingErr != nil && currentErr != nil && existingVersion != nil && currentVersion != nil {
-			if existingVersion.GreaterThan(currentVersion) {
-				return true
-			}
-		}
+	theme, ok := m.themes.Load(id)
+	if !ok {
+		return false
 	}
-	return false
+	return plugin.IsVersionUpgradable(theme.Version, version)
 }
 
 func (m *Manager) ShowTray() {
+	m.trayMu.Lock()
+	defer m.trayMu.Unlock()
+	// CreateTray starts another message loop and adds a second icon. Re-applying
+	// ShowTray, including a migration that leaves the icon visible, must not do that.
+	if m.trayVisible {
+		return
+	}
+	m.trayVisible = true
+
 	ctx := util.NewTraceContext()
 	tray.CreateTray(resource.GetAppIcon(), func() {
 		m.GetUI(ctx).ToggleApp(ctx, common.ShowContext{
@@ -1305,7 +1628,8 @@ func (m *Manager) ShowTray() {
 				m.GetUI(ctx).OpenSettingWindow(ctx, common.SettingWindowContext{Source: common.SettingWindowSourceTray})
 			},
 		}, tray.MenuItem{
-			Title: i18n.GetI18nManager().TranslateWox(ctx, "ui_tray_quit"),
+			Title:           i18n.GetI18nManager().TranslateWox(ctx, "ui_tray_quit"),
+			SeparatorBefore: true,
 			Callback: func() {
 				m.ExitApp(util.NewTraceContext())
 			},
@@ -1315,6 +1639,9 @@ func (m *Manager) ShowTray() {
 }
 
 func (m *Manager) HideTray() {
+	m.trayMu.Lock()
+	defer m.trayMu.Unlock()
+	m.trayVisible = false
 	tray.RemoveTray()
 }
 
@@ -1343,18 +1670,32 @@ func (m *Manager) PostSettingUpdate(ctx context.Context, key string, value strin
 		}
 	case "MainHotkey":
 		if err := m.RegisterMainHotkey(ctx, vs); err != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to update main hotkey: %s", err.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to update main hotkey: %s", diagnostic.ErrorKind(err)))
 		}
 	case "SelectionHotkey":
 		if err := m.RegisterSelectionHotkey(ctx, vs); err != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to update selection hotkey: %s", err.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to update selection hotkey: %s", diagnostic.ErrorKind(err)))
 		}
 	case "LogLevel":
-		util.GetLogger().SetLevel(vs)
+		if !supervisor.DebugModeEnabled() {
+			util.GetLogger().SetLevel(vs)
+		}
+	case "HttpProxyEnabled", "HttpProxyUrl":
+		setting.GetSettingManager().GetWoxSetting(ctx).ApplyHTTPProxy(ctx)
 	case "QueryHotkeys":
 		woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
 		if err := m.registerWoxHotkeys(ctx, corehotkey.WoxConfigFromSetting(woxSetting), false); err != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to update query hotkeys: %s", err.Error()))
+			logger.Error(ctx, fmt.Sprintf("failed to update query hotkeys: %s", diagnostic.ErrorKind(err)))
+		}
+	case "ResultBindings":
+		woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+		err := m.registerWoxHotkeys(ctx, corehotkey.WoxConfigFromSetting(woxSetting), false)
+		if err == nil {
+			err = m.hotkeyService.ResultBindingRegistrationError()
+		}
+		if err != nil {
+			util.GetLogger().Error(ctx, fmt.Sprintf("failed to update result bindings: %v", err))
+			m.notifyResultHotkeyRegistrationFailure(ctx)
 		}
 	case "TrayQueries":
 		woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
@@ -1362,47 +1703,45 @@ func (m *Manager) PostSettingUpdate(ctx context.Context, key string, value strin
 			m.refreshTrayQueryIcons(ctx)
 		}
 	case "LangCode":
-		langCode := vs
-		langErr := i18n.GetI18nManager().UpdateLang(ctx, i18n.LangCode(langCode))
-		if langErr != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to update lang: %s", langErr.Error()))
-		}
+		reconcilePreferredLanguage(ctx)
 	case "EnableAutostart":
-		enabled := vb
-		err := autostart.SetAutostart(ctx, enabled)
-		if err != nil {
-			logger.Error(ctx, fmt.Sprintf("failed to set autostart: %s", err.Error()))
-		}
+		// A restored preference cannot override this device's login settings.
+		setting.GetSettingManager().AutostartStatus(ctx)
 	case "EnableAutoUpdate":
 		// Update checks are network-bound and must not block settings applied by cloud restore.
 		util.Go(ctx, "check for updates after setting change", func() {
 			updater.CheckForUpdatesWithCallback(ctx, nil)
 		})
 	case "AIProviders":
-		plugin.GetPluginManager().GetUI().ReloadChatResources(ctx, "models")
+		ai.SetModelProviders(setting.GetSettingManager().GetWoxSetting(ctx).AIProviders.Get())
+		// Cloud restore can precede plugin UI initialization.
+		if pluginUI := plugin.GetPluginManager().GetUI(); pluginUI != nil {
+			pluginUI.ReloadChatResources(ctx, "models")
+		}
 		if chater := plugin.GetPluginManager().GetAIChatPluginChater(ctx); chater != nil {
 			chater.EnsureDefaultModelValid(ctx)
 		}
 	case "AIMCPServers":
+		// Connecting stdio servers (npx/uvx) can download packages and must not block Save.
 		if chater := plugin.GetPluginManager().GetAIChatPluginChater(ctx); chater != nil {
-			chater.ReloadMCPServers(ctx, true)
+			util.Go(ctx, "reload MCP servers after setting change", func() {
+				chater.ReloadMCPServers(util.NewTraceContext(), true)
+			})
 		}
+	case "AIDisabledBuiltinTools":
+		ai.SetDisabledBuiltinTools(setting.GetSettingManager().GetWoxSetting(ctx).AIDisabledBuiltinTools.Get())
+		plugin.GetPluginManager().GetUI().ReloadChatResources(ctx, "tools")
 	case "AISkills":
 		if chater := plugin.GetPluginManager().GetAIChatPluginChater(ctx); chater != nil {
 			if err := chater.ReloadSkills(ctx); err != nil {
-				logger.Error(ctx, fmt.Sprintf("failed to reload AI skills: %s", err.Error()))
+				logger.Error(ctx, fmt.Sprintf("failed to reload AI skills: %s", diagnostic.ErrorKind(err)))
 			}
 		}
 	}
 }
 
 func (m *Manager) refreshTrayQueryIcons(ctx context.Context) {
-	if util.IsLinuxWaylandSession() {
-		logger.Info(ctx, "skip tray query icon refresh: tray query is unavailable on Wayland")
-		return
-	}
-	if util.IsLinux() {
-		// tray query is not supported on linux yet
+	if !tray.SupportsQueryIcons() {
 		return
 	}
 
@@ -1450,8 +1789,7 @@ func (m *Manager) refreshTrayQueryIcons(ctx context.Context) {
 }
 
 func (m *Manager) executeTrayQuery(ctx context.Context, trayQuery setting.TrayQuery, rect tray.ClickRect) {
-	if util.IsLinuxWaylandSession() {
-		logger.Info(ctx, "skip tray query: tray query is unavailable on Wayland")
+	if !tray.SupportsQueryIcons() {
 		return
 	}
 
@@ -1472,10 +1810,11 @@ func (m *Manager) executeTrayQuery(ctx context.Context, trayQuery setting.TrayQu
 	}
 
 	windowWidth := m.getTrayQueryWindowWidth(queryCtx, trayQuery)
-	screenRect := m.getTrayQueryScreenRect(queryCtx, rect)
+	screenRect, displayID := m.getTrayQueryScreenRect(queryCtx, rect)
 	windowHeight := m.getTrayQueryInitialWindowHeight(queryCtx, trayQuery)
 	windowAnchorBottom := m.getTrayQueryWindowAnchorBottom(rect, screenRect)
 	position := m.getTrayQueryWindowPosition(queryCtx, rect, screenRect, windowWidth, windowHeight, windowAnchorBottom)
+	position.DisplayID = displayID
 	var trayAnchor *common.TrayAnchor
 	if util.IsWindows() {
 		trayAnchor = &common.TrayAnchor{
@@ -1526,6 +1865,13 @@ func (m *Manager) getTrayQueryWindowPosition(ctx context.Context, rect tray.Clic
 		x = rect.X + (rect.Width-windowWidth)/2
 		if util.IsWindows() {
 			y = windowAnchorBottom - windowHeight
+		} else if util.IsLinux() && tray.SupportsQueryIcons() && rect.Y <= screenRect.Y+screenRect.Height/2 {
+			// Layer-shell already places the window below the panel exclusive zone.
+			// Extra pointer-based margins leave a gap that can steal focus.
+			y = screenRect.Y
+		} else if util.IsLinux() && rect.Y > screenRect.Y+screenRect.Height/2 {
+			// A bottom panel needs the query window above the pointer.
+			y = rect.Y - windowHeight - margin
 		} else {
 			y = rect.Y + rect.Height + margin
 		}
@@ -1538,6 +1884,9 @@ func (m *Manager) getTrayQueryWindowPosition(ctx context.Context, rect tray.Clic
 	x = clampInt(x, minX, maxX)
 
 	minY := screenRect.Y + 10
+	if util.IsLinux() && tray.SupportsQueryIcons() {
+		minY = screenRect.Y
+	}
 	maxY := screenRect.Y + screenRect.Height - windowHeight - 10
 	if maxY < minY {
 		maxY = minY
@@ -1564,7 +1913,7 @@ func (m *Manager) getTrayQueryWindowAnchorBottom(rect tray.ClickRect, screenRect
 }
 
 func (m *Manager) getTrayQueryInitialWindowHeight(ctx context.Context, trayQuery setting.TrayQuery) int {
-	theme := m.GetCurrentTheme(ctx)
+	theme := m.currentTheme(ctx, false)
 	// Tray query popups start before UI has measured content, so backend
 	// positioning must use the same density-scaled base heights as the launcher
 	// render path while leaving theme padding untouched.
@@ -1625,7 +1974,7 @@ func (m *Manager) getQueryHotkeyWindowPosition(ctx context.Context, queryHotkey 
 		logger.Info(ctx, fmt.Sprintf("linux-window-bounds go stage=query-hotkey screen=%d,%d %dx%d windowWidth=%d windowHeight=%d positionType=%s target=%d,%d screenDebug=%s", screenSize.X, screenSize.Y, screenSize.Width, screenSize.Height, windowWidth, windowHeight, positionType, x, y, screen.LastMouseScreenDebug()))
 	}
 
-	return common.WindowPosition{X: x, Y: y}, true
+	return common.WindowPosition{X: x, Y: y, DisplayID: screenSize.DisplayID}, true
 }
 
 // resolveQueryHotkeyWindowPosition maps the nine-grid setting onto precomputed screen anchors.
@@ -1696,26 +2045,12 @@ func normalizedMaxResultCount(maxResultCount int) int {
 	return clampInt(maxResultCount, 5, 15)
 }
 
-func (m *Manager) getTrayQueryScreenRect(ctx context.Context, rect tray.ClickRect) common.WindowRect {
+func (m *Manager) getTrayQueryScreenRect(ctx context.Context, rect tray.ClickRect) (common.WindowRect, string) {
 	displays, err := screen.ListDisplays()
 	if err == nil {
-		pointX := rect.X
-		pointY := rect.Y
-		if rect.Width > 0 && rect.Height > 0 {
-			pointX = rect.X + rect.Width/2
-			pointY = rect.Y + rect.Height/2
-		}
-
-		for _, display := range displays {
-			workArea := display.WorkArea
-			if pointX >= workArea.X && pointX < workArea.Right() && pointY >= workArea.Y && pointY < workArea.Bottom() {
-				return common.WindowRect{
-					X:      workArea.X,
-					Y:      workArea.Y,
-					Width:  workArea.Width,
-					Height: workArea.Height,
-				}
-			}
+		if display, ok := trayQueryDisplay(rect, displays); ok {
+			area := display.WorkArea
+			return common.WindowRect{X: area.X, Y: area.Y, Width: area.Width, Height: area.Height}, display.ID
 		}
 	}
 
@@ -1729,7 +2064,33 @@ func (m *Manager) getTrayQueryScreenRect(ctx context.Context, rect tray.ClickRec
 		Y:      screenSize.Y,
 		Width:  screenSize.Width,
 		Height: screenSize.Height,
+	}, screenSize.DisplayID
+}
+
+// trayQueryDisplay uses the native tray monitor before considering ambiguous logical coordinates.
+func trayQueryDisplay(rect tray.ClickRect, displays []screen.Display) (screen.Display, bool) {
+	if rect.DisplayID != "" {
+		for _, display := range displays {
+			if display.ID == rect.DisplayID {
+				return display, true
+			}
+		}
+		return screen.Display{}, false
 	}
+	if rect.Width <= 0 || rect.Height <= 0 {
+		return screen.Display{}, false
+	}
+	pointX, pointY := rect.X+rect.Width/2, rect.Y+rect.Height/2
+	for _, display := range displays {
+		area := display.Bounds
+		if area.IsEmpty() {
+			area = display.WorkArea
+		}
+		if pointX >= area.X && pointX < area.Right() && pointY >= area.Y && pointY < area.Bottom() {
+			return display, true
+		}
+	}
+	return screen.Display{}, false
 }
 
 func (m *Manager) toTrayIconBytes(ctx context.Context, icon common.WoxImage) []byte {
@@ -1737,25 +2098,38 @@ func (m *Manager) toTrayIconBytes(ctx context.Context, icon common.WoxImage) []b
 		return resource.GetAppIcon()
 	}
 
-	img, err := icon.ToImageWithoutRemoteFetch()
+	// Windows loads the ICO at 32px. Linux publishes a set of pixmaps up to 64px.
+	// AppKit uses a 16pt status item shared across the attached displays.
+	pixels := 32
+	if util.IsLinux() {
+		pixels = 64
+	} else if runtime.GOOS == "darwin" && icon.IsSVG() {
+		if displays, err := screen.ListDisplays(); err == nil && len(displays) > 0 {
+			pixels = 16
+			for _, display := range displays {
+				pixels = max(pixels, int(math.Ceil(16*display.Scale)))
+			}
+		}
+	}
+	img, err := icon.ToImageWithOptions(ctx, common.WoxImageRenderOptions{LocalOnly: true, PixelWidth: pixels, PixelHeight: pixels})
 	if err != nil {
 		if icon.ImageType == common.WoxImageTypeEmoji {
 			m.warmTrayEmojiIconCache(ctx, icon)
 		}
-		logger.Warn(ctx, fmt.Sprintf("failed to parse tray query icon, fallback to app icon: %s", err.Error()))
+		logger.Warn(ctx, fmt.Sprintf("failed to parse tray query icon, fallback to app icon: %s", diagnostic.ErrorKind(err)))
 		return resource.GetAppIcon()
 	}
 
 	buf := bytes.NewBuffer(nil)
 	if err := png.Encode(buf, img); err != nil {
-		logger.Warn(ctx, fmt.Sprintf("failed to encode tray query icon, fallback to app icon: %s", err.Error()))
+		logger.Warn(ctx, fmt.Sprintf("failed to encode tray query icon, fallback to app icon: %s", diagnostic.ErrorKind(err)))
 		return resource.GetAppIcon()
 	}
 
 	if util.IsWindows() {
 		icoBytes, err := wrapPNGAsICO(buf.Bytes(), img.Bounds().Dx(), img.Bounds().Dy())
 		if err != nil {
-			logger.Warn(ctx, fmt.Sprintf("failed to convert tray query icon to ico, fallback to app icon: %s", err.Error()))
+			logger.Warn(ctx, fmt.Sprintf("failed to convert tray query icon to ico, fallback to app icon: %s", diagnostic.ErrorKind(err)))
 			return resource.GetAppIcon()
 		}
 		return icoBytes
@@ -1790,12 +2164,12 @@ func (m *Manager) warmTrayEmojiIconCache(ctx context.Context, icon common.WoxIma
 		defer cancel()
 
 		if _, err := icon.ToImageWithContext(warmCtx); err != nil {
-			logger.Warn(warmParentCtx, fmt.Sprintf("failed to warm tray query emoji icon cache: %s", err.Error()))
+			logger.Warn(warmParentCtx, fmt.Sprintf("failed to warm tray query emoji icon cache: %s", diagnostic.ErrorKind(err)))
 			return
 		}
 
 		if setting.GetSettingManager().GetWoxSetting(warmParentCtx).ShowTray.Get() {
-			logger.Info(warmParentCtx, fmt.Sprintf("warmed tray query emoji icon cache, refreshing tray query icons: %s", icon.ImageData))
+			logger.Info(warmParentCtx, "warmed tray query emoji icon cache, refreshing tray query icons")
 			m.refreshTrayQueryIcons(warmParentCtx)
 		}
 	})
@@ -1852,14 +2226,57 @@ func clampInt(v int, min int, max int) int {
 	return v
 }
 
+// RestartApp starts a supervisor that waits for this process to exit before relaunching.
+// Preserve troubleshooting mode without replaying startup files or deep links.
+func (m *Manager) RestartApp(ctx context.Context) error {
+	args := []string{supervisor.ArgChild}
+	if supervisor.DebugModeEnabled() {
+		args = append(args, supervisor.ArgDebugMode)
+	}
+	if util.IsThirdPartyPluginsDisabled() {
+		args = append(args, util.ArgNoThirdPartyPlugins)
+	}
+	if err := supervisor.GetManager().StartSupervisorDetached(ctx, true, args...); err != nil {
+		return err
+	}
+	m.ExitAppForRestart(ctx)
+	return nil
+}
+
+// ExitAppForRestart exits during a supervisor handoff without spawning --privacy-cleanup,
+// which would otherwise race with the replacement supervisor and child.
+func (m *Manager) ExitAppForRestart(ctx context.Context) {
+	m.exitApp(ctx, false)
+}
+
 func (m *Manager) ExitApp(ctx context.Context) {
+	m.exitApp(ctx, true)
+}
+
+func (m *Manager) exitApp(ctx context.Context, cleanupPrivateSession bool) {
 	m.exitOnce.Do(func() {
 		util.GetLogger().Info(ctx, "start quitting")
+		m.hotkeyService.BeginShutdown()
+		developerapi.Default.Stop()
 		plugin.GetPluginManager().Stop(ctx)
-		diagnostic.GetManager().MarkCleanExit(ctx)
+		// Hyprland bindings live in the compositor and can launch Wox again after it exits.
+		m.hotkeyService.UnregisterAll(ctx)
+		ai.ResetMCPClients()
+		shell.CloseLifetimeBoundJob()
+		supervisor.GetManager().MarkCleanExit(ctx)
 		util.GetLogger().Info(ctx, "bye~")
-		if err := privacy.StartExitCleanup(setting.GetSettingManager().GetWoxSetting(ctx)); err != nil {
-			util.GetLogger().Error(ctx, fmt.Sprintf("failed to start private mode cleanup: %s", err.Error()))
+		woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+		if cleanupPrivateSession {
+			if err := privacy.StartExitCleanup(woxSetting); err != nil {
+				util.GetLogger().Error(ctx, fmt.Sprintf("failed to start private mode cleanup: %s", err.Error()))
+			}
+		} else {
+			if err := privacy.RefreshPreservedSettings(woxSetting); err != nil {
+				util.GetLogger().Error(ctx, fmt.Sprintf("failed to refresh private mode settings: %s", err.Error()))
+			}
+		}
+		if err := clipboard.Flush(woxui.Call); err != nil {
+			util.GetLogger().Warn(ctx, err.Error())
 		}
 		os.Exit(0)
 	})
@@ -1882,9 +2299,8 @@ func (m *Manager) SeedActiveWindowSnapshotForQuery(snapshot common.ActiveWindowS
 
 // RefreshActiveWindowSnapshot updates the cached active window snapshot without
 // blocking launcher activation on expensive per-process details. The hotkey path
-// only needs a stable foreground PID before Wox appears; name/icon/dialog state
-// is filled later from that PID so macOS Accessibility calls cannot delay the
-// first launcher frame.
+// captures PID, window id, and name before Wox appears; icon and dialog state
+// are filled later so macOS Accessibility probes cannot delay the first frame.
 func (m *Manager) RefreshActiveWindowSnapshot(ctx context.Context) {
 	m.refreshActiveWindowSnapshot(ctx, false)
 }
@@ -1898,10 +2314,9 @@ func (m *Manager) RefreshActiveWindowSnapshotBlocking(ctx context.Context) {
 }
 
 func (m *Manager) refreshActiveWindowSnapshot(ctx context.Context, waitForDetails bool) {
-	activeWindowPid := window.GetActiveWindowPid()
-	activeWindowId := window.GetActiveWindowId()
+	activeWindowPid, activeWindowId, activeWindowName := window.GetActiveWindowIdentity(ctx)
 
-	if activeWindowPid <= 0 {
+	if activeWindowPid <= 0 && activeWindowId == "" {
 		m.activeWindowSnapshotMu.Lock()
 		m.activeWindowSnapshotSeq++
 		m.activeWindowSnapshot = common.ActiveWindowSnapshot{}
@@ -1913,16 +2328,25 @@ func (m *Manager) refreshActiveWindowSnapshot(ctx context.Context, waitForDetail
 		return
 	}
 
+	queryVariables := plugin.GetPluginManager().CaptureQueryVariables(ctx)
+
 	m.activeWindowSnapshotMu.Lock()
 	m.activeWindowSnapshotSeq++
 	snapshotSeq := m.activeWindowSnapshotSeq
-	// Optimization: clear detail fields while keeping the PID immediately
-	// available. Keeping old details with a new PID created mixed snapshots, and
-	// blocking here made every launcher activation wait for icon and AX dialog
-	// probes even when the UI only needed to become visible.
-	m.activeWindowSnapshot = common.ActiveWindowSnapshot{Pid: activeWindowPid, WindowId: activeWindowId}
+	// Keep icon/dialog empty until the background refresh. Mixing a new PID with
+	// a previous window's details produced stale paste targets, and blocking here
+	// made every launcher activation wait for icon and AX dialog probes.
+	m.activeWindowSnapshot = common.ActiveWindowSnapshot{
+		QueryVariables: queryVariables,
+		Pid:            activeWindowPid,
+		WindowId:       activeWindowId,
+		Name:           activeWindowName,
+	}
 	m.activeWindowSnapshotMu.Unlock()
 
+	if activeWindowPid <= 0 {
+		return
+	}
 	if waitForDetails {
 		m.refreshActiveWindowSnapshotDetails(activeWindowPid, snapshotSeq)
 		return
@@ -1935,6 +2359,13 @@ func (m *Manager) refreshActiveWindowSnapshot(ctx context.Context, waitForDetail
 
 func (m *Manager) refreshActiveWindowSnapshotDetails(activeWindowPid int, snapshotSeq uint64) {
 	activeWindowName := window.GetWindowNameByPid(activeWindowPid)
+	if activeWindowName != "" {
+		m.activeWindowSnapshotMu.Lock()
+		if m.activeWindowSnapshotSeq == snapshotSeq && m.activeWindowSnapshot.Pid == activeWindowPid {
+			m.activeWindowSnapshot.Name = activeWindowName
+		}
+		m.activeWindowSnapshotMu.Unlock()
+	}
 
 	activeWindowIcon := common.WoxImage{}
 	if icon, err := window.GetWindowIconByPid(activeWindowPid); err == nil {
@@ -1960,25 +2391,36 @@ func (m *Manager) refreshActiveWindowSnapshotDetails(activeWindowPid int, snapsh
 		m.activeWindowSnapshotMu.Unlock()
 		return
 	}
-	m.activeWindowSnapshot.Name = activeWindowName
+	// GetWindowNameByPid can return empty after Wox takes focus. Keep the name
+	// captured at activation time instead of wiping "Paste to %s" labels.
+	if activeWindowName != "" {
+		m.activeWindowSnapshot.Name = activeWindowName
+	}
 	m.activeWindowSnapshot.Icon = activeWindowIcon
 	m.activeWindowSnapshot.IsOpenSaveDialog = activeWindowIsOpenSaveDialog
 	m.activeWindowSnapshot.IsOpenSaveDialogSelectFolder = activeWindowIsOpenSaveDialogSelectFolder
 	m.activeWindowSnapshotMu.Unlock()
 }
 
+// shouldIgnoreHotkeyTrigger applies foreground restrictions before launcher activation.
 func (m *Manager) shouldIgnoreHotkeyTrigger(ctx context.Context) bool {
-	if util.IsLinuxWaylandSession() {
+	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+	// Check fullscreen before the Wayland app-identity fallback: compositor backends
+	// can expose fullscreen state even when process identity is unavailable.
+	if woxSetting.IgnoreHotkeysOnFullscreen.Get() && !m.isUIWindow(window.GetActiveWindowPid()) && window.IsActiveWindowFullscreen() {
+		util.GetLogger().Info(ctx, "ignore hotkey trigger for fullscreen foreground window")
+		return true
+	}
+	if util.IsLinuxWaylandSession() && !window.SupportsWaylandHotkeyExclusions() {
 		logger.Info(ctx, "skip ignored hotkey app check: active window identity is unavailable on Wayland")
 		return false
 	}
 
-	ignoredApps := setting.GetSettingManager().GetWoxSetting(ctx).IgnoredHotkeyApps.Get()
+	ignoredApps := woxSetting.IgnoredHotkeyApps.Get()
 	if len(ignoredApps) == 0 {
 		return false
 	}
 
-	activeWindowName := window.GetActiveWindowName()
 	activeWindowPid := window.GetActiveWindowPid()
 	if m.isUIWindow(activeWindowPid) {
 		return false
@@ -1991,7 +2433,7 @@ func (m *Manager) shouldIgnoreHotkeyTrigger(ctx context.Context) bool {
 
 	for _, app := range ignoredApps {
 		if strings.EqualFold(strings.TrimSpace(app.Identity), identity) {
-			logger.Info(ctx, fmt.Sprintf("ignore hotkey trigger for app identity=%s name=%s pid=%d", identity, activeWindowName, activeWindowPid))
+			logger.Info(ctx, "hotkey suppressed by application exclusion rule")
 			return true
 		}
 	}
@@ -2018,7 +2460,7 @@ func (m *Manager) recordHotkeyIfRecording(ctx context.Context, hotkeyStr string)
 		return false
 	}
 
-	logger.Info(ctx, fmt.Sprintf("record registered hotkey while recording: %s", hotkeyStr))
+	logger.Info(ctx, "record registered hotkey while recording")
 	util.Go(ctx, "record global hotkey in UI", func() {
 		m.ui.RecordHotkey(ctx, hotkeyStr, utilhotkey.RecordingKindForHotkeyString(hotkeyStr))
 	})
@@ -2028,7 +2470,7 @@ func (m *Manager) recordHotkeyIfRecording(ctx context.Context, hotkeyStr string)
 // isHotkeyRecordingActive reports whether the shared UI is currently capturing a hotkey.
 func (m *Manager) isHotkeyRecordingActive() bool {
 	if impl, ok := m.ui.(*uiImpl); ok {
-		return impl.isRecordingHotkey && impl.isVisible
+		return impl.recordingActive()
 	}
 	return false
 }
@@ -2038,7 +2480,8 @@ func (m *Manager) isUIWindow(activeWindowPid int) bool {
 }
 
 func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
-	logger.Info(ctx, fmt.Sprintf("start processing deeplink: %s", deeplink))
+	ctx = util.WithCoreSessionContext(ctx)
+	logger.Info(ctx, "processing deeplink")
 
 	parts := strings.SplitN(deeplink, "?", 2)
 	command := strings.TrimSuffix(strings.TrimPrefix(parts[0], "wox://"), "/")
@@ -2052,7 +2495,7 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 				key := keyValue[0]
 				value, err := url.QueryUnescape(keyValue[1])
 				if err != nil {
-					util.GetLogger().Error(ctx, fmt.Sprintf("failed to unescape value: %s", err.Error()))
+					util.GetLogger().Error(ctx, "invalid URL encoding in deeplink parameter")
 					continue
 				}
 				arguments[key] = value
@@ -2060,7 +2503,13 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 		}
 	}
 
-	util.GetLogger().Info(ctx, fmt.Sprintf("parsed deeplink => command: %s, arguments: %v", command, arguments))
+	util.GetLogger().Info(ctx, fmt.Sprintf("parsed deeplink: parameterCount=%d", len(arguments)))
+
+	if command == "confetti" {
+		if err := confettioverlay.Show(); err != nil {
+			util.GetLogger().Warn(ctx, "show deeplink confetti: "+err.Error())
+		}
+	}
 
 	if command == "query" {
 		query := arguments["q"]
@@ -2069,12 +2518,16 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 				QueryType: plugin.QueryTypeInput,
 				QueryText: query,
 			})
-			m.ui.ShowApp(ctx, common.ShowContext{})
+			m.ui.ShowApp(ctx, deeplinkQueryShowContext())
 		}
 	}
 
-	if command == "select" {
-		m.QuerySelection(ctx)
+	// wox://install?path=<url-encoded-file>
+	// Used when the user double-clicks a .wox package or opens one through the
+	// registered file association. Reuse the selection installer instead of
+	// installing silently so the user can confirm install/upgrade/reinstall.
+	if command == "install" {
+		m.showPluginPackageInstaller(ctx, arguments["path"])
 	}
 
 	if command == "toggle" {
@@ -2101,6 +2554,11 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 		}
 	}
 
+	// COSMIC custom shortcuts forward through the same single-instance deeplink route.
+	if command == "cosmic-hotkey" {
+		keyboard.InvokeCosmicHotkeyCallback(arguments["binding"])
+	}
+
 	// wox://hyprland-hotkey?key=<url-encoded-key>
 	// Invoked when a Hyprland hl.bind fires and the secondary wox process
 	// forwards the deeplink to the already-running instance. The key is the
@@ -2119,7 +2577,7 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 		}
 		if accountService := account.GetService(); accountService != nil {
 			if err := accountService.RefreshAccount(ctx); err != nil {
-				util.GetLogger().Warn(ctx, fmt.Sprintf("failed to refresh account after billing deeplink: %v", err))
+				util.GetLogger().Warn(ctx, fmt.Sprintf("failed to refresh account after billing deeplink: %s", diagnostic.ErrorKind(err)))
 			}
 		}
 		if isUIImpl {
@@ -2140,6 +2598,9 @@ func (m *Manager) ProcessDeeplink(ctx context.Context, deeplink string) {
 // This includes creating the new directory structure and copying necessary data
 func (m *Manager) ChangeUserDataDirectory(ctx context.Context, newDirectory string) error {
 	location := util.GetLocation()
+	if location.IsPortableUserData() {
+		return fmt.Errorf("portable mode uses the wox-user directory next to the executable")
+	}
 	oldDirectory := location.GetUserDataDirectory()
 
 	// check if new directory is valid
@@ -2148,17 +2609,25 @@ func (m *Manager) ChangeUserDataDirectory(ctx context.Context, newDirectory stri
 	}
 
 	// Skip if old and new directories are the same
-	if oldDirectory == newDirectory {
+	if oldDirectory != "" && newDirectory != "" && filepath.Clean(oldDirectory) == filepath.Clean(newDirectory) {
 		logger.Info(ctx, "New directory is the same as current directory, skipping")
 		return nil
 	}
 
 	// Expand tilde if present in the path
-	expandedDir, expandErr := homedir.Expand(newDirectory)
+	expandedDir, expandErr := util.ExpandHomeDir(newDirectory)
 	if expandErr != nil {
 		return fmt.Errorf("failed to expand directory path: %w", expandErr)
 	}
+	if expandedDir != "" {
+		expandedDir = filepath.Clean(expandedDir)
+	}
 	newDirectory = expandedDir
+
+	if oldDirectory != "" && newDirectory != "" && filepath.Clean(oldDirectory) == newDirectory {
+		logger.Info(ctx, "New directory is the same as current directory, skipping")
+		return nil
+	}
 
 	if privacy.IsEnabled() {
 		if err := privacy.ValidateUserDataDirectory(newDirectory); err != nil {
@@ -2166,7 +2635,7 @@ func (m *Manager) ChangeUserDataDirectory(ctx context.Context, newDirectory stri
 		}
 	}
 
-	logger.Info(ctx, fmt.Sprintf("Changing user data directory from %s to %s", oldDirectory, newDirectory))
+	logger.Info(ctx, fmt.Sprintf("Changing user data directory from %s to %s", diagnostic.PathKind(oldDirectory), diagnostic.PathKind(newDirectory)))
 
 	// Create the new directory if it doesn't exist
 	if err := os.MkdirAll(newDirectory, os.ModePerm); err != nil {
@@ -2199,12 +2668,12 @@ func (m *Manager) ChangeUserDataDirectory(ctx context.Context, newDirectory stri
 		// Copy each directory if it exists
 		for _, dir := range directoriesToCopy {
 			if _, err := os.Stat(dir.srcPath); os.IsNotExist(err) {
-				logger.Info(ctx, fmt.Sprintf("Source directory %s does not exist, skipping", dir.srcPath))
+				logger.Info(ctx, fmt.Sprintf("Source directory %s does not exist, skipping", diagnostic.PathKind(dir.srcPath)))
 				continue
 			}
 
-			logger.Info(ctx, fmt.Sprintf("Copying directory from %s to %s", dir.srcPath, dir.dstPath))
-			if err := cp.Copy(dir.srcPath, dir.dstPath); err != nil {
+			logger.Info(ctx, fmt.Sprintf("Copying directory from %s to %s", diagnostic.PathKind(dir.srcPath), diagnostic.PathKind(dir.dstPath)))
+			if err := util.CopyPath(dir.srcPath, dir.dstPath); err != nil {
 				return fmt.Errorf("failed to copy directory %s: %w", dir.srcPath, err)
 			}
 		}
@@ -2233,8 +2702,8 @@ func (m *Manager) ChangeUserDataDirectory(ctx context.Context, newDirectory stri
 // applyAutoAppearanceThemeIfNeed applies the appropriate theme based on system appearance
 // when the current theme has IsAutoAppearance enabled
 func (m *Manager) applyAutoAppearanceThemeIfNeed(ctx context.Context) {
-	currentTheme := m.GetCurrentTheme(ctx)
-	if !currentTheme.IsAutoAppearance {
+	currentTheme, ok := m.themes.Load(m.currentThemeID(ctx))
+	if !ok || !currentTheme.IsAutoAppearance {
 		return
 	}
 
@@ -2250,13 +2719,13 @@ func (m *Manager) applyAutoAppearanceThemeIfNeed(ctx context.Context) {
 		return
 	}
 
-	if targetTheme, ok := m.themes.Load(targetThemeId); ok {
-		logger.Info(ctx, fmt.Sprintf("auto apply theme: %s (isDark=%v)", targetTheme.ThemeName, m.isSystemDark))
+	if targetTheme := m.selectedTheme(ctx, targetThemeId, true); targetTheme.ThemeId != "" {
+		logger.Info(ctx, fmt.Sprintf("auto apply theme: isDark=%v", m.isSystemDark))
 		// Apply the current-platform effective theme without saving to settings, so
 		// auto appearance keeps storing the auto theme ID while the UI receives the
 		// same flattened payload as normal theme changes.
 		if impl, ok := m.ui.(*uiImpl); ok {
-			impl.ChangeThemeWithoutSave(ctx, m.resolvePlatformTheme(ctx, targetTheme))
+			impl.ChangeThemeWithoutSave(ctx, targetTheme)
 		}
 	} else {
 		logger.Warn(ctx, fmt.Sprintf("target theme not found: %s", targetThemeId))

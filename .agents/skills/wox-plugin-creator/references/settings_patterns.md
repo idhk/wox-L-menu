@@ -5,6 +5,10 @@ Use it when `plugin.json` needs `SettingDefinitions`, validators, dynamic settin
 
 ## Choose The Right Pattern
 
+- Use a `woxview` entry to open an interactive settings dialog (requires `MinWoxVersion` >= `"2.5.5"`). Declare `Value.Key` and `Value.Label`, optionally `Tooltip`, `ActionLabel` and `Size`. Prefer the default `medium` (640 logical units). Use `small` (440) for compact forms or `large` (880) for wider layouts. Wox limits the width to the available window and scrolls the body when the panel reaches 85% of the window height. The key routes to a registered page and has no stored value. Rebuild from plugin state on each open and detach UI subscriptions on disposal.
+
+- SDK and single-file SDK plugins store user settings with the Public API (`GetSetting` / `SaveSetting` / `SetSetting` / `OnSettingChanged`, or Python `get_setting` / `save_setting` / `set_setting` / `on_setting_changed`). A normal setting write is cloud-synced. Do not invent a local file or custom store for ordinary plugin settings.
+- Cache stays out of the settings API. Downloads, thumbnails, fetched JSON, and other data the plugin can rebuild go under `GetCacheFolder` / `get_cache_folder`. A cache value saved with `SaveSetting` / `SetSetting` / `save_setting` / `set_setting` is replicated on every change and fills sync history, even when the key is hidden from `SettingDefinitions`. `IsLocal` / `is_local` is for a small machine-local preference, not a cache blob.
 - Use a `textbox` for free-form string input.
 - Add validators when empty or non-numeric values should be rejected.
 - Use a `select` for a fixed option list.
@@ -19,6 +23,8 @@ Use it when `plugin.json` needs `SettingDefinitions`, validators, dynamic settin
 - Set `IsPlatformSpecific: true` for local directories, executable paths, shell commands, hotkeys, browser profiles, app paths, and system integration settings.
 - Use `DisabledInPlatforms` only to disable a setting on selected platforms. It does not isolate stored values.
 - When saving settings from code, pass the same platform-specific flag that the setting metadata declares.
+
+Wox supplies the `AllowActionInjection` switch for plugins that register [cross-plugin result actions](result_actions.md). Its registration and visibility are managed by Core. Keep plugin-defined settings for choices specific to the operation.
 
 ## Pattern 1: Textbox With Validators
 
@@ -138,6 +144,9 @@ Use tables when a plugin needs a list of structured items.
     "SortColumnKey": "name",
     "SortOrder": "asc",
     "MaxHeight": 420,
+    "Groups": [
+      { "Key": "advanced", "Title": "Advanced", "CollapsedByDefault": true }
+    ],
     "Columns": [
       {
         "Key": "name",
@@ -157,6 +166,13 @@ Use tables when a plugin needs a list of structured items.
         "Label": "Model",
         "Type": "selectAIModel",
         "Width": 130
+      },
+      {
+        "Key": "notes",
+        "Label": "Notes",
+        "Type": "text",
+        "HideInTable": true,
+        "Group": "advanced"
       }
     ]
   }
@@ -169,6 +185,8 @@ Useful table column options:
 - `SelectOptions`: option list for `select` columns
 - `HideInTable`: keep field in the edit dialog only
 - `HideInUpdate`: show field in the table only
+- `EmptyAsZero`: blank integer editor values persist as `0`
+- `Groups` / `Group`: collapsible add/edit sections; empty `Group` stays ungrouped at the top
 
 ## Pattern 5: Dynamic Setting
 

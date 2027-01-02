@@ -3,20 +3,23 @@ package system
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"wox/account"
 	"wox/cloudsync"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
+	"wox/network"
 	"wox/plugin"
 	"wox/util"
 	"wox/util/clipboard"
 )
 
 var (
-	cloudSyncIcon     = common.PluginCloudSyncIcon
+	cloudSyncIcon     = icons.Get(icons.PluginCloudSync)
 	cloudSyncPushIcon = common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="8" y="14" width="48" height="36" rx="10" fill="#2563eb"/><path fill="#dbeafe" d="M22 42h21a8 8 0 0 0 1.4-15.9A13 13 0 0 0 19.1 29A6.5 6.5 0 0 0 22 42"/><path fill="#1d4ed8" d="M31 40h4V30h5l-7-7l-7 7h5z"/></svg>`)
 	cloudSyncPullIcon = common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="8" y="14" width="48" height="36" rx="10" fill="#059669"/><path fill="#d1fae5" d="M22 42h21a8 8 0 0 0 1.4-15.9A13 13 0 0 0 19.1 29A6.5 6.5 0 0 0 22 42"/><path fill="#047857" d="M31 23h4v10h5l-7 7l-7-7h5z"/></svg>`)
 )
@@ -41,10 +44,10 @@ type CloudSyncPlugin struct {
 // GetMetadata declares the local query surface for cloud sync status and manual sync.
 func (p *CloudSyncPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "8867b6af-dc86-45d5-bcc3-32966adcee27",
+		Id:            common.CloudSyncPluginID,
 		Name:          "i18n:plugin_cloudsync_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/cloudsync.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -82,24 +85,63 @@ func (p *CloudSyncPlugin) Query(ctx context.Context, query plugin.Query) plugin.
 		return plugin.NewQueryResponse(p.historyDetailResults(ctx, historyID))
 	}
 
-	result := plugin.QueryResult{
-		Title:      p.statusTitle(accountStatus, status),
-		SubTitle:   p.statusSubtitle(ctx, accountStatus, status),
-		Icon:       cloudSyncIcon,
-		Score:      cloudSyncStatusResultScore,
-		GroupScore: cloudSyncStatusResultScore,
-		Tails:      p.statusTails(ctx, accountStatus, status),
-		Actions: []plugin.QueryResultAction{
+	var result plugin.QueryResult
+	switch {
+	case !accountStatus.SyncEligible:
+		title := p.planLabel(ctx, accountStatus)
+		if strings.TrimSpace(title) == "" {
+			title = p.tr(ctx, "plugin_cloudsync_status_disabled")
+		}
+		subtitle := p.tr(ctx, "ui_cloud_sync_entitlement_required")
+		if accountStatus.Entitlement != nil && strings.TrimSpace(accountStatus.Entitlement.StatusDetail) != "" {
+			subtitle = accountStatus.Entitlement.StatusDetail
+		}
+		result = plugin.QueryResult{
+			Title:      title,
+			SubTitle:   subtitle,
+			Icon:       cloudSyncIcon,
+			Score:      cloudSyncStatusResultScore,
+			GroupScore: cloudSyncStatusResultScore,
+			Actions:    []plugin.QueryResultAction{p.openSettingsAction()},
+		}
+	case !accountStatus.SyncEnabled && (!status.KeyStatus.Available || status.State == nil || !status.State.Bootstrapped):
+		subtitle := ""
+		if accountStatus.Entitlement != nil {
+			subtitle = strings.TrimSpace(accountStatus.Entitlement.StatusDetail)
+		}
+		result = plugin.QueryResult{
+			Title:      fmt.Sprintf("%s · %s", p.tr(ctx, "ui_cloud_sync_unsynced"), p.planLabel(ctx, accountStatus)),
+			SubTitle:   subtitle,
+			Icon:       cloudSyncIcon,
+			Score:      cloudSyncStatusResultScore,
+			GroupScore: cloudSyncStatusResultScore,
+			Tails:      p.statusTails(ctx, accountStatus, status),
+			Actions:    []plugin.QueryResultAction{p.openSettingsAction()},
+		}
+	default:
+		actions := []plugin.QueryResultAction{
 			{
 				Name:                   "i18n:plugin_cloudsync_action_sync_now",
-				Icon:                   common.UpdateIcon,
+				Icon:                   icons.Get(icons.ActionUpdate),
 				IsDefault:              true,
 				PreventHideAfterAction: true,
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					p.syncNow(ctx)
 				},
 			},
-		},
+		}
+		if network.IsOffline() {
+			actions = []plugin.QueryResultAction{p.openPrivacySettingsAction()}
+		}
+		result = plugin.QueryResult{
+			Title:      fmt.Sprintf("%s · %s", p.tr(ctx, p.statusTitle(accountStatus, status)), p.planLabel(ctx, accountStatus)),
+			SubTitle:   p.statusSubtitle(ctx, accountStatus, status),
+			Icon:       cloudSyncIcon,
+			Score:      cloudSyncStatusResultScore,
+			GroupScore: cloudSyncStatusResultScore,
+			Tails:      p.statusTails(ctx, accountStatus, status),
+			Actions:    actions,
+		}
 	}
 
 	results := []plugin.QueryResult{result}
@@ -114,7 +156,7 @@ func (p *CloudSyncPlugin) resolveSearchableStatus(ctx context.Context) (account.
 		return account.Status{}, cloudsync.ServiceStatus{}, false
 	}
 	accountStatus := accountService.Status(ctx)
-	if !accountStatus.LoggedIn {
+	if !accountStatus.HasActiveSession() {
 		return account.Status{}, cloudsync.ServiceStatus{}, false
 	}
 
@@ -132,22 +174,49 @@ func (p *CloudSyncPlugin) loginRequiredResult(ctx context.Context) plugin.QueryR
 		Icon:       cloudSyncIcon,
 		Score:      cloudSyncStatusResultScore,
 		GroupScore: cloudSyncStatusResultScore,
-		Actions: []plugin.QueryResultAction{
-			{
-				Name:                   "i18n:plugin_update_action_open_settings",
-				Icon:                   common.SettingIcon,
-				IsDefault:              true,
-				PreventHideAfterAction: true,
-				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-					plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/data/cloudsync"})
-				},
-			},
+		Actions:    []plugin.QueryResultAction{p.openSettingsAction()},
+	}
+}
+
+func (p *CloudSyncPlugin) openSettingsAction() plugin.QueryResultAction {
+	return plugin.QueryResultAction{
+		Name:                   "i18n:plugin_update_action_open_settings",
+		Icon:                   icons.Get(icons.ActionSettings),
+		IsDefault:              true,
+		PreventHideAfterAction: true,
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/data/cloudsync"})
 		},
 	}
 }
 
+func (p *CloudSyncPlugin) openPrivacySettingsAction() plugin.QueryResultAction {
+	return plugin.QueryResultAction{
+		Name:                   "i18n:ui_offline_open_settings",
+		Icon:                   icons.Get(icons.ActionSettings),
+		IsDefault:              true,
+		PreventHideAfterAction: true,
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			plugin.GetPluginManager().GetUI().OpenSettingWindow(ctx, common.SettingWindowContext{Path: "/privacy"})
+		},
+	}
+}
+
+func (p *CloudSyncPlugin) planLabel(ctx context.Context, accountStatus account.Status) string {
+	if accountStatus.Entitlement != nil && strings.TrimSpace(accountStatus.Entitlement.StatusLabel) != "" {
+		return accountStatus.Entitlement.StatusLabel
+	}
+	if accountStatus.Plan == "pro" {
+		return p.tr(ctx, "ui_cloud_sync_plan_pro")
+	}
+	return p.tr(ctx, "ui_cloud_sync_plan_free")
+}
+
 // statusTitle maps the persisted sync state to a single scan-friendly result title.
 func (p *CloudSyncPlugin) statusTitle(accountStatus account.Status, status cloudsync.ServiceStatus) string {
+	if network.IsOffline() {
+		return "i18n:ui_offline_title"
+	}
 	if !accountStatus.SyncEnabled {
 		return "i18n:plugin_cloudsync_status_disabled"
 	}
@@ -165,9 +234,10 @@ func (p *CloudSyncPlugin) statusTitle(accountStatus account.Status, status cloud
 
 // statusSubtitle keeps the top status row focused on actionable sync state.
 func (p *CloudSyncPlugin) statusSubtitle(ctx context.Context, accountStatus account.Status, status cloudsync.ServiceStatus) string {
-	parts := []string{
-		p.labelValue(ctx, "plugin_cloudsync_label_pending", strconv.Itoa(status.PendingCount)),
+	if network.IsOffline() {
+		return p.tr(ctx, "ui_offline_paused")
 	}
+	parts := []string{}
 
 	if !accountStatus.SyncEnabled {
 		parts = append(parts, i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_detail_disabled"))
@@ -184,16 +254,20 @@ func (p *CloudSyncPlugin) statusSubtitle(ctx context.Context, accountStatus acco
 
 // statusTails surfaces the most actionable state for quick scanning and filtering.
 func (p *CloudSyncPlugin) statusTails(ctx context.Context, accountStatus account.Status, status cloudsync.ServiceStatus) []plugin.QueryResultTail {
+	tails := []plugin.QueryResultTail{plugin.NewQueryResultTailText(fmt.Sprintf("%s %d", p.tr(ctx, "plugin_cloudsync_label_pending"), status.PendingCount))}
+	if network.IsOffline() {
+		return append(tails, plugin.NewQueryResultTailTextWithCategory(p.tr(ctx, "ui_offline_title"), plugin.QueryResultTailTextCategoryWarning))
+	}
 	if status.State != nil && status.State.LastError != "" {
-		return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_error"), plugin.QueryResultTailTextCategoryDanger)}
+		return append(tails, plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_error"), plugin.QueryResultTailTextCategoryDanger))
 	}
 	if status.State != nil && status.State.BackoffUntil > util.GetSystemTimestamp() {
-		return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_retrying"), plugin.QueryResultTailTextCategoryWarning)}
+		return append(tails, plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_retrying"), plugin.QueryResultTailTextCategoryWarning))
 	}
 	if !accountStatus.SyncEnabled {
-		return []plugin.QueryResultTail{plugin.NewQueryResultTailText(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_disabled"))}
+		return append(tails, plugin.NewQueryResultTailText(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_disabled")))
 	}
-	return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_active"), plugin.QueryResultTailTextCategorySuccess)}
+	return append(tails, plugin.NewQueryResultTailTextWithCategory(i18n.GetI18nManager().TranslateWox(ctx, "plugin_cloudsync_tail_active"), plugin.QueryResultTailTextCategorySuccess))
 }
 
 // historyResults appends recent local push/pull attempts without changing sync state or protocol behavior.
@@ -213,18 +287,19 @@ func (p *CloudSyncPlugin) historyResults(ctx context.Context, query plugin.Query
 	for index, record := range records {
 		recordID := record.ID
 		results = append(results, plugin.QueryResult{
-			Id:         fmt.Sprintf("cloudsync-history-%d", record.ID),
-			Title:      p.historyTitle(ctx, record),
-			SubTitle:   p.historySubtitle(ctx, record),
-			Icon:       p.historyIcon(record),
-			Score:      cloudSyncHistoryGroupScore - int64(index),
-			Group:      "i18n:plugin_cloudsync_history_group",
-			GroupScore: cloudSyncHistoryGroupScore,
-			Tails:      p.historyTails(ctx, record),
+			Id:          fmt.Sprintf("cloudsync-history-%d", record.ID),
+			IdentityKey: fmt.Sprintf("cloudsync:history:%d", record.ID),
+			Title:       p.historyTitle(ctx, record),
+			SubTitle:    p.historySubtitle(ctx, record),
+			Icon:        p.historyIcon(record),
+			Score:       cloudSyncHistoryGroupScore - int64(index),
+			Group:       "i18n:plugin_cloudsync_history_group",
+			GroupScore:  cloudSyncHistoryGroupScore,
+			Tails:       p.historyTails(ctx, record),
 			Actions: []plugin.QueryResultAction{
 				{
 					Name:                   "i18n:plugin_cloudsync_history_action_view_details",
-					Icon:                   common.SearchIcon,
+					Icon:                   icons.Get(icons.ActionSearch),
 					IsDefault:              true,
 					PreventHideAfterAction: true,
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
@@ -284,21 +359,22 @@ func (p *CloudSyncPlugin) historyDetailResults(ctx context.Context, historyID ui
 	results := make([]plugin.QueryResult, 0, len(sortedDetails))
 	for index, detail := range sortedDetails {
 		result := plugin.QueryResult{
-			Id:         fmt.Sprintf("cloudsync-history-%d-detail-%d", historyID, index),
-			Title:      p.historyDetailTitle(ctx, detail),
-			SubTitle:   p.historyDetailSubtitle(ctx, detail),
-			Icon:       p.historyIcon(*record),
-			Score:      cloudSyncHistoryDetailScore - int64(index),
-			Group:      "i18n:plugin_cloudsync_history_detail_group",
-			GroupScore: cloudSyncHistoryGroupScore,
-			Tails:      p.historyDetailTails(ctx, detail),
+			Id:          fmt.Sprintf("cloudsync-history-%d-detail-%d", historyID, index),
+			IdentityKey: fmt.Sprintf("cloudsync:history:%d:%s:%s:%s", historyID, detail.EntityType, detail.PluginID, detail.Key),
+			Title:       p.historyDetailTitle(ctx, detail),
+			SubTitle:    p.historyDetailSubtitle(ctx, detail),
+			Icon:        p.historyIcon(*record),
+			Score:       cloudSyncHistoryDetailScore - int64(index),
+			Group:       "i18n:plugin_cloudsync_history_detail_group",
+			GroupScore:  cloudSyncHistoryGroupScore,
+			Tails:       p.historyDetailTails(ctx, detail),
 		}
 		if detail.Status == cloudsync.CloudSyncHistoryStatusFailed && detail.Error != "" {
 			errorText := detail.Error
 			result.Actions = []plugin.QueryResultAction{
 				{
 					Name: "i18n:plugin_cloudsync_history_action_copy_error",
-					Icon: common.CopyIcon,
+					Icon: icons.Get(icons.ActionCopy),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						clipboard.WriteText(errorText)
 					},
@@ -360,11 +436,9 @@ func (p *CloudSyncPlugin) historySubtitle(ctx context.Context, record cloudsync.
 	if record.Reason != "" {
 		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_source", p.historyReasonLabel(ctx, record.Reason)))
 	}
-	parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_count", strconv.Itoa(record.ItemCount)))
 	if types := p.formatHistoryEntityCounts(ctx, record.EntityCounts); types != "" {
 		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_types", types))
 	}
-	parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_duration", formatHistoryDuration(record.DurationMs)))
 	if record.Status != cloudsync.CloudSyncHistoryStatusSucceeded && record.Error != "" {
 		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_label_error", formatCloudSyncError(record.Error)))
 	}
@@ -372,9 +446,23 @@ func (p *CloudSyncPlugin) historySubtitle(ctx context.Context, record cloudsync.
 	return strings.Join(parts, " | ")
 }
 
-// historyTails mirrors history status as a semantic chip in the launcher row.
+// historyTails keeps metrics separate from the title and preserves the semantic status chip.
 func (p *CloudSyncPlugin) historyTails(ctx context.Context, record cloudsync.CloudSyncHistoryRecord) []plugin.QueryResultTail {
-	tails := []plugin.QueryResultTail{plugin.NewQueryResultTailText(p.formatTimestamp(ctx, historyTimestamp(record)))}
+	tails := []plugin.QueryResultTail{}
+	totalSize := 0
+	for _, detail := range record.Details {
+		if detail.SizeBytes == 0 {
+			totalSize = 0
+			break
+		}
+		totalSize += detail.SizeBytes
+	}
+	// Legacy or incomplete details cannot provide an accurate total.
+	if totalSize > 0 && len(record.Details) == record.ItemCount {
+		tails = append(tails, plugin.NewQueryResultTailText(formatHistoryRecordSize(totalSize)))
+	}
+	tails = append(tails, plugin.NewQueryResultTailText(formatHistoryDuration(record.DurationMs)))
+	tails = append(tails, plugin.NewQueryResultTailText(p.formatTimestamp(ctx, historyTimestamp(record))))
 	if record.Status == cloudsync.CloudSyncHistoryStatusFailed {
 		return append(tails, plugin.NewQueryResultTailTextWithCategory(p.tr(ctx, "plugin_cloudsync_history_tail_failed"), plugin.QueryResultTailTextCategoryDanger))
 	}
@@ -386,6 +474,10 @@ func (p *CloudSyncPlugin) historyTails(ctx context.Context, record cloudsync.Clo
 
 // syncNow performs one bidirectional manual sync and refreshes the current launcher row when done.
 func (p *CloudSyncPlugin) syncNow(ctx context.Context) {
+	if network.IsOffline() {
+		p.notify(ctx, "ui_offline_unavailable")
+		return
+	}
 	service := cloudsync.GetService()
 	if service == nil || service.Manager == nil {
 		p.notify(ctx, "plugin_cloudsync_notify_not_configured")
@@ -396,7 +488,12 @@ func (p *CloudSyncPlugin) syncNow(ctx context.Context) {
 	util.Go(ctx, "cloud sync manual sync", func() {
 		if accountService := account.GetService(); accountService != nil {
 			accountStatus := accountService.Status(ctx)
-			if accountStatus.SyncEnabled && accountStatus.Plan == "pro" {
+			if !accountStatus.HasActiveSession() {
+				p.notify(ctx, "ui_cloud_sync_account_session_expired")
+				return
+			}
+			autoSync := accountStatus.AutoSyncAllowed || (accountStatus.Entitlement == nil && accountStatus.Plan == "pro")
+			if accountStatus.SyncEligible && accountStatus.SyncEnabled && autoSync {
 				service.StartManager(ctx)
 			}
 		}
@@ -469,6 +566,9 @@ func (p *CloudSyncPlugin) historyDetailSubtitle(ctx context.Context, detail clou
 	if detail.Status != "" {
 		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_status", p.historyDetailStatusLabel(ctx, detail.Status)))
 	}
+	if detail.SizeBytes > 0 {
+		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_history_label_size", formatHistoryRecordSize(detail.SizeBytes)))
+	}
 	if detail.Error != "" {
 		parts = append(parts, p.labelValue(ctx, "plugin_cloudsync_label_error", formatCloudSyncError(detail.Error)))
 	}
@@ -481,6 +581,12 @@ func (p *CloudSyncPlugin) historyDetailStatusLabel(ctx context.Context, status s
 		return p.tr(ctx, "plugin_cloudsync_history_tail_succeeded")
 	case cloudsync.CloudSyncHistoryStatusFailed:
 		return p.tr(ctx, "plugin_cloudsync_history_tail_failed")
+	case cloudsync.CloudSyncHistoryStatusSkippedUnsupportedOS:
+		return p.tr(ctx, "plugin_cloudsync_history_tail_skipped_unsupported_os")
+	case cloudsync.CloudSyncHistoryStatusSkippedHotkeyConflict:
+		return p.tr(ctx, "plugin_cloudsync_history_tail_skipped_hotkey_conflict")
+	case cloudsync.CloudSyncHistoryStatusHotkeyUnavailable:
+		return p.tr(ctx, "plugin_cloudsync_history_tail_hotkey_unavailable")
 	default:
 		return status
 	}
@@ -488,25 +594,21 @@ func (p *CloudSyncPlugin) historyDetailStatusLabel(ctx context.Context, status s
 
 // historyDetailTails mirrors the per-record outcome instead of the aggregate history status.
 func (p *CloudSyncPlugin) historyDetailTails(ctx context.Context, detail cloudsync.CloudSyncHistoryRecordDetail) []plugin.QueryResultTail {
-	if detail.Status == cloudsync.CloudSyncHistoryStatusFailed {
-		return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(p.tr(ctx, "plugin_cloudsync_history_tail_failed"), plugin.QueryResultTailTextCategoryDanger)}
+	category := plugin.QueryResultTailTextCategoryDefault
+	switch detail.Status {
+	case cloudsync.CloudSyncHistoryStatusFailed:
+		category = plugin.QueryResultTailTextCategoryDanger
+	case cloudsync.CloudSyncHistoryStatusSucceeded:
+		category = plugin.QueryResultTailTextCategorySuccess
+	case cloudsync.CloudSyncHistoryStatusHotkeyUnavailable:
+		category = plugin.QueryResultTailTextCategoryWarning
 	}
-	return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(p.tr(ctx, "plugin_cloudsync_history_tail_succeeded"), plugin.QueryResultTailTextCategorySuccess)}
+	return []plugin.QueryResultTail{plugin.NewQueryResultTailTextWithCategory(p.historyDetailStatusLabel(ctx, detail.Status), category)}
 }
 
 // historyPluginLabel resolves IDs from both installed plugins and store manifests so failed install rows stay readable.
 func (p *CloudSyncPlugin) historyPluginLabel(ctx context.Context, pluginID string) string {
-	if instance := plugin.GetPluginManager().GetPluginInstanceById(pluginID); instance != nil {
-		if name := strings.TrimSpace(instance.GetName(ctx)); name != "" {
-			return name
-		}
-	}
-	if manifest, err := plugin.GetStoreManager().GetStorePluginManifestById(ctx, pluginID); err == nil {
-		if name := strings.TrimSpace(manifest.GetName(ctx)); name != "" {
-			return name
-		}
-	}
-	return pluginID
+	return plugin.ResolvePluginDisplayName(ctx, pluginID)
 }
 
 // historyReasonLabel maps internal trigger reasons to labels a normal user can understand.
@@ -528,6 +630,8 @@ func (p *CloudSyncPlugin) historyReasonLabel(ctx context.Context, reason string)
 		return p.tr(ctx, "plugin_cloudsync_history_reason_tick")
 	case "bootstrap":
 		return p.tr(ctx, "plugin_cloudsync_history_reason_bootstrap")
+	case cloudsync.RestoreBackupPushReason:
+		return p.tr(ctx, "plugin_cloudsync_history_reason_restore_backup")
 	case "done":
 		return p.tr(ctx, "plugin_cloudsync_history_reason_shutdown")
 	default:
@@ -545,7 +649,7 @@ func (p *CloudSyncPlugin) notify(ctx context.Context, key string) {
 
 func (p *CloudSyncPlugin) notifyText(ctx context.Context, text string) {
 	if p.api != nil {
-		p.api.Notify(ctx, text)
+		p.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: text})
 	}
 }
 
@@ -618,6 +722,18 @@ func (p *CloudSyncPlugin) historyDetailTitle(ctx context.Context, detail cloudsy
 		return detail.PluginID
 	}
 	return detail.EntityType
+}
+
+// formatHistoryRecordSize uses the same units as file sizes elsewhere in the launcher.
+func formatHistoryRecordSize(size int) string {
+	if size < 1024 {
+		return fmt.Sprintf("%d B", size)
+	}
+	// Compare the rounded value, so 1048575 bytes reads "1.0 MB", not "1024.0 KB".
+	if kb := float64(size) / 1024; math.Round(kb*10) < 1024*10 {
+		return fmt.Sprintf("%.1f KB", kb)
+	}
+	return fmt.Sprintf("%.1f MB", float64(size)/(1024*1024))
 }
 
 // formatHistoryDuration keeps short sync attempts readable without locale-specific formatting.

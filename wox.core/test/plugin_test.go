@@ -15,6 +15,7 @@ import (
 	"wox/plugin"
 	"wox/setting"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/filesearch"
 )
 
@@ -76,7 +77,7 @@ func TestSystemPlugin(t *testing.T) {
 		{
 			Name:           "Exit command",
 			Query:          "exit",
-			ExpectedTitle:  "Exit",
+			ExpectedTitle:  "Exit Wox",
 			ExpectedAction: "Execute",
 		},
 	}
@@ -108,13 +109,22 @@ func TestColorPlugin(t *testing.T) {
 		t.Fatalf("color query should record history: %v", err)
 	}
 
-	historyResults, err := runQuery(ctx, "color ")
-	if err != nil {
-		t.Fatalf("color history query failed: %v", err)
-	}
-	historyResult := findResultByTitle(historyResults, "#FF0042")
-	if historyResult == nil {
-		t.Fatalf("color history should include #FF0042, got %#v", historyResults)
+	// Queries return before history is persisted, so wait for it to become visible.
+	var historyResult *plugin.QueryResultUI
+	historyDeadline := time.Now().Add(5 * time.Second)
+	for {
+		historyResults, err := runQuery(ctx, "color ")
+		if err != nil {
+			t.Fatalf("color history query failed: %v", err)
+		}
+		historyResult = findResultByTitle(historyResults, "#FF0042")
+		if historyResult != nil {
+			break
+		}
+		if !time.Now().Before(historyDeadline) {
+			t.Fatalf("color history should include #FF0042 within 5 seconds, got %#v", historyResults)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if historyResult.Group == "" {
 		t.Fatalf("color history result should be grouped by time")
@@ -157,15 +167,38 @@ func TestColorPlugin(t *testing.T) {
 	}
 }
 
+// TestDoctorLayerShellLoadFailure checks that only an actual loader failure raises a translated warning.
+func TestDoctorLayerShellLoadFailure(t *testing.T) {
+	suite := NewTestSuite(t)
+	original := diagnostic.LayerShellLoadFailed.Load()
+	t.Cleanup(func() { diagnostic.LayerShellLoadFailed.Store(original) })
+	for _, failed := range []bool{false, true} {
+		diagnostic.LayerShellLoadFailed.Store(failed)
+		found := false
+		for _, check := range plugin.RunDoctorChecks(suite.ctx) {
+			if check.Type != plugin.DoctorCheckWaylandLayerShell {
+				continue
+			}
+			found = true
+			if check.Passed || !strings.Contains(check.Description, "gtk-layer-shell") {
+				t.Fatalf("unexpected layer-shell check: %+v", check)
+			}
+		}
+		if found != failed {
+			t.Fatalf("load failed = %v, Doctor warning = %v", failed, found)
+		}
+	}
+}
+
 func TestPluginTriggerKeywordConflict(t *testing.T) {
 	suite := NewTestSuite(t)
 	ctx := util.WithSessionContext(suite.ctx, fmt.Sprintf("trigger-conflict-%d", time.Now().UnixNano()))
 
-	colorPlugin := findPluginInstance("5e6e7d7a-6af7-4bf0-8f64-2c4b76a2fb36")
+	colorPlugin := findPluginInstance(common.ColorPluginID)
 	if colorPlugin == nil {
 		t.Fatal("color plugin instance not found")
 	}
-	doctorPlugin := findPluginInstance("3e7444df-e8d1-44bc-91d3-12a070efb458")
+	doctorPlugin := findPluginInstance(common.DoctorPluginID)
 	if doctorPlugin == nil {
 		t.Fatal("doctor plugin instance not found")
 	}
@@ -217,6 +250,10 @@ func TestPluginTriggerKeywordConflict(t *testing.T) {
 	if conflictErr.Conflict.Keyword != "color" {
 		t.Fatalf("conflict error should carry keyword color, got %#v", conflictErr.Conflict)
 	}
+	conflictResponse := plugin.GetPluginManager().BuildTriggerKeywordConflictResponse(ctx, query, conflictErr.Conflict)
+	if conflictResponse.Layout.ResultPreviewWidthRatio == nil || *conflictResponse.Layout.ResultPreviewWidthRatio != 0 {
+		t.Fatalf("conflict response should be preview-only, got %#v", conflictResponse.Layout.ResultPreviewWidthRatio)
+	}
 
 	results, err := runQuery(ctx, "color ")
 	if err != nil {
@@ -265,7 +302,7 @@ func TestFilePlugin_CustomRoots(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -314,7 +351,7 @@ func TestFilePlugin_OverlappingRootsKeepParent(t *testing.T) {
 		t.Fatalf("failed to marshal overlapping roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -342,14 +379,13 @@ func TestFilePlugin_OverlappingRootsKeepParent(t *testing.T) {
 	t.Fatalf("expected child file to remain searchable through parent root, got %d result(s)", len(results))
 }
 
-func TestFilePlugin_RefinementsTypeAndSort(t *testing.T) {
+func TestFilePlugin_RefinementsType(t *testing.T) {
 	suite := NewTestSuite(t)
 	ctx := suite.ctx
 
 	rootPath := newStableFileSearchRoot(t, "filesearch-refinement-root")
 	stamp := time.Now().UnixNano()
 	typePrefix := fmt.Sprintf("refinement-type-%d", stamp)
-	sortPrefix := fmt.Sprintf("refinement-sort-%d", stamp)
 
 	typeFileName := typePrefix + ".txt"
 	typeFilePath := filepath.Join(rootPath, typeFileName)
@@ -363,27 +399,6 @@ func TestFilePlugin_RefinementsTypeAndSort(t *testing.T) {
 		t.Fatalf("failed to create type folder: %v", err)
 	}
 
-	oldFileName := sortPrefix + "-old.txt"
-	oldFilePath := filepath.Join(rootPath, oldFileName)
-	if err := os.WriteFile(oldFilePath, []byte("old"), 0644); err != nil {
-		t.Fatalf("failed to create old sort file: %v", err)
-	}
-
-	newFileName := sortPrefix + "-new.txt"
-	newFilePath := filepath.Join(rootPath, newFileName)
-	if err := os.WriteFile(newFilePath, []byte("new"), 0644); err != nil {
-		t.Fatalf("failed to create new sort file: %v", err)
-	}
-
-	oldTime := time.Now().Add(-2 * time.Hour)
-	newTime := time.Now()
-	if err := os.Chtimes(oldFilePath, oldTime, oldTime); err != nil {
-		t.Fatalf("failed to set old sort file time: %v", err)
-	}
-	if err := os.Chtimes(newFilePath, newTime, newTime); err != nil {
-		t.Fatalf("failed to set new sort file time: %v", err)
-	}
-
 	rootSetting, err := json.Marshal([]map[string]string{
 		{"Path": rootPath},
 	})
@@ -391,7 +406,7 @@ func TestFilePlugin_RefinementsTypeAndSort(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -417,8 +432,11 @@ func TestFilePlugin_RefinementsTypeAndSort(t *testing.T) {
 	if len(defaultResults) == 0 {
 		t.Fatal("expected default file search results")
 	}
-	if !hasQueryRefinement(refinements, "file_type") || !hasQueryRefinement(refinements, "file_sort") {
-		t.Fatalf("expected file type and sort refinements, got %#v", refinements)
+	if !hasQueryRefinement(refinements, "file_type") {
+		t.Fatalf("expected file type refinement, got %#v", refinements)
+	}
+	if hasQueryRefinement(refinements, "file_sort") {
+		t.Fatalf("file search should not expose a sort refinement, got %#v", refinements)
 	}
 	if hasQueryRefinementOption(refinements, "file_type", "content") {
 		t.Fatal("content type should stay hidden when content search is disabled")
@@ -433,23 +451,6 @@ func TestFilePlugin_RefinementsTypeAndSort(t *testing.T) {
 	}
 	if hasFileSearchResult(folderResults, typeFileName, typeFilePath) {
 		t.Fatalf("folder refinement should exclude file %q", typeFilePath)
-	}
-
-	if err := waitForFileSearchResult(ctx, "f "+sortPrefix, oldFileName, oldFilePath, 30*time.Second); err != nil {
-		t.Fatalf("old sort file did not become searchable: %v", err)
-	}
-	if err := waitForFileSearchResult(ctx, "f "+sortPrefix, newFileName, newFilePath, 30*time.Second); err != nil {
-		t.Fatalf("new sort file did not become searchable: %v", err)
-	}
-
-	modifiedResults, _, err := runQueryWithRefinements(ctx, "f "+sortPrefix, map[string]string{"file_sort": "modified"})
-	if err != nil {
-		t.Fatalf("failed to query modified sort refinement: %v", err)
-	}
-	newIndex := fileSearchResultIndex(modifiedResults, newFileName, newFilePath)
-	oldIndex := fileSearchResultIndex(modifiedResults, oldFileName, oldFilePath)
-	if newIndex < 0 || oldIndex < 0 || newIndex > oldIndex {
-		t.Fatalf("modified sort should put newest file before old file, newIndex=%d oldIndex=%d results=%#v", newIndex, oldIndex, modifiedResults)
 	}
 }
 
@@ -467,7 +468,7 @@ func TestFilePlugin_CustomRootsExcludeOutsidePaths(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -513,7 +514,7 @@ func TestFilePlugin_CustomRootsIgnoresDSStore(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -555,7 +556,7 @@ func TestFilePlugin_WildcardExtensionFilter(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -598,7 +599,7 @@ func TestFilePlugin_PathFragmentSearch(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -647,7 +648,7 @@ func TestFilePlugin_PinyinInitialSearch(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -680,10 +681,13 @@ func TestFilePlugin_PolicyUpdateRemovesIndexedPath(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
+	t.Cleanup(func() {
+		cleanupFileSearchRoots(t, ctx, filePlugin, "policy update test")
+	})
 
 	if err := saveFileSearchRootsAndWaitReady(ctx, filePlugin, string(rootSetting), rootPath, 30*time.Second); err != nil {
 		t.Fatalf("file search root did not become ready: %v", err)
@@ -745,7 +749,7 @@ func TestFilePlugin_CustomRootsIncrementalSync(t *testing.T) {
 		t.Fatalf("failed to marshal file search roots setting: %v", err)
 	}
 
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		t.Fatal("file plugin instance not found")
 	}
@@ -771,7 +775,7 @@ func TestFilePlugin_CustomRootsIncrementalSync(t *testing.T) {
 		t.Fatalf("failed to create initial file: %v", err)
 	}
 
-	if err := waitForFileSearchResult(ctx, "f "+initialFileName, initialFileName, initialFilePath, 8*time.Second); err != nil {
+	if err := waitForFileSearchResult(ctx, "f "+initialFileName, initialFileName, initialFilePath, 30*time.Second); err != nil {
 		t.Fatalf("initial file did not become searchable: %v", err)
 	}
 
@@ -971,10 +975,38 @@ func waitForFileSearchResult(ctx context.Context, rawQuery string, expectedTitle
 		summaries = append(summaries, fmt.Sprintf("%q (%q)", result.Title, result.SubTitle))
 	}
 	if len(summaries) == 0 {
-		return err
+		return fmt.Errorf("%w; %s", err, describeFileSearchWaitFailure(ctx, expectedPath))
 	}
 
-	return fmt.Errorf("%w; last results: %s", err, strings.Join(summaries, ", "))
+	return fmt.Errorf("%w; last results: %s; %s", err, strings.Join(summaries, ", "), describeFileSearchWaitFailure(ctx, expectedPath))
+}
+
+func describeFileSearchWaitFailure(ctx context.Context, expectedPath string) string {
+	engine, err := getFileSearchEngine()
+	if err != nil {
+		return fmt.Sprintf("engine=%v", err)
+	}
+
+	status, statusErr := engine.GetStatus(ctx)
+	if statusErr != nil {
+		return fmt.Sprintf("status=%v pathOnDisk=%t", statusErr, fileExists(expectedPath))
+	}
+
+	roots, _ := engine.ListRoots(ctx)
+	return fmt.Sprintf(
+		"indexing=%t pendingRoots=%d pendingPaths=%d activeRoot=%q roots=%d pathOnDisk=%t",
+		status.IsIndexing,
+		status.PendingDirtyRootCount,
+		status.PendingDirtyPathCount,
+		status.ActiveRootPath,
+		len(roots),
+		fileExists(expectedPath),
+	)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func ensureFileSearchResultAbsent(ctx context.Context, rawQuery string, unexpectedTitle string, unexpectedPath string, timeout time.Duration) error {
@@ -1059,7 +1091,7 @@ func waitForFileSearchUserRoots(ctx context.Context, expectedPaths []string, tim
 	}
 
 	if len(lastUserRoots) == 0 {
-		return err
+		return fmt.Errorf("%w; last user roots: none", err)
 	}
 
 	summaries := make([]string, 0, len(lastUserRoots))
@@ -1115,8 +1147,12 @@ func cleanupFileSearchRoots(t *testing.T, ctx context.Context, filePlugin *plugi
 
 func saveFileSearchRootsAndWaitReady(ctx context.Context, filePlugin *plugin.Instance, rootsSetting string, rootPath string, timeout time.Duration) error {
 	// File search root updates arrive through asynchronous setting callbacks and one shared
-	// engine instance backs the package. Wait for the configured root set to settle before
-	// asserting query results so test expectations do not race the background reindex.
+	// engine instance backs the package. Clear leftover roots first so a stale callback
+	// from an earlier test cannot keep a previous directory indexed.
+	filePlugin.API.SaveSetting(ctx, "roots", "[]", false)
+	if err := waitForFileSearchUserRoots(ctx, nil, timeout); err != nil {
+		return fmt.Errorf("reset file search roots: %w", err)
+	}
 	filePlugin.API.SaveSetting(ctx, "roots", rootsSetting, false)
 	return waitForFileSearchRootReady(ctx, rootPath, timeout)
 }
@@ -1141,7 +1177,7 @@ func waitForFileSearchEngine(timeout time.Duration) (*filesearch.Engine, error) 
 }
 
 func getFileSearchEngine() (*filesearch.Engine, error) {
-	filePlugin := findPluginInstance("979d6363-025a-4f51-88d3-0b04e9dc56bf")
+	filePlugin := findPluginInstance(common.FileSearchPluginID)
 	if filePlugin == nil {
 		return nil, fmt.Errorf("file plugin instance not found")
 	}

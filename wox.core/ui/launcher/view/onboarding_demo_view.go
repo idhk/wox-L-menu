@@ -22,7 +22,7 @@ type onboardingDemoWindowProps = woxcomponent.LauncherDemoProps
 
 // onboardingPreview selects the Flutter-equivalent scene instead of reusing one generic launcher mock.
 func onboardingPreview(props OnboardingProps, step OnboardingStep, width, height float32) woxwidget.Widget {
-	duration := onboardingDemoDuration(step.ID)
+	duration := onboardingDemoDuration(string(step.ID))
 	if duration == 0 {
 		return onboardingDemoScene(props, step, width, height, 1)
 	}
@@ -43,14 +43,6 @@ func onboardingDemoDuration(stepID string) time.Duration {
 		return 4200 * time.Millisecond
 	case "selectionHotkey":
 		return 5200 * time.Millisecond
-	case "queryHotkeys":
-		return 9200 * time.Millisecond
-	case "queryHotkeysNormal", "queryHotkeysWebPanel", "queryHotkeysSilent":
-		return 4600 * time.Millisecond
-	case "queryShortcuts":
-		return 4400 * time.Millisecond
-	case "trayQueries":
-		return 5000 * time.Millisecond
 	case "wpmInstall":
 		return 6200 * time.Millisecond
 	case "themeInstall":
@@ -63,6 +55,7 @@ func onboardingDemoDuration(stepID string) time.Duration {
 }
 
 func onboardingDemoScene(props OnboardingProps, step OnboardingStep, width, height, progress float32) woxwidget.Widget {
+	props.PreviewTheme.Controls.DensityScale = props.Theme.DensityScale
 	switch step.ID {
 	case "welcome":
 		return onboardingWelcomeDemo(props, step, width, height, progress)
@@ -74,20 +67,6 @@ func onboardingDemoScene(props OnboardingProps, step OnboardingStep, width, heig
 		return onboardingSelectionHotkeyDemo(props, step, width, height, progress)
 	case "glance":
 		return onboardingGlanceDemo(props, step, width, height)
-	case "queryHotkeys":
-		return onboardingQueryHotkeysDemo(props, step, width, height, progress)
-	case "queryHotkeysNormal":
-		step.ID = "queryHotkeys"
-		return onboardingQueryHotkeysDemo(props, step, width, height, progress*.42)
-	case "queryHotkeysWebPanel":
-		step.ID = "queryHotkeys"
-		return onboardingQueryHotkeysDemo(props, step, width, height, .50+progress*.44)
-	case "queryHotkeysSilent":
-		return onboardingQueryHotkeySilentDemo(props, step, width, height, progress)
-	case "queryShortcuts":
-		return onboardingQueryShortcutsDemo(props, step, width, height, progress)
-	case "trayQueries":
-		return onboardingTrayQueriesDemo(props, step, width, height, progress)
 	case "wpmInstall":
 		return onboardingPluginStoreDemo(props, step, width, height, progress)
 	case "themeInstall":
@@ -99,14 +78,9 @@ func onboardingDemoScene(props OnboardingProps, step OnboardingStep, width, heig
 	}
 }
 
-// DemoPreview reuses the onboarding animation scenes in compact settings popovers.
-func DemoPreview(props OnboardingProps, step OnboardingStep, width, height float32) woxwidget.Widget {
-	return onboardingPreview(props, step, width, height)
-}
-
 // onboardingDemoDesktop reproduces the simulated desktop chrome shared by Flutter demos.
 func onboardingDemoDesktop(props OnboardingProps, step OnboardingStep, width, height float32, showDefaultIcons bool, foreground []woxwidget.StackChild) woxwidget.Widget {
-	children := []woxwidget.StackChild{{Child: woxwidget.Container{Width: width, Height: height, Radius: onboardingDemoDesktopRadius, Color: onboardingDemoDesktopBaseColor(props.Theme.Background)}}}
+	children := []woxwidget.StackChild{{Child: woxwidget.Container{Width: width, Height: height, Radius: onboardingDemoDesktopRadius, Color: onboardingDemoDesktopBaseColor(props.PreviewTheme.Background)}}}
 	if props.Wallpaper != nil {
 		children = append(children,
 			woxwidget.StackChild{Child: woxwidget.Image{Source: props.Wallpaper, Width: width, Height: height, Radius: onboardingDemoDesktopRadius}},
@@ -115,8 +89,8 @@ func onboardingDemoDesktop(props OnboardingProps, step OnboardingStep, width, he
 	}
 	if showDefaultIcons {
 		children = append(children,
-			woxwidget.StackChild{Left: 28, Top: 44, Child: onboardingDemoDesktopIcon("Apps", "▦", step.Accent, props.Theme)},
-			woxwidget.StackChild{Left: 28, Top: 120, Child: onboardingDemoDesktopIcon("Files", "◆", woxui.Color{R: 250, G: 204, B: 21, A: 255}, props.Theme)},
+			woxwidget.StackChild{Left: 28, Top: 44, Child: onboardingDemoDesktopIcon("Apps", "▦", step.Accent, props.PreviewTheme)},
+			woxwidget.StackChild{Left: 28, Top: 120, Child: onboardingDemoDesktopIcon("Files", "◆", woxui.Color{R: 250, G: 204, B: 21, A: 255}, props.PreviewTheme)},
 		)
 	}
 	if runtime.GOOS == "darwin" {
@@ -154,14 +128,14 @@ func onboardingDemoMacMenuBar(props OnboardingProps, width float32) woxwidget.Wi
 	height := onboardingDemoDesktopChromeTop()
 	menuWidth := width - 28
 	return woxwidget.Clip{Width: width, Height: height, Child: woxwidget.Stack{Width: width, Height: height, Children: []woxwidget.StackChild{
-		{Child: onboardingDemoMacMenuBarFill(width, height, settingsColorAlpha(props.Theme.Background, 220))},
+		{Child: onboardingDemoMacMenuBarFill(width, height, settingsColorAlpha(props.PreviewTheme.Background, 220))},
 		{Child: woxwidget.Container{
 			Width: width, Height: height,
 			Padding: woxwidget.Insets{Left: 14, Top: 7, Right: 14},
 			Child: woxwidget.Stack{Width: menuWidth, Height: 16, Children: []woxwidget.StackChild{
-				{Child: woxwidget.Text{Value: "   Finder     File", Style: woxui.TextStyle{Size: 10, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle}},
-				{Left: max(float32(0), menuWidth-60), Child: onboardingDemoSearchIcon(settingsColorAlpha(props.Theme.ResultTitle, 184))},
-				{Left: max(float32(0), menuWidth-32), Child: woxwidget.Align{Width: 32, Height: 16, Horizontal: 1, Vertical: .5, Child: woxwidget.Text{Value: "09:41", Style: woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, 199)}}},
+				{Child: woxwidget.Text{Value: "   Finder     File", Style: woxui.TextStyle{Size: 10, Weight: woxui.FontWeightSemibold}, Color: props.PreviewTheme.ResultTitle}},
+				{Left: max(float32(0), menuWidth-60), Child: onboardingDemoSearchIcon(settingsColorAlpha(props.PreviewTheme.ResultTitle, 184))},
+				{Left: max(float32(0), menuWidth-32), Child: woxwidget.Align{Width: 32, Height: 16, Horizontal: 1, Vertical: .5, Child: woxwidget.Text{Value: "09:41", Style: woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, 199)}}},
 			}},
 		}},
 	}}}
@@ -245,11 +219,6 @@ func onboardingDemoSearchIcon(color woxui.Color) woxwidget.Widget {
 	return woxcomponent.SearchGlyph(16, color)
 }
 
-// onboardingDemoClockIcon reuses the shared SVG clock icon.
-func onboardingDemoClockIcon(color woxui.Color) woxwidget.Widget {
-	return woxcomponent.ClockGlyph(16, color)
-}
-
 // onboardingDemoWindowsTaskbar mirrors the centered app strip and right system tray of Windows 11.
 func onboardingDemoWindowsTaskbar(props OnboardingProps, width float32) woxwidget.Widget {
 	const (
@@ -259,8 +228,8 @@ func onboardingDemoWindowsTaskbar(props OnboardingProps, width float32) woxwidge
 		iconGap       = float32(6)
 		trayWidth     = float32(180)
 	)
-	textColor := settingsColorAlpha(props.Theme.ResultTitle, 212)
-	mutedColor := settingsColorAlpha(props.Theme.ResultTitle, 176)
+	textColor := settingsColorAlpha(props.PreviewTheme.ResultTitle, 212)
+	mutedColor := settingsColorAlpha(props.PreviewTheme.ResultTitle, 176)
 	apps := []woxwidget.Widget{
 		onboardingDemoWindowsTaskbarIcon(woxcomponent.WindowsGlyph(16, woxui.Color{R: 77, G: 190, B: 245, A: 255}), woxui.Color{}),
 		onboardingDemoWindowsTaskbarIcon(woxcomponent.FolderGlyph(16, woxui.Color{R: 247, G: 190, B: 46, A: 255}), woxui.Color{}),
@@ -289,8 +258,8 @@ func onboardingDemoWindowsTaskbar(props OnboardingProps, width float32) woxwidge
 	}
 	contentWidth := max(float32(0), width-contentInset*2)
 	return woxwidget.Container{
-		Width: width, Height: taskbarHeight, Radius: 8, Color: settingsColorAlpha(props.Theme.Background, 198),
-		BorderColor: settingsColorAlpha(props.Theme.ResultTitle, 16), BorderWidth: 1,
+		Width: width, Height: taskbarHeight, Radius: 8, Color: settingsColorAlpha(props.PreviewTheme.Background, 198),
+		BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, 16), BorderWidth: 1,
 		Padding: woxwidget.Insets{Left: contentInset, Top: 9, Right: contentInset, Bottom: 9},
 		Child: woxwidget.Stack{Width: contentWidth, Height: iconSize, Children: []woxwidget.StackChild{
 			{Left: max(float32(0), (contentWidth-centerWidth)/2), Child: center},
@@ -342,11 +311,11 @@ func onboardingDemoHintCard(props OnboardingProps, step OnboardingStep, title, f
 	badgeWidth := min(width*.48, max(float32(160), float32(len([]rune(from+to)))*7+48))
 	badgeInnerWidth := max(float32(0), badgeWidth-20)
 	return woxwidget.Container{
-		Width: width, Height: 58, Radius: 8, Color: settingsColorAlpha(props.Theme.Background, demoScaledAlpha(float32(alpha)/255, 238)),
-		BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(float32(alpha)/255, 26)), BorderWidth: 1,
+		Width: width, Height: 58, Radius: 8, Color: settingsColorAlpha(props.PreviewTheme.Background, demoScaledAlpha(float32(alpha)/255, 238)),
+		BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(float32(alpha)/255, 26)), BorderWidth: 1,
 		Padding: woxwidget.Insets{Left: 14, Top: 11, Right: 12},
 		Child: woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 16, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
-			woxwidget.Expanded{Child: woxwidget.Align{Height: 36, Vertical: .5, Child: woxwidget.TextBlock{Value: "⌘  " + title, MaxLines: 1, Style: woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, alpha)}}},
+			woxwidget.Expanded{Child: woxwidget.Align{Height: 36, Vertical: .5, Child: woxwidget.TextBlock{Value: "⌘  " + title, MaxLines: 1, Style: woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, alpha)}}},
 			woxwidget.Container{Width: badgeWidth, Height: 36, Radius: 8, BorderColor: settingsColorAlpha(step.Accent, demoScaledAlpha(float32(alpha)/255, 82)), BorderWidth: 1,
 				Padding: woxwidget.Insets{Left: 10, Right: 10}, Child: woxwidget.Align{Width: badgeInnerWidth, Height: 36, Horizontal: .5, Vertical: .5, Child: woxwidget.TextBlock{
 					Value: from + "   →   " + to, Width: badgeInnerWidth, MaxLines: 1, Centered: true,
@@ -401,7 +370,7 @@ func onboardingWelcomeDemo(props OnboardingProps, step OnboardingStep, width, he
 		cardOpacity = 1 - demoEaseOutCubic(demoInterval(progress, .20, .28))
 	}
 	windowProgress := demoEaseOutCubic(demoInterval(progress, .20, .28))
-	query, resultsOpacity := demoTypedQueryScene("wpm install everything", progress, .28, onboardingDemoDuration(step.ID))
+	query, resultsOpacity := demoTypedQueryScene(onboardingStoreInstall+" everything", progress, .28, onboardingDemoDuration(string(step.ID)))
 	actionProgress := float32(0)
 	if progress >= .56 && progress < .62 {
 		actionProgress = demoEaseOutCubic(demoInterval(progress, .56, .62))
@@ -431,8 +400,12 @@ func onboardingWelcomeDemo(props OnboardingProps, step OnboardingStep, width, he
 			results[index].GlyphColor = settingsColorAlpha(results[index].GlyphColor, demoAlpha(resultsOpacity))
 		}
 		windowProps := onboardingDemoWindowProps{
-			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, QueryParts: parts, Results: results, Accent: step.Accent, Theme: props.Theme,
-			Opacity: windowProgress, ShowQuery: true, ShowToolbar: true, ToolbarPressed: progress >= .54 && progress < .68, ActionProgress: actionProgress,
+			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, QueryParts: parts, Results: results, Accent: step.Accent, Theme: props.PreviewTheme,
+			Opacity: windowProgress, ShowQuery: true, ShowToolbar: true, Window: props.Window, ToolbarPressed: progress >= .54 && progress < .68, ActionProgress: actionProgress,
+			PanelLabels: woxcomponent.LauncherDemoPanelLabels{
+				Header: props.Labels["demo.action.header"], Search: props.Labels["demo.action.search"],
+				Select: props.Labels["demo.action.select"], Close: props.Labels["demo.action.close"],
+			},
 			ActionCopy: props.Labels["demo.action.copy"], ActionMore: props.Labels["demo.action.more"], FadeResults: true, ResultsOpacity: resultsOpacity,
 		}
 		children = append(children, onboardingPlaceLauncher(width, onboardingDemoDesktopChromeTop(), onboardingDemoDesktopContentBottom(height), windowProps))
@@ -447,11 +420,11 @@ func onboardingQueryConceptCard(props OnboardingProps, step OnboardingStep, widt
 		label string
 		color woxui.Color
 	}{
-		{"wpm", props.Labels["demo.concept.trigger"], step.Accent},
-		{"install", props.Labels["demo.concept.command"], woxui.Color{R: 250, G: 204, B: 21, A: 255}},
+		{onboardingStoreKeyword, props.Labels["demo.concept.trigger"], step.Accent},
+		{onboardingStoreCommand, props.Labels["demo.concept.command"], woxui.Color{R: 250, G: 204, B: 21, A: 255}},
 		{"everything", props.Labels["demo.concept.search"], woxui.Color{R: 74, G: 222, B: 128, A: 255}},
 	}
-	children := []woxwidget.Widget{woxwidget.Text{Value: props.Labels["demo.concept.title"], Style: woxui.TextStyle{Size: 10, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, demoAlpha(opacity))}}
+	children := []woxwidget.Widget{woxwidget.Text{Value: props.Labels["demo.concept.title"], Style: woxui.TextStyle{Size: 10, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, demoAlpha(opacity))}}
 	row := make([]woxwidget.Widget, 0, len(tokens))
 	for _, token := range tokens {
 		row = append(row, woxwidget.Container{Width: tokenWidth, Height: 78, Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 4, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
@@ -465,25 +438,22 @@ func onboardingQueryConceptCard(props OnboardingProps, step OnboardingStep, widt
 	}
 	children = append(children, woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 10, Children: row})
 	return woxwidget.Container{
-		Width: width, Height: 132, Radius: 10, Color: settingsColorAlpha(props.Theme.Background, demoScaledAlpha(opacity, 234)),
-		BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 24)), BorderWidth: 1,
+		Width: width, Height: 132, Radius: 10, Color: settingsColorAlpha(props.PreviewTheme.Background, demoScaledAlpha(opacity, 234)),
+		BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 24)), BorderWidth: 1,
 		Padding: woxwidget.Insets{Left: 20, Top: 16, Right: 20, Bottom: 14}, Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 12, Children: children},
 	}
 }
 
+// Keep each partially typed word in the color of its query segment.
 func onboardingColoredQueryParts(query string, accent woxui.Color) []onboardingDemoQueryPart {
-	runes := []rune(query)
-	part := func(start, end int, color woxui.Color) onboardingDemoQueryPart {
-		end = min(end, len(runes))
-		start = min(start, end)
-		return onboardingDemoQueryPart{Text: string(runes[start:end]), Color: color}
-	}
-	parts := []onboardingDemoQueryPart{part(0, 3, accent)}
-	if len(runes) > 3 {
-		parts = append(parts, part(3, 11, woxui.Color{R: 250, G: 204, B: 21, A: 255}))
-	}
-	if len(runes) > 11 {
-		parts = append(parts, part(11, len(runes), woxui.Color{R: 74, G: 222, B: 128, A: 255}))
+	words := strings.SplitN(query, " ", 3)
+	colors := [...]woxui.Color{accent, {R: 250, G: 204, B: 21, A: 255}, {R: 74, G: 222, B: 128, A: 255}}
+	parts := make([]onboardingDemoQueryPart, len(words))
+	for i, word := range words {
+		if i > 0 {
+			word = " " + word
+		}
+		parts[i] = onboardingDemoQueryPart{Text: word, Color: colors[i]}
 	}
 	return parts
 }
@@ -497,7 +467,7 @@ func onboardingMainHotkeyDemo(props OnboardingProps, step OnboardingStep, width,
 	}
 	children := []woxwidget.StackChild{}
 	if hotkeyProgress > .01 {
-		hotkey := onboardingDemoHotkey(labels, step.Accent, props.Theme, progress >= .20 && progress <= .34, hotkeyProgress)
+		hotkey := onboardingDemoHotkey(labels, step.Accent, props.PreviewTheme, progress >= .20 && progress <= .34, hotkeyProgress)
 		children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(labels)) / 2, Top: (height-62)/2 + 8*(1-hotkeyProgress), Child: hotkey})
 	}
 	if windowProgress > .01 {
@@ -506,9 +476,9 @@ func onboardingMainHotkeyDemo(props OnboardingProps, step OnboardingStep, width,
 		// Opening via the main hotkey presents an already-complete query. There
 		// is no typing cadence, so the results arrive with the window.
 		children = append(children, onboardingPlaceLauncher(width, onboardingDemoDesktopChromeTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
-			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "app", Accent: step.Accent, Theme: props.Theme, Opacity: windowProgress, ShowQuery: true, ShowToolbar: true,
+			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "app", Accent: step.Accent, Theme: props.PreviewTheme, Opacity: windowProgress, ShowQuery: true, ShowToolbar: true, Window: props.Window,
 			Results: []onboardingDemoResult{
-				{Title: step.Title, Subtitle: props.Labels[step.ID+".body"], Tail: strings.Join(labels, "+"), Glyph: "⌨", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
+				{Title: step.Title, Subtitle: props.Labels[string(step.ID)+".body"], Tail: strings.Join(labels, "+"), Glyph: "⌨", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
 				{Title: "Applications", Subtitle: "Open installed applications", Tail: "Apps", Glyph: "▦", GlyphColor: step.Accent},
 				{Title: "Files", Subtitle: "Search files and folders", Tail: "Files", Glyph: "◆", GlyphColor: woxui.Color{R: 250, G: 204, B: 21, A: 255}},
 				{Title: "Plugins", Subtitle: "Wox.Plugin.Template.Nodejs", Tail: "51 day ago", Glyph: "⬡", GlyphColor: woxui.Color{R: 96, G: 165, B: 250, A: 255}},
@@ -528,10 +498,10 @@ func onboardingSelectionHotkeyDemo(props OnboardingProps, step OnboardingStep, w
 		labels = demoDefaultHotkey(true)
 	}
 	children := []woxwidget.StackChild{
-		{Left: 42, Top: 54, Child: onboardingDemoFileIcon("Roadmap.md", "▤", woxui.Color{R: 96, G: 165, B: 250, A: 255}, false, props.Theme)},
-		{Left: 150, Top: 54, Child: onboardingDemoFileIcon("Quarterly plan.pdf", "PDF", step.Accent, selected, props.Theme)},
-		{Left: 258, Top: 54, Child: onboardingDemoFileIcon("Screenshots", "◆", woxui.Color{R: 250, G: 204, B: 21, A: 255}, false, props.Theme)},
-		{Left: 64, Top: 150, Child: onboardingDemoFileIcon("Release notes.txt", "≡", woxui.Color{R: 52, G: 211, B: 153, A: 255}, false, props.Theme)},
+		{Left: 42, Top: 54, Child: onboardingDemoFileIcon("Roadmap.md", "▤", woxui.Color{R: 96, G: 165, B: 250, A: 255}, false, props.PreviewTheme)},
+		{Left: 150, Top: 54, Child: onboardingDemoFileIcon("Quarterly plan.pdf", "PDF", step.Accent, selected, props.PreviewTheme)},
+		{Left: 258, Top: 54, Child: onboardingDemoFileIcon("Screenshots", "◆", woxui.Color{R: 250, G: 204, B: 21, A: 255}, false, props.PreviewTheme)},
+		{Left: 64, Top: 150, Child: onboardingDemoFileIcon("Release notes.txt", "≡", woxui.Color{R: 52, G: 211, B: 153, A: 255}, false, props.PreviewTheme)},
 	}
 	cursorOpacity := onboardingSelectionCursorOpacity(progress)
 	if cursorOpacity > .01 {
@@ -541,7 +511,7 @@ func onboardingSelectionHotkeyDemo(props OnboardingProps, step OnboardingStep, w
 		})
 	}
 	if hotkeyProgress > .01 {
-		children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(labels)) / 2, Top: (height-62)/2 + 8*(1-hotkeyProgress), Child: onboardingDemoHotkey(labels, step.Accent, props.Theme, progress >= .46 && progress <= .56, hotkeyProgress)})
+		children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(labels)) / 2, Top: (height-62)/2 + 8*(1-hotkeyProgress), Child: onboardingDemoHotkey(labels, step.Accent, props.PreviewTheme, progress >= .46 && progress <= .56, hotkeyProgress)})
 	}
 	if windowProgress > .01 {
 		windowWidth := min(float32(660), width-72)
@@ -579,16 +549,16 @@ func onboardingSelectionWindow(props OnboardingProps, step OnboardingStep, width
 	previewLabel := onboardingDemoLabel(props, "demo.selection.preview", "Preview")
 	copyLabel := onboardingDemoLabel(props, "demo.selection.copy_path", "Copy path")
 	folderLabel := onboardingDemoLabel(props, "demo.selection.open_folder", "Open containing folder")
-	caret := props.Theme.Cursor
+	caret := props.PreviewTheme.Cursor
 	if caret.A == 0 {
-		caret = props.Theme.QueryText
+		caret = props.PreviewTheme.QueryText
 	}
 	previewWidth := max(float32(0), width-listWidth-16)
 	previewHeight := max(float32(40), height-127)
 	return onboardingDemoWindow(onboardingDemoWindowProps{
-		Width: width, Height: height, Backdrop: props.WallpaperBlurred, Accent: step.Accent, Theme: props.Theme, Opacity: opacity,
+		Width: width, Height: height, Backdrop: props.WallpaperBlurred, Accent: step.Accent, Theme: props.PreviewTheme, Opacity: opacity,
 		QueryParts: []onboardingDemoQueryPart{{Color: caret, Caret: true}},
-		ShowQuery:  true, ShowToolbar: true, ResultWidth: listWidth, PrimaryAction: previewLabel, ActionMore: props.Labels["demo.action.more"],
+		ShowQuery:  true, ShowToolbar: true, Window: props.Window, ResultWidth: listWidth, PrimaryAction: previewLabel, ActionMore: props.Labels["demo.action.more"],
 		Preview: onboardingSelectionPreview(props, previewWidth, previewHeight, opacity, fileName, filePath),
 		Results: []onboardingDemoResult{
 			{Title: previewLabel, Subtitle: fileName, Glyph: "◉", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
@@ -602,35 +572,35 @@ func onboardingSelectionWindow(props OnboardingProps, step OnboardingStep, width
 // onboardingSelectionPreview shows the selected file on the right, matching a live selection query.
 func onboardingSelectionPreview(props OnboardingProps, width, height, opacity float32, fileName, filePath string) woxwidget.Widget {
 	alpha := demoAlpha(opacity)
-	layout := previewview.ResolvePreviewLayout(width, height, true)
+	layout := previewview.ResolvePreviewLayout(width, height, true, props.PreviewTheme, false)
 	surfaceHeight := layout.BodyHeight + 2
 	tag := func(label string) woxwidget.Widget {
-		tagWidth := max(float32(36), float32(len([]rune(label)))*7+18)
+		tagWidth := max(float32(36), float32(len([]rune(label)))*7+14)
 		return woxwidget.Container{
-			Width: tagWidth, Height: 26, Radius: 8, BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 76)), BorderWidth: 1,
-			Padding: woxwidget.Insets{Left: 9, Right: 9},
-			Child: woxwidget.Align{Width: max(float32(0), tagWidth-18), Height: 26, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{
-				Value: label, Style: woxui.TextStyle{Size: 11, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, alpha),
+			Width: tagWidth, Height: props.PreviewTheme.Controls.Scaled(previewview.PreviewTagHeight), Radius: 8, BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 76)), BorderWidth: 1,
+			Padding: woxwidget.Insets{Left: 7, Right: 7},
+			Child: woxwidget.Align{Width: max(float32(0), tagWidth-14), Height: props.PreviewTheme.Controls.Scaled(previewview.PreviewTagHeight), Horizontal: .5, Vertical: .5, Child: woxwidget.Text{
+				Value: label, Style: woxui.TextStyle{Size: props.PreviewTheme.Controls.Scaled(11)}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, alpha),
 			}},
 		}
 	}
 	// Tags sit below the bordered surface. The 10px shell padding under them matches live PreviewView.
 	return woxwidget.Container{
 		Width: width, Height: height, Padding: woxwidget.Insets{Left: 14, Top: 12, Right: 12, Bottom: 10},
-		Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 10, Children: []woxwidget.Widget{
+		Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: props.PreviewTheme.Controls.Scaled(previewview.PreviewTagGap), Children: []woxwidget.Widget{
 			woxwidget.Container{
 				Width: layout.InnerWidth, Height: surfaceHeight, Radius: 8,
-				Color:       settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 18)),
-				BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 76)), BorderWidth: 1,
+				Color:       settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 18)),
+				BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 76)), BorderWidth: 1,
 				Child: woxwidget.Align{Width: layout.InnerWidth, Height: surfaceHeight, Horizontal: .5, Vertical: .5, Child: woxwidget.Flex{
 					Axis: woxwidget.Vertical, Gap: 6, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
-						woxwidget.Text{Value: "▧", Style: woxui.TextStyle{Size: 28}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, demoScaledAlpha(opacity, 120))},
-						woxwidget.Text{Value: fileName, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, alpha)},
-						woxwidget.TextBlock{Value: filePath, Width: max(float32(80), layout.BodyWidth-12), Height: 16, MaxLines: 1, Centered: true, Style: woxui.TextStyle{Size: 9}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, alpha)},
+						woxwidget.Text{Value: "▧", Style: woxui.TextStyle{Size: 28}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, demoScaledAlpha(opacity, 120))},
+						woxwidget.Text{Value: fileName, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, alpha)},
+						woxwidget.TextBlock{Value: filePath, Width: max(float32(80), layout.BodyWidth-12), Height: 16, MaxLines: 1, Centered: true, Style: woxui.TextStyle{Size: 9}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, alpha)},
 					},
 				}},
 			},
-			woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 8, Children: []woxwidget.Widget{tag("PDF"), tag("2.4 MB")}},
+			woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 6, Children: []woxwidget.Widget{tag("PDF"), tag("2.4 MB")}},
 		}},
 	}
 }
@@ -657,7 +627,7 @@ func onboardingPermissionsDemo(props OnboardingProps, step OnboardingStep, width
 	windowHeight := min(float32(220), height-88)
 	return onboardingDemoDesktop(props, step, width, height, false, []woxwidget.StackChild{
 		onboardingPlaceLauncher(width, onboardingDemoDesktopChromeTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
-			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "permissions", Results: results, Accent: step.Accent, Theme: props.Theme, Opacity: 1, ShowQuery: true, ShowToolbar: true,
+			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "permissions", Results: results, Accent: step.Accent, Theme: props.PreviewTheme, Opacity: 1, ShowQuery: true, ShowToolbar: true, Window: props.Window,
 		}),
 	})
 }
@@ -676,19 +646,15 @@ func onboardingGlanceDemo(props OnboardingProps, step OnboardingStep, width, hei
 		if accessoryText == "" {
 			accessoryText = props.GlanceLabel
 		}
-		accessoryColor := settingsColorAlpha(props.Theme.QueryText, 204)
-		iconWidget := woxwidget.Widget(onboardingDemoClockIcon(accessoryColor))
-		if props.GlanceIcon != nil {
-			iconWidget = woxwidget.Image{Source: props.GlanceIcon, Width: 16, Height: 16, Fit: woxwidget.ImageFitContain}
-		}
-		accessory = onboardingGlanceQueryAccessory(accessoryText, iconWidget, accessoryColor)
+		accessoryColor := settingsColorAlpha(props.PreviewTheme.QueryText, 204)
+		accessory = onboardingGlanceQueryAccessory(accessoryText, props.GlanceIcon, accessoryColor)
 	}
 	windowWidth := width - 100
 	windowHeight := height - 88
 	return onboardingDemoDesktop(props, step, width, height, false, []woxwidget.StackChild{
 		onboardingPlaceLauncher(width, onboardingDemoDesktopChromeTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
 			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "wox", QueryAccessory: accessory,
-			Accent: step.Accent, Theme: props.Theme, Opacity: 1, ShowQuery: true, ShowToolbar: true,
+			Accent: step.Accent, Theme: props.PreviewTheme, Opacity: 1, ShowQuery: true, ShowToolbar: true, Window: props.Window,
 			Results: []onboardingDemoResult{
 				{Title: title, Subtitle: props.Labels["glance.body"], Tail: tail, Glyph: "◉", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
 				{Title: props.Labels["demo.glance.provider"], Subtitle: props.Labels["glance.enable.body"], Tail: "Glance", Glyph: "ϟ", GlyphColor: step.Accent},
@@ -698,237 +664,21 @@ func onboardingGlanceDemo(props OnboardingProps, step OnboardingStep, width, hei
 	})
 }
 
-// onboardingGlanceQueryAccessory sizes the demo glance like the live query
-// accessory. Align/Constrained without an explicit width expand to the parent
-// max (192px), which left short values such as 21:24 floating left of the
-// query-box edge.
-func onboardingGlanceQueryAccessory(text string, icon woxwidget.Widget, color woxui.Color) woxwidget.Widget {
-	text = compactViewText(strings.TrimSpace(text), 22)
-	const (
-		height            = float32(30)
-		horizontalPadding = float32(8)
-		gap               = float32(5)
-	)
-	width := onboardingGlanceAccessoryWidth(text, icon != nil)
-	children := make([]woxwidget.Widget, 0, 2)
-	if icon != nil {
-		children = append(children, icon)
+// onboardingGlanceQueryAccessory measures at the demo's normal density and
+// keeps short values right-aligned against the query-box edge.
+func onboardingGlanceQueryAccessory(text string, image *woxui.Image, color woxui.Color) woxwidget.Widget {
+	var icon woxwidget.Widget
+	if image != nil {
+		icon = woxwidget.Image{Source: image, Width: GlanceIconSize, Height: GlanceIconSize, Fit: woxwidget.ImageFitContain}
+	} else {
+		icon = woxcomponent.ClockGlyph(GlanceIconSize, color)
 	}
-	children = append(children, woxwidget.Text{Value: text, Style: woxui.TextStyle{Size: woxcomponent.GlanceFontSize}, Color: color})
-	return woxwidget.Container{
-		Width: width, Height: height, Padding: woxwidget.Insets{Left: horizontalPadding, Right: horizontalPadding},
-		Child: woxwidget.Align{
-			Width: width - horizontalPadding*2, Height: height, Horizontal: 1, Vertical: .5,
-			Child: woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: gap, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: children},
-		},
-	}
-}
-
-// onboardingGlanceAccessoryWidth matches the live query-box glance slot:
-// measured text + 20px chrome, plus 21px when an icon is shown.
-func onboardingGlanceAccessoryWidth(text string, hasIcon bool) float32 {
-	width := float32(20)
-	if hasIcon {
-		width += 21
-	}
-	for _, r := range text {
-		if r > 0xFF {
-			width += woxcomponent.GlanceFontSize
-			continue
-		}
-		width += 9
-	}
-	return min(float32(192), max(float32(44), width))
-}
-
-// onboardingQueryHotkeysDemo crossfades the normal launcher example into the narrow borderless webview example.
-func onboardingQueryHotkeysDemo(props OnboardingProps, step OnboardingStep, width, height, progress float32) woxwidget.Widget {
-	example1Opacity := float32(1)
-	if progress >= .43 {
-		example1Opacity = 1 - demoEaseInCubic(demoInterval(progress, .43, .52))
-	}
-	example2Opacity := float32(0)
-	if progress >= .50 && progress < .60 {
-		example2Opacity = demoEaseOutCubic(demoInterval(progress, .50, .60))
-	} else if progress >= .60 && progress < .94 {
-		example2Opacity = 1
-	} else if progress >= .94 {
-		example2Opacity = 1 - demoEaseInCubic(demoInterval(progress, .94, 1))
-	}
-	contentLeft := float32(48)
-	contentWidth := width - 100
-	contentTop := demoHintTop()
-	contentHeight := height - contentTop - 36
-	hotkey1 := demoQueryHotkey("G")
-	hotkey2 := demoQueryHotkey("I")
-	children := []woxwidget.StackChild{}
-	if example1Opacity > .01 {
-		children = append(children, woxwidget.StackChild{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, strings.Join(hotkey1, "+"), "github repo", contentWidth, demoAlpha(example1Opacity))})
-		shortcutProgress := onboardingQueryHotkeyExample1Shortcut(progress)
-		if shortcutProgress > .01 {
-			children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(hotkey1)) / 2, Top: contentTop + 86, Child: onboardingDemoHotkey(hotkey1, step.Accent, props.Theme, progress >= .15 && progress <= .21, shortcutProgress*example1Opacity)})
-		}
-		windowProgress := onboardingQueryHotkeyExample1Window(progress)
-		if windowProgress > .01 {
-			windowHeight := max(float32(180), contentHeight-76)
-			children = append(children, onboardingPlaceLauncher(width, onboardingDemoHintContentTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
-				Width: contentWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: "github repo", Accent: step.Accent, Theme: props.Theme, Opacity: windowProgress * example1Opacity, ShowQuery: true, ShowToolbar: true,
-				Results: []onboardingDemoResult{
-					{Title: "Wox repository", Subtitle: "Open Wox-launcher/Wox on GitHub", Tail: strings.Join(hotkey1, "+"), Glyph: "</>", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
-					{Title: step.Title, Subtitle: props.Labels[step.ID+".body"], Tail: "Query Hotkeys", Glyph: "ϟ", GlyphColor: step.Accent},
-					{Title: "Issues", Subtitle: "github repo issues", Tail: "GitHub", Glyph: "!", GlyphColor: woxui.Color{R: 250, G: 204, B: 21, A: 255}},
-				},
-			}))
-		}
-	}
-	if example2Opacity > .01 {
-		children = append(children, woxwidget.StackChild{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, strings.Join(hotkey2, "+"), "webview instagram", contentWidth, demoAlpha(example2Opacity))})
-		shortcutProgress := onboardingQueryHotkeyExample2Shortcut(progress)
-		if shortcutProgress > .01 {
-			children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(hotkey2)) / 2, Top: contentTop + 86, Child: onboardingDemoHotkey(hotkey2, step.Accent, props.Theme, progress >= .63 && progress <= .66, shortcutProgress*example2Opacity)})
-		}
-		windowProgress := onboardingQueryHotkeyExample2Window(progress)
-		if windowProgress > .01 {
-			instagramWidth := min(float32(340), width-160)
-			instagramHeight := max(float32(190), contentHeight-72)
-			children = append(children, onboardingPlaceExpandedWidget(
-				width, onboardingDemoHintContentTop(), onboardingDemoDesktopContentBottom(height),
-				onboardingInstagramWindow(props, instagramWidth, instagramHeight, windowProgress*example2Opacity),
-				instagramWidth, instagramHeight,
-			))
-		}
-	}
-	return onboardingDemoDesktop(props, step, width, height, false, children)
-}
-
-func onboardingQueryHotkeySilentDemo(props OnboardingProps, step OnboardingStep, width, height, progress float32) woxwidget.Widget {
-	sceneOpacity := float32(1)
-	if progress < .04 {
-		sceneOpacity = demoEaseOutCubic(demoInterval(progress, 0, .04))
-	} else if progress > .94 {
-		sceneOpacity = 1 - demoEaseInCubic(demoInterval(progress, .94, 1))
-	}
-	contentLeft := float32(48)
-	contentWidth := width - 100
-	contentTop := demoHintTop()
-	hotkey := demoQueryHotkey("S")
-	children := []woxwidget.StackChild{{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, strings.Join(hotkey, "+"), "copy github repo", contentWidth, demoAlpha(sceneOpacity))}}
-	shortcutProgress := onboardingQueryHotkeySilentShortcut(progress)
-	if shortcutProgress > .01 {
-		children = append(children, woxwidget.StackChild{Left: (width - demoHotkeyWidth(hotkey)) / 2, Top: contentTop + 86, Child: onboardingDemoHotkey(hotkey, step.Accent, props.Theme, progress >= .16 && progress <= .20, shortcutProgress*sceneOpacity)})
-	}
-	toastProgress := onboardingQueryHotkeySilentToast(progress) * sceneOpacity
-	if toastProgress > .01 {
-		toastWidth := min(float32(312), width-120)
-		toast := woxwidget.Container{Width: toastWidth, Height: 60, Radius: 12, Color: settingsColorAlpha(props.Theme.Background, demoScaledAlpha(toastProgress, 245)), BorderColor: settingsColorAlpha(step.Accent, demoScaledAlpha(toastProgress, 71)), BorderWidth: 1, Padding: woxwidget.Insets{Left: 14, Top: 13, Right: 14, Bottom: 13}, Child: woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: 10, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
-			woxwidget.Text{Value: "✓", Style: woxui.TextStyle{Size: 20, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(step.Accent, demoAlpha(toastProgress))},
-			woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 2, Children: []woxwidget.Widget{
-				woxwidget.Text{Value: step.Title, Style: woxui.TextStyle{Size: 12, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, demoAlpha(toastProgress))},
-				woxwidget.Text{Value: "copy github repo", Style: woxui.TextStyle{Size: 11}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, demoAlpha(toastProgress))},
-			}},
-		}}}
-		children = append(children, woxwidget.StackChild{Left: (width - toastWidth) / 2, Top: height - 96 + 18*(1-toastProgress), Child: toast})
-	}
-	return onboardingDemoDesktop(props, step, width, height, false, children)
-}
-
-func onboardingInstagramWindow(props OnboardingProps, width, height, opacity float32) woxwidget.Widget {
-	alpha := demoAlpha(opacity)
-	white := woxui.Color{R: 255, G: 255, B: 255, A: alpha}
-	black := woxui.Color{A: alpha}
-	imageHeight := max(float32(70), height-142)
-	return woxwidget.Container{
-		Width: width, Height: height, Radius: 8, Color: white, BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 28)), BorderWidth: 1,
-		Padding: woxwidget.Insets{Left: 12, Top: 9, Right: 12, Bottom: 8}, Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 7, Children: []woxwidget.Widget{
-			woxwidget.Stack{Width: width - 24, Height: 24, Children: []woxwidget.StackChild{
-				{Child: woxwidget.Text{Value: "Instagram⌄", Style: woxui.TextStyle{Size: 15, Weight: woxui.FontWeightSemibold}, Color: black}},
-				{Left: width - 92, Child: woxwidget.Text{Value: "▣    ♡", Style: woxui.TextStyle{Size: 15}, Color: black}},
-			}},
-			woxwidget.Container{Width: width - 24, Height: imageHeight, Color: woxui.Color{R: 135, G: 206, B: 235, A: alpha}, Child: woxwidget.Stack{Width: width - 24, Height: imageHeight, Children: []woxwidget.StackChild{
-				{Left: 18, Top: 12, Child: onboardingColorFlag(woxui.Color{R: 233, G: 107, B: 107, A: alpha})},
-				{Left: 42, Top: 6, Child: onboardingColorFlag(woxui.Color{R: 91, G: 200, B: 232, A: alpha})},
-				{Left: 68, Top: 17, Child: onboardingColorFlag(woxui.Color{R: 245, G: 200, B: 66, A: alpha})},
-				{Left: width - 82, Top: 10, Child: onboardingColorFlag(woxui.Color{R: 130, G: 212, B: 138, A: alpha})},
-				{Left: (width - 64) / 2, Top: imageHeight - 52, Child: woxwidget.Container{Width: 40, Height: 40, Radius: 20, Color: woxui.Color{R: 204, G: 204, B: 204, A: alpha}, Child: woxwidget.Align{
-					Width: 40, Height: 40, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: "●", Style: woxui.TextStyle{Size: 20}, Color: woxui.Color{R: 136, G: 136, B: 136, A: alpha}},
-				}}},
-			}}},
-			woxwidget.Text{Value: "♡    ◯    ➤                                      ♧", Style: woxui.TextStyle{Size: 13}, Color: black},
-			woxwidget.Text{Value: "eu_imozou和其他用户赞了", Style: woxui.TextStyle{Size: 9, Weight: woxui.FontWeightSemibold}, Color: black},
-			woxwidget.Text{Value: "camel8326  こどもの日…   更多", Style: woxui.TextStyle{Size: 9}, Color: black},
-			woxwidget.Text{Value: "⌂        ⌕        ▷        ➤        ●", Style: woxui.TextStyle{Size: 13}, Color: black},
-		}},
-	}
-}
-
-func onboardingColorFlag(color woxui.Color) woxwidget.Widget {
-	return woxwidget.Container{Width: 8, Height: 28, Radius: 2, Color: color}
-}
-
-// onboardingQueryShortcutsDemo shows that the visible alias stays unchanged while its provider query expands.
-func onboardingQueryShortcutsDemo(props OnboardingProps, step OnboardingStep, width, height, progress float32) woxwidget.Widget {
-	query, resultsOpacity := demoTypedQueryScene("gh repo", progress, .18, onboardingDemoDuration(step.ID))
-	expanded := progress >= .68 && progress < .94
-	contentLeft := float32(48)
-	contentTop := demoHintTop()
-	contentWidth := width - 100
-	windowTop := contentTop + 70
-	windowHeight := max(float32(180), height-windowTop-36)
-	subtitle := props.Labels["queryShortcuts.body"]
-	tail := props.Labels["queryShortcuts.title"]
-	if expanded {
-		subtitle = "github repo"
-		tail = "gh"
-	}
-	results := []onboardingDemoResult{
-		{Title: "Open repository", Subtitle: subtitle, Tail: tail, Glyph: "≡", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
-		{Title: "Repository search", Subtitle: "github repo", Tail: "Enter", Glyph: "↗", GlyphColor: step.Accent},
-		{Title: "Search issues", Subtitle: "github issues", Glyph: "⌕", GlyphColor: woxui.Color{R: 96, G: 165, B: 250, A: 255}},
-	}
-	demoFadeResultGlyphs(results, resultsOpacity)
-	children := []woxwidget.StackChild{
-		{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, "gh repo", "github repo", contentWidth, 255)},
-		onboardingPlaceLauncher(width, onboardingDemoHintContentTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
-			Width: contentWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: query,
-			Accent: step.Accent, Theme: props.Theme, Opacity: 1, ShowQuery: true, ShowToolbar: true,
-			FadeResults: true, ResultsOpacity: resultsOpacity, Results: results,
-		}),
-	}
-	return onboardingDemoDesktop(props, step, width, height, false, children)
-}
-
-func onboardingTrayQueriesDemo(props OnboardingProps, step OnboardingStep, width, height, progress float32) woxwidget.Widget {
-	cursorProgress := demoEaseInOutCubic(demoInterval(progress, .10, .38))
-	windowProgress := demoEnterHoldExit(progress, .48, .66, .92, 1)
-	trayX := width - 88
-	trayY := float32(14)
-	if runtime.GOOS != "darwin" {
-		trayX = width - 120
-		trayY = height - 23
-	}
-	hintTop := demoHintTop()
-	if runtime.GOOS == "darwin" {
-		hintTop = height - 94
-	}
-	children := []woxwidget.StackChild{
-		{Left: 48, Top: hintTop, Child: onboardingDemoHintCard(props, step, step.Title, "tray icon", "weather", width-100, 255)},
-		{Left: trayX - 10, Top: trayY - 10, Child: woxwidget.Container{Width: 20, Height: 20, Radius: 5, Color: settingsColorAlpha(step.Accent, boolAlpha(progress >= .38 && progress <= .50, 180, 48)), BorderColor: step.Accent, BorderWidth: 1,
-			Child: woxwidget.Align{Width: 20, Height: 20, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: "W", Style: woxui.TextStyle{Size: 10, Weight: woxui.FontWeightSemibold}, Color: props.Theme.ResultTitle}}}},
-		{Left: demoLerp(60, trayX-6, cursorProgress), Top: demoLerp(height-82, trayY-7, cursorProgress), Child: onboardingDemoCursor(1)},
-	}
-	if windowProgress > .01 {
-		windowWidth := min(float32(420), width-96)
-		windowHeight := min(float32(190), height-160)
-		children = append(children, onboardingPlaceTrayLauncher(width, height, trayX, onboardingDemoWindowProps{
-			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Accent: step.Accent, Theme: props.Theme, Opacity: windowProgress, ShowQuery: false, ShowToolbar: false,
-			Results: []onboardingDemoResult{
-				{Title: "Weather", Subtitle: "Sunny, 24 C", Tail: "Tray Queries", Glyph: "☀", GlyphColor: woxui.Color{R: 255, G: 255, B: 255, A: 255}, Selected: true},
-				{Title: step.Title, Subtitle: props.Labels[step.ID+".body"], Tail: "Tray", Glyph: "◎", GlyphColor: step.Accent},
-				{Title: "Calendar", Subtitle: "Next meeting in 25 minutes", Glyph: "▣", GlyphColor: woxui.Color{R: 96, G: 165, B: 250, A: 255}},
-			},
-		}))
-	}
-	return onboardingDemoDesktop(props, step, width, height, false, children)
+	label := glanceLabel(text, 1)
+	label.Color = color
+	return woxwidget.TextLayoutBuilder{Build: func(_ woxui.Size, measurer woxwidget.TextMeasurer) woxwidget.Widget {
+		width := MeasureGlanceWidth(measurer, text, true, 1)
+		return glanceContent(label, icon, width, 1, woxwidget.MainAxisEnd)
+	}}
 }
 
 // onboardingPluginStoreDemo starts with the same 4x4 icon convergence before revealing the split plugin store.
@@ -936,7 +686,7 @@ func onboardingPluginStoreDemo(props OnboardingProps, step OnboardingStep, width
 	contentLeft := float32(48)
 	contentTop := demoHintTop()
 	contentWidth := width - 100
-	children := []woxwidget.StackChild{{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, "wpm install", "Plugin Store", contentWidth, 255)}}
+	children := []woxwidget.StackChild{{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, onboardingStoreInstall, "Plugin Store", contentWidth, 255)}}
 	gridOpacity := float32(1)
 	if progress < .08 {
 		gridOpacity = demoEaseOutCubic(demoInterval(progress, 0, .08))
@@ -961,7 +711,7 @@ func onboardingPluginStoreDemo(props OnboardingProps, step OnboardingStep, width
 		} else if progress >= .90 && progress < .97 {
 			tail = props.Labels["demo.installed"]
 		}
-		query, resultsOpacity := demoTypedQueryScene("wpm install", progress, .50, onboardingDemoDuration(step.ID))
+		query, resultsOpacity := demoTypedQueryScene(onboardingStoreInstall, progress, .50, onboardingDemoDuration(string(step.ID)))
 		children = append(children, onboardingPlaceExpandedWidget(
 			width, areaTop, areaBottom,
 			onboardingPluginStoreWindow(
@@ -994,7 +744,7 @@ func onboardingPluginIconGrid(props OnboardingProps, step OnboardingStep, left, 
 		y := demoLerp(startY, targetY, local)
 		size := demoLerp(boolFloatValue(index == 1, 58, 50), boolFloatValue(index == 1, 29, 14), local)
 		children = append(children, woxwidget.StackChild{Left: x - size/2, Top: y - size/2, Child: woxwidget.Container{
-			Width: size, Height: size, Radius: min(float32(12), size*.24), Color: settingsColorAlpha(props.Theme.Background, demoScaledAlpha(opacity*(1-.62*local), 236)),
+			Width: size, Height: size, Radius: min(float32(12), size*.24), Color: settingsColorAlpha(props.PreviewTheme.Background, demoScaledAlpha(opacity*(1-.62*local), 236)),
 			BorderColor: settingsColorAlpha(colors[index], demoScaledAlpha(opacity, 130)), BorderWidth: 1,
 			Child: woxwidget.Align{Width: size, Height: size, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: glyph, Style: woxui.TextStyle{Size: max(float32(7), size*.25), Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(colors[index], demoAlpha(opacity))}},
 		}})
@@ -1003,7 +753,7 @@ func onboardingPluginIconGrid(props OnboardingProps, step OnboardingStep, left, 
 		centerOpacity := min(demoInterval(progress, .35, .62), 1-demoInterval(progress, .62, 1))
 		children = append(children, woxwidget.StackChild{Left: targetX - 24, Top: targetY - 24, Child: woxwidget.Container{
 			Width: 48, Height: 48, Radius: 12, Color: settingsColorAlpha(step.Accent, demoScaledAlpha(centerOpacity*opacity, 42)), BorderColor: settingsColorAlpha(step.Accent, demoScaledAlpha(centerOpacity*opacity, 108)), BorderWidth: 1,
-			Child: woxwidget.Align{Width: 48, Height: 48, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: "W", Style: woxui.TextStyle{Size: 20, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, demoAlpha(centerOpacity*opacity))}},
+			Child: woxwidget.Align{Width: 48, Height: 48, Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: "W", Style: woxui.TextStyle{Size: 20, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoAlpha(centerOpacity*opacity))}},
 		}})
 	}
 	return children
@@ -1023,19 +773,19 @@ func onboardingPluginStoreWindow(props OnboardingProps, step OnboardingStep, wid
 	previewWidth := max(float32(0), width-listWidth-16)
 	previewHeight := max(float32(40), height-127)
 	detail := woxwidget.Container{
-		Width: previewWidth, Height: previewHeight, Radius: 8, Color: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 14)), BorderColor: settingsColorAlpha(props.Theme.ResultTitle, demoScaledAlpha(opacity, 26)), BorderWidth: 1,
+		Width: previewWidth, Height: previewHeight, Radius: 8, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 14)), BorderColor: settingsColorAlpha(props.PreviewTheme.ResultTitle, demoScaledAlpha(opacity, 26)), BorderWidth: 1,
 		Padding: woxwidget.Insets{Left: 16, Top: 14, Right: 16, Bottom: 12}, Child: woxwidget.Flex{Axis: woxwidget.Vertical, Gap: 8, Children: []woxwidget.Widget{
-			woxwidget.Text{Value: "▧   RImage", Style: woxui.TextStyle{Size: 16, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultTitle, alpha)},
-			woxwidget.TextBlock{Value: "使用 rimage 压缩选中的图片 · qianlifeng", Height: 18, MaxLines: 1, LineHeight: 18, Style: woxui.TextStyle{Size: 9}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, alpha)},
-			woxwidget.Text{Value: "v0.0.1     NodeJS     GitHub ↗", Style: woxui.TextStyle{Size: 9, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.Theme.ResultSubtitle, alpha)},
+			woxwidget.Text{Value: "▧   RImage", Style: woxui.TextStyle{Size: 16, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultTitle, alpha)},
+			woxwidget.TextBlock{Value: "使用 rimage 压缩选中的图片 · qianlifeng", Height: 18, MaxLines: 1, LineHeight: 18, Style: woxui.TextStyle{Size: 9}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, alpha)},
+			woxwidget.Text{Value: "v0.0.1     NodeJS     GitHub ↗", Style: woxui.TextStyle{Size: 9, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(props.PreviewTheme.ResultSubtitle, alpha)},
 			woxwidget.Expanded{Child: woxwidget.Container{Radius: 7, Color: settingsColorAlpha(woxui.Color{A: 255}, demoScaledAlpha(opacity, 58)), Child: woxwidget.Align{
 				Horizontal: .5, Vertical: .5, Child: woxwidget.Text{Value: "RImage", Style: woxui.TextStyle{Size: 18, Weight: woxui.FontWeightSemibold}, Color: settingsColorAlpha(step.Accent, alpha)},
 			}}},
 		}},
 	}
 	return onboardingDemoWindow(onboardingDemoWindowProps{
-		Width: width, Height: height, Backdrop: props.WallpaperBlurred, Query: query, Results: items, Accent: step.Accent, Theme: props.Theme, Opacity: opacity,
-		ShowQuery: true, ShowToolbar: true, ResultWidth: listWidth, Preview: detail, PrimaryAction: installLabel,
+		Width: width, Height: height, Backdrop: props.WallpaperBlurred, Query: query, Results: items, Accent: step.Accent, Theme: props.PreviewTheme, Opacity: opacity,
+		ShowQuery: true, ShowToolbar: true, Window: props.Window, ResultWidth: listWidth, Preview: detail, PrimaryAction: installLabel,
 		FadeResults: true, ResultsOpacity: resultsOpacity,
 	})
 }
@@ -1045,7 +795,7 @@ func onboardingThemeInstallDemo(props OnboardingProps, step OnboardingStep, widt
 	contentTop := demoHintTop()
 	contentWidth := width - 100
 	applied := progress >= .64 && progress < .95
-	theme := props.Theme
+	theme := props.PreviewTheme
 	background := woxui.Color{}
 	if applied {
 		background = woxui.Color{R: 15, G: 23, B: 42, A: 255}
@@ -1063,7 +813,7 @@ func onboardingThemeInstallDemo(props OnboardingProps, step OnboardingStep, widt
 		tail = props.Labels["demo.apply"]
 	}
 	windowHeight := height - contentTop - 82
-	query, resultsOpacity := demoTypedQueryScene("theme ocean dark", progress, .08, onboardingDemoDuration(step.ID))
+	query, resultsOpacity := demoTypedQueryScene("theme ocean dark", progress, .08, onboardingDemoDuration(string(step.ID)))
 	results := []onboardingDemoResult{
 		{Title: "Ocean Dark", Subtitle: "A calm blue dark theme", Tail: tail, Glyph: "◈", GlyphColor: woxui.Color{R: 56, G: 189, B: 248, A: 255}, Selected: true},
 		{Title: "Aurora", Subtitle: "Theme Store", Tail: props.Labels["demo.install"], Glyph: "◈", GlyphColor: woxui.Color{R: 232, G: 121, B: 249, A: 255}},
@@ -1074,7 +824,7 @@ func onboardingThemeInstallDemo(props OnboardingProps, step OnboardingStep, widt
 		{Left: contentLeft, Top: contentTop, Child: onboardingDemoHintCard(props, step, step.Title, "theme", "theme ocean dark", contentWidth, 255)},
 		onboardingPlaceLauncher(width, onboardingDemoHintContentTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
 			Width: contentWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: query, Accent: boolColor(applied, woxui.Color{R: 56, G: 189, B: 248, A: 255}, step.Accent), Theme: theme, Background: background,
-			Opacity: 1, ShowQuery: true, ShowToolbar: true, FadeResults: true, ResultsOpacity: resultsOpacity, Results: results,
+			Opacity: 1, ShowQuery: true, ShowToolbar: true, Window: props.Window, FadeResults: true, ResultsOpacity: resultsOpacity, Results: results,
 		}),
 	}
 	return onboardingDemoDesktop(props, step, width, height, false, children)
@@ -1094,7 +844,7 @@ func onboardingFinishDemo(props OnboardingProps, step OnboardingStep, width, hei
 	return onboardingDemoDesktop(props, step, width, height, false, []woxwidget.StackChild{
 		onboardingPlaceLauncher(width, onboardingDemoDesktopChromeTop(), onboardingDemoDesktopContentBottom(height), onboardingDemoWindowProps{
 			Width: windowWidth, Height: windowHeight, Backdrop: props.WallpaperBlurred, Query: query,
-			Accent: step.Accent, Theme: props.Theme, Opacity: 1, ShowQuery: true, ShowToolbar: true,
+			Accent: step.Accent, Theme: props.PreviewTheme, Opacity: 1, ShowQuery: true, ShowToolbar: true, Window: props.Window,
 			FadeResults: true, ResultsOpacity: resultsOpacity, Results: results,
 		}),
 	})
@@ -1155,33 +905,6 @@ func onboardingSelectionCursorOpacity(progress float32) float32 {
 	return 1 - demoEaseInCubic(demoInterval(progress, .62, .70))
 }
 
-// onboardingQueryHotkeyExample1Shortcut finishes the first query-hotkey overlay before its launcher appears.
-func onboardingQueryHotkeyExample1Shortcut(progress float32) float32 {
-	return demoEnterHoldExit(progress, .09, .15, .24, .30)
-}
-
-func onboardingQueryHotkeyExample1Window(progress float32) float32 {
-	return demoEaseOutCubic(demoInterval(progress, .32, .42))
-}
-
-// onboardingQueryHotkeyExample2Shortcut finishes the Instagram hotkey overlay before that window appears.
-func onboardingQueryHotkeyExample2Shortcut(progress float32) float32 {
-	return demoEnterHoldExit(progress, .55, .63, .66, .72)
-}
-
-func onboardingQueryHotkeyExample2Window(progress float32) float32 {
-	return demoEaseOutCubic(demoInterval(progress, .74, .86))
-}
-
-// onboardingQueryHotkeySilentShortcut finishes the silent hotkey overlay before the toast appears.
-func onboardingQueryHotkeySilentShortcut(progress float32) float32 {
-	return demoEnterHoldExit(progress, .10, .16, .20, .26)
-}
-
-func onboardingQueryHotkeySilentToast(progress float32) float32 {
-	return demoEaseOutCubic(demoInterval(progress, .28, .40))
-}
-
 func demoEnterHoldExit(progress, enterStart, enterEnd, exitStart, exitEnd float32) float32 {
 	if progress < enterStart {
 		return 0
@@ -1239,13 +962,6 @@ func demoDefaultHotkey(selection bool) []string {
 		return []string{"Ctrl", "Alt", "Space"}
 	}
 	return []string{"Alt", "Space"}
-}
-
-func demoQueryHotkey(key string) []string {
-	if runtime.GOOS == "darwin" {
-		return []string{"Cmd", "Shift", key}
-	}
-	return []string{"Ctrl", "Shift", key}
 }
 
 func demoActionHotkey() string {

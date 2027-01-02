@@ -9,6 +9,7 @@ import (
 	"wox/cloudsync"
 	"wox/ui/contract"
 	"wox/util"
+	"wox/util/diagnostic"
 )
 
 func resolveSyncBootstrapStatus(ctx context.Context) (contract.CloudBootstrapStatus, error) {
@@ -28,7 +29,11 @@ func resolveSyncBootstrapStatus(ctx context.Context) (contract.CloudBootstrapSta
 	if err != nil {
 		return contract.CloudBootstrapStatus{}, err
 	}
-	return contract.CloudBootstrapStatus{HasRemoteData: hasRemoteData, HasRemoteKey: remoteKeyStatus.Available}, nil
+	return contract.CloudBootstrapStatus{
+		HasRemoteData: hasRemoteData, HasRemoteKey: remoteKeyStatus.Available,
+		RemoteKeyVersion:             remoteKeyStatus.Version,
+		SupportsAuthenticatedRecords: remoteKeyStatus.SupportsAuthenticatedRecords,
+	}, nil
 }
 
 func startSyncBootstrap(ctx context.Context, recoveryCode string) error {
@@ -43,7 +48,8 @@ func startSyncBootstrap(ctx context.Context, recoveryCode string) error {
 
 	if status.HasRemoteKey {
 		// A failed snapshot apply does not invalidate the restored key, so retries must not request the recovery code again.
-		if !service.KeyManager.GetStatus(ctx).Available {
+		local := service.KeyManager.GetStatus(ctx)
+		if !local.Available || (status.RemoteKeyVersion > 0 && local.Version != status.RemoteKeyVersion) {
 			if strings.TrimSpace(recoveryCode) == "" {
 				return fmt.Errorf("recovery_code is empty")
 			}
@@ -58,7 +64,11 @@ func startSyncBootstrap(ctx context.Context, recoveryCode string) error {
 		if strings.TrimSpace(recoveryCode) == "" {
 			return fmt.Errorf("recovery_code is empty")
 		}
-		if _, err := service.KeyManager.InitWithRecoveryCode(ctx, recoveryCode, ""); err != nil {
+		format := cloudsync.RecordLegacy
+		if status.SupportsAuthenticatedRecords {
+			format = cloudsync.RecordAuthenticated
+		}
+		if _, err := service.KeyManager.InitWithRecordFormat(ctx, recoveryCode, "", format); err != nil {
 			return err
 		}
 	}
@@ -86,7 +96,7 @@ func scheduleCloudSyncBootstrapRestore(ctx context.Context, service *cloudsync.S
 		}
 		if err := service.Manager.RestoreSnapshot(ctx); err != nil {
 			cloudsync.RecordCloudSyncBootstrapFailure(ctx, err)
-			util.GetLogger().Error(ctx, fmt.Sprintf("cloud sync bootstrap restore failed: %v", err))
+			util.GetLogger().Error(ctx, "cloud sync bootstrap restore failed: "+diagnostic.ErrorKind(err))
 			return
 		}
 		startCloudSyncManagerIfSyncEnabled(ctx, service)
@@ -99,11 +109,11 @@ func scheduleCloudSyncBootstrapInitialPush(ctx context.Context, service *cloudsy
 		if service == nil || service.Manager == nil {
 			return
 		}
-		service.Manager.PushLocalSnapshot(ctx, "bootstrap")
+		_ = service.Manager.PushLocalSnapshot(ctx, "bootstrap")
 		state, err := cloudsync.LoadCloudSyncState(ctx)
 		if err != nil {
 			cloudsync.RecordCloudSyncBootstrapFailure(ctx, err)
-			util.GetLogger().Error(ctx, fmt.Sprintf("failed to load cloud sync bootstrap state: %v", err))
+			util.GetLogger().Error(ctx, "failed to load cloud sync bootstrap state: "+diagnostic.ErrorKind(err))
 			return
 		}
 		if state.LastError != "" {
@@ -120,7 +130,7 @@ func ensureSyncBootstrapAllowed(ctx context.Context) error {
 	if accountService != nil {
 		accountStatus = accountService.Status(ctx)
 	}
-	if accountService == nil || !accountStatus.LoggedIn {
+	if accountService == nil || !accountStatus.HasActiveSession() {
 		return fmt.Errorf("account is not logged in")
 	}
 	if !accountStatus.SyncEligible {
@@ -144,7 +154,7 @@ func startCloudSyncManagerIfSyncEnabled(ctx context.Context, service *cloudsync.
 		return
 	}
 	accountStatus := accountService.Status(ctx)
-	if !accountStatus.LoggedIn || !accountStatus.SyncEligible || !accountStatus.SyncEnabled {
+	if !accountStatus.HasActiveSession() || !accountStatus.SyncEligible || !accountStatus.SyncEnabled {
 		return
 	}
 	if service.KeyManager == nil || !service.KeyManager.GetStatus(ctx).Available {
@@ -152,7 +162,7 @@ func startCloudSyncManagerIfSyncEnabled(ctx context.Context, service *cloudsync.
 	}
 	state, err := cloudsync.LoadCloudSyncState(ctx)
 	if err != nil {
-		util.GetLogger().Error(ctx, fmt.Sprintf("failed to load cloud sync state before starting scheduler: %v", err))
+		util.GetLogger().Error(ctx, "failed to load cloud sync state before starting scheduler: "+diagnostic.ErrorKind(err))
 		return
 	}
 	if !state.Bootstrapped {

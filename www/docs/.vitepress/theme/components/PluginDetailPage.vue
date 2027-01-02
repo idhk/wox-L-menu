@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useData, withBase } from "vitepress";
-import { fetchStorePlugins, formatStoreDate, localizePlugin, normalizeOsLabel, type LocalizedStorePluginManifest } from "./pluginStore";
+import { englishPluginName, useStorePlugins, formatStoreDate, localizePlugin, normalizeOsLabel, pluginDetailPath, type LocalizedStorePluginManifest } from "./pluginStore";
+import { buildWasmPermissionItems, formatPluginRuntime, hasWidgets, isWasmPlugin, normalizePluginRuntime } from "./pluginSort.mjs";
+import WasmShieldIcon from "./WasmShieldIcon.vue";
+import WidgetTemplateThumbnail from "./WidgetTemplateThumbnail.vue";
 
-const { lang } = useData();
-const plugins = ref<LocalizedStorePluginManifest[]>([]);
-const isLoading = ref(true);
+const { lang, params } = useData();
+const storePlugins = useStorePlugins();
+const plugins = computed(() => storePlugins.value.map((item) => localizePlugin(item, lang.value)));
+const isLoading = ref(!params.value?.id);
 const activeScreenshot = ref(0);
-const currentPluginId = ref("");
+const currentPluginId = ref(String(params.value?.id || ""));
+const brokenIconIds = ref<Record<string, boolean>>({});
 const lastPluginStorageKey = "wox-store:last-plugin-id";
 const pluginDetailBodyClass = "plugin-detail-page";
 
@@ -27,8 +32,11 @@ const uiText = computed(() => {
       compatibility: "兼容平台",
       author: "作者",
       version: "版本",
+      stars: "Star 数量",
+      downloads: "下载量",
       runtime: "运行时",
       minWoxVersion: "最低 Wox 版本",
+      minWoxShort: "最低 Wox",
       pluginId: "插件 ID",
       created: "创建时间",
       updated: "更新时间",
@@ -36,6 +44,16 @@ const uiText = computed(() => {
       notFoundTitle: "没有找到这个插件",
       notFoundDescription: "当前链接里的插件 ID 不存在，或者该插件已经从商店移除。",
       loading: "正在加载插件详情...",
+      sandboxedLabel: "沙箱隔离",
+      sandboxTitle: "WebAssembly 沙箱隔离",
+      sandboxDesc: "此插件运行在隔离的 WebAssembly 沙箱中，默认无文件系统、环境变量和网络权限，且无需安装 Node.js 或 Python 环境。",
+      whyWasm: "了解 WASM 沙箱机制",
+      permissions: "所需权限",
+      widgetsLabel: "小组件",
+      widgetsTitle: "首页小组件",
+      widgetsTooltipDesc: "提供可固定到 Wox 首页的小组件。",
+      widgetsIncludes: "包含：",
+      widgetsListSeparator: "、",
     };
   }
 
@@ -51,8 +69,11 @@ const uiText = computed(() => {
     compatibility: "Compatibility",
     author: "Author",
     version: "Version",
+    stars: "Stars",
+    downloads: "Downloads",
     runtime: "Runtime",
     minWoxVersion: "Min Wox Version",
+    minWoxShort: "Min Wox",
     pluginId: "Plugin ID",
     created: "Created",
     updated: "Updated",
@@ -60,6 +81,16 @@ const uiText = computed(() => {
     notFoundTitle: "Plugin not found",
     notFoundDescription: "The plugin ID in this link does not exist or is no longer published in the store.",
     loading: "Loading plugin details...",
+    sandboxedLabel: "Sandboxed",
+    sandboxTitle: "WebAssembly Sandbox",
+    sandboxDesc: "This plugin runs in an isolated WebAssembly sandbox with zero default filesystem, environment, or network access — no Node.js or Python setup required.",
+    whyWasm: "Learn about WASM sandboxing",
+    permissions: "Required Permissions",
+    widgetsLabel: "Widgets",
+    widgetsTitle: "Homepage Widgets",
+    widgetsTooltipDesc: "Provides widgets you can pin to the Wox homepage.",
+    widgetsIncludes: "Includes: ",
+    widgetsListSeparator: ", ",
   };
 });
 
@@ -83,14 +114,36 @@ const platformItems = computed(() => {
   });
 });
 
+const isSandboxed = computed(() => isWasmPlugin(plugin.value));
+
+const widgetItems = computed(() => {
+  return plugin.value && hasWidgets(plugin.value) ? plugin.value.LocalizedWidgets : [];
+});
+
+const widgetSummary = computed(() => widgetItems.value.map((widget) => widget.Name).filter(Boolean).join(uiText.value.widgetsListSeparator));
+
+const permissionItems = computed(() => {
+  return plugin.value ? buildWasmPermissionItems(plugin.value, lang.value) : [];
+});
+
+const formattedRuntime = computed(() => {
+  return plugin.value?.Runtime ? formatPluginRuntime(plugin.value.Runtime, lang.value) : "";
+});
+
+const wasmBlogHref = computed(() => {
+  const path = (lang.value || "").toLowerCase().startsWith("zh") ? "/zh/blog/wasm-plugins" : "/blog/wasm-plugins";
+  return withBase(path);
+});
+
 const relatedPlugins = computed(() => {
   if (!plugin.value) return [];
+  const currentRuntime = normalizePluginRuntime(plugin.value.Runtime);
 
   return plugins.value
     .filter((item) => item.Id !== plugin.value!.Id)
     .sort((left, right) => {
-      const leftScore = Number(left.Author === plugin.value!.Author) * 2 + Number(left.Runtime === plugin.value!.Runtime);
-      const rightScore = Number(right.Author === plugin.value!.Author) * 2 + Number(right.Runtime === plugin.value!.Runtime);
+      const leftScore = Number(left.Author === plugin.value!.Author) * 2 + Number(normalizePluginRuntime(left.Runtime) === currentRuntime);
+      const rightScore = Number(right.Author === plugin.value!.Author) * 2 + Number(normalizePluginRuntime(right.Runtime) === currentRuntime);
       return rightScore - leftScore;
     })
     .slice(0, 3);
@@ -102,7 +155,9 @@ const metadataRows = computed(() => {
   return [
     { label: uiText.value.author, value: plugin.value.Author },
     { label: uiText.value.version, value: plugin.value.Version ? `v${plugin.value.Version}` : "" },
-    { label: uiText.value.runtime, value: plugin.value.Runtime?.toUpperCase() || "" },
+    { label: uiText.value.stars, value: plugin.value.StarCount?.toLocaleString("en-US") ?? "" },
+    { label: uiText.value.downloads, value: plugin.value.DownloadCount?.toLocaleString("en-US") ?? "" },
+    { label: uiText.value.runtime, value: formattedRuntime.value },
     { label: uiText.value.minWoxVersion, value: plugin.value.MinWoxVersion || "" },
     { label: uiText.value.pluginId, value: plugin.value.Id },
     { label: uiText.value.created, value: formatStoreDate(plugin.value.DateCreated, lang.value) },
@@ -139,13 +194,16 @@ const shareHref = computed(() => {
   return shareIntentUrl.toString();
 });
 
-function pluginDetailHref(pluginId: string) {
-  const prefix = (lang.value || "").toLowerCase().startsWith("zh") ? "/zh/store/plugin.html" : "/store/plugin.html";
-  return withBase(`${prefix}?id=${encodeURIComponent(pluginId)}`);
+function markIconBroken(pluginId: string) {
+  brokenIconIds.value = { ...brokenIconIds.value, [pluginId]: true };
 }
 
-function installHref(pluginName: string) {
-  return `wox://query?q=${encodeURIComponent(`wpm install ${pluginName}`)}`;
+function pluginDetailHref(pluginId: string) {
+  return withBase(pluginDetailPath(pluginId, lang.value));
+}
+
+function installHref(plugin: LocalizedStorePluginManifest) {
+  return `wox://query?q=${encodeURIComponent(`wpm install ${englishPluginName(plugin)}`)}`;
 }
 
 function platformIconPath(osKey: string) {
@@ -157,7 +215,8 @@ function platformIconPath(osKey: string) {
     return "M16.1 11.8c0-2.2 1.8-3.3 1.9-3.4-1-1.6-2.7-1.8-3.2-1.8-1.3-.1-2.5.8-3.2.8-.7 0-1.7-.8-2.7-.8-1.5 0-2.9.9-3.7 2.2-1.6 2.8-.4 6.9 1.2 9.1.8 1.1 1.7 2.3 3 2.2 1.2 0 1.6-.7 3-.7 1.4 0 1.8.7 3 .7 1.3 0 2.1-1.1 2.9-2.2.9-1.3 1.3-2.7 1.3-2.8-.1 0-3.5-1.4-3.5-5.3Zm-2.2-6.7c.6-.8 1-1.8.9-2.8-.9 0-2 .6-2.6 1.4-.6.7-1.1 1.8-.9 2.8 1 0 2-.5 2.6-1.4Z";
   }
 
-  return "M12 2.2c2.2 0 4.1 1.5 4.6 3.6 1.6.6 2.7 2.1 2.7 3.9 0 1.2-.5 2.4-1.4 3.2v4.4c0 .5-.3 1-.8 1.2l-1.6.8-.8 2c-.2.5-.7.8-1.2.8h-3c-.5 0-1-.3-1.2-.8l-.8-2-1.6-.8c-.5-.2-.8-.7-.8-1.2V13c-.9-.8-1.4-2-1.4-3.2 0-1.8 1.1-3.3 2.7-3.9.5-2.1 2.4-3.7 4.6-3.7Zm-2.4 18.1.4 1h4l.4-1Zm-.4-9.2c-.7 0-1.2.6-1.2 1.2s.5 1.2 1.2 1.2 1.2-.5 1.2-1.2-.6-1.2-1.2-1.2Zm5.6 0c-.7 0-1.2.6-1.2 1.2s.5 1.2 1.2 1.2 1.2-.5 1.2-1.2-.5-1.2-1.2-1.2Z";
+  // Linux icon from Material Design Icons (Apache-2.0).
+  return "M14.62,8.35C14.2,8.63 12.87,9.39 12.67,9.54C12.28,9.85 11.92,9.83 11.53,9.53C11.33,9.37 10,8.61 9.58,8.34C9.1,8.03 9.13,7.64 9.66,7.42C11.3,6.73 12.94,6.78 14.57,7.45C15.06,7.66 15.08,8.05 14.62,8.35M21.84,15.63C20.91,13.54 19.64,11.64 18,9.97C17.47,9.42 17.14,8.8 16.94,8.09C16.84,7.76 16.77,7.42 16.7,7.08C16.5,6.2 16.41,5.3 16,4.47C15.27,2.89 14,2.07 12.16,2C10.35,2.05 9,2.81 8.21,4.4C8,4.83 7.85,5.28 7.75,5.74C7.58,6.5 7.43,7.29 7.25,8.06C7.1,8.71 6.8,9.27 6.29,9.77C4.68,11.34 3.39,13.14 2.41,15.12C2.27,15.41 2.13,15.7 2.04,16C1.85,16.66 2.33,17.12 3.03,16.96C3.47,16.87 3.91,16.78 4.33,16.65C4.74,16.5 4.9,16.6 5,17C5.65,19.15 7.07,20.66 9.24,21.5C13.36,23.06 18.17,20.84 19.21,16.92C19.28,16.65 19.38,16.55 19.68,16.65C20.14,16.79 20.61,16.89 21.08,17C21.57,17.09 21.93,16.84 22,16.36C22.03,16.1 21.94,15.87 21.84,15.63";
 }
 
 function syncCurrentPluginIdFromUrl(replaceHistory = false) {
@@ -182,37 +241,25 @@ function syncCurrentPluginIdFromUrl(replaceHistory = false) {
   }
 }
 
-function openPluginDetail(pluginId: string) {
-  if (typeof window === "undefined" || !pluginId) return;
-  if (currentPluginId.value === pluginId) return;
+function loadPlugins() {
+  if (params.value?.id) return;
 
-  currentPluginId.value = pluginId;
-  activeScreenshot.value = 0;
-  window.sessionStorage.setItem(lastPluginStorageKey, pluginId);
-
-  const currentUrl = new URL(window.location.href);
-  currentUrl.searchParams.set("id", pluginId);
-  window.history.pushState({}, "", currentUrl.toString());
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}
-
-async function loadPlugins() {
-  isLoading.value = true;
-
-  try {
-    const storePlugins = await fetchStorePlugins();
-    plugins.value = storePlugins.map((item) => localizePlugin(item, lang.value));
-    syncCurrentPluginIdFromUrl(true);
-    activeScreenshot.value = 0;
-  } catch (error) {
-    console.error(error);
-  } finally {
-    isLoading.value = false;
+  syncCurrentPluginIdFromUrl(true);
+  isLoading.value = false;
+  if (plugin.value) {
+    window.location.replace(pluginDetailHref(plugin.value.Id));
   }
 }
 
+watch(params, (value) => {
+  if (value?.id) {
+    currentPluginId.value = String(value.id);
+    activeScreenshot.value = 0;
+  }
+});
+
 function handlePopState() {
-  syncCurrentPluginIdFromUrl();
+  if (!params.value?.id) syncCurrentPluginIdFromUrl();
   activeScreenshot.value = 0;
 }
 
@@ -245,29 +292,64 @@ onUnmounted(() => {
   </div>
 
   <div v-else-if="plugin" class="plugin-page">
-    <a :href="pluginStoreHref" class="back-link">{{ uiText.backToStore }}</a>
+    <a :href="pluginStoreHref" class="back-link">
+      <span class="vpi-arrow-left" aria-hidden="true"></span>
+      {{ uiText.backToStore }}
+    </a>
 
     <section class="hero-card">
       <div class="hero-copy">
         <div class="eyebrow">{{ uiText.pluginStore }}</div>
 
         <div class="hero-head">
-          <img v-if="plugin.IconUrl" :src="plugin.IconUrl" class="hero-icon" alt="plugin icon" />
+          <img
+            v-if="plugin.IconUrl && !brokenIconIds[plugin.Id]"
+            :src="plugin.IconUrl"
+            class="hero-icon"
+            alt="plugin icon"
+            @error="markIconBroken(plugin.Id)"
+          />
           <div v-else class="hero-icon hero-icon-placeholder">{{ plugin.IconEmoji || "🧩" }}</div>
 
           <div class="hero-title-wrap">
-            <h1>{{ plugin.LocalizedName }}</h1>
+            <div class="hero-title-row">
+              <h1>{{ plugin.LocalizedName }}</h1>
+              <span v-if="isSandboxed" class="sandbox-pill" tabindex="0" :aria-label="`${uiText.sandboxTitle}: ${uiText.sandboxDesc}`">
+                <WasmShieldIcon :size="16" />
+                <span>{{ uiText.sandboxedLabel }}</span>
+                <span class="pill-tooltip pill-tooltip-sandbox" role="tooltip">
+                  <strong>{{ uiText.sandboxTitle }}</strong>
+                  <span>{{ uiText.sandboxDesc }}</span>
+                </span>
+              </span>
+              <span v-if="widgetItems.length" class="widget-pill" tabindex="0" :aria-label="`${uiText.widgetsTitle}: ${uiText.widgetsTooltipDesc}`">
+                <svg class="widget-pill-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <rect x="3" y="3" width="8" height="10" rx="2" fill="currentColor" />
+                  <rect x="13" y="3" width="8" height="6" rx="2" fill="currentColor" opacity="0.65" />
+                  <rect x="13" y="11" width="8" height="10" rx="2" fill="currentColor" />
+                  <rect x="3" y="15" width="8" height="6" rx="2" fill="currentColor" opacity="0.65" />
+                </svg>
+                <span>{{ uiText.widgetsLabel }}</span>
+                <span class="pill-tooltip pill-tooltip-widget" role="tooltip">
+                  <strong>{{ uiText.widgetsTitle }}</strong>
+                  <span>{{ uiText.widgetsTooltipDesc }}</span>
+                  <span v-if="widgetSummary" class="pill-tooltip-meta">{{ uiText.widgetsIncludes }}{{ widgetSummary }}</span>
+                </span>
+              </span>
+            </div>
             <p class="hero-description">{{ plugin.LocalizedDescription }}</p>
             <div class="hero-meta">
               <span>{{ uiText.author }} · {{ plugin.Author }}</span>
-              <span v-if="plugin.Runtime">{{ uiText.runtime }} · {{ plugin.Runtime.toUpperCase() }}</span>
+              <span v-if="formattedRuntime" class="hero-meta-runtime">
+                {{ uiText.runtime }} · {{ formattedRuntime }}
+              </span>
               <span v-if="plugin.DateUpdated">{{ uiText.updated }} · {{ formatStoreDate(plugin.DateUpdated, lang) }}</span>
             </div>
           </div>
         </div>
 
         <div class="hero-actions">
-          <a :href="installHref(plugin.LocalizedName)" class="primary-action">
+          <a :href="installHref(plugin)" class="primary-action">
             <svg viewBox="0 0 24 24" aria-hidden="true" class="action-icon">
               <path
                 d="M12 2.5a1 1 0 0 1 1 1v8.1l2.6-2.6a1 1 0 1 1 1.4 1.4l-4.3 4.3a1 1 0 0 1-1.4 0L7 10.4a1 1 0 0 1 1.4-1.4l2.6 2.6V3.5a1 1 0 0 1 1-1ZM5 15.5a1 1 0 0 1 1 1v2h12v-2a1 1 0 1 1 2 0v2.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19v-2.5a1 1 0 0 1 1-1Z"
@@ -311,12 +393,15 @@ onUnmounted(() => {
             <strong>v{{ plugin.Version }}</strong>
           </div>
           <div class="stat-card" v-if="plugin.MinWoxVersion">
-            <span class="stat-label">{{ uiText.minWoxVersion }}</span>
+            <span class="stat-label">{{ uiText.minWoxShort }}</span>
             <strong>{{ plugin.MinWoxVersion }}</strong>
           </div>
-          <div class="stat-card" v-if="plugin.Runtime">
+          <div class="stat-card" v-if="formattedRuntime">
             <span class="stat-label">{{ uiText.runtime }}</span>
-            <strong>{{ plugin.Runtime.toUpperCase() }}</strong>
+            <span class="stat-value-row">
+              <WasmShieldIcon v-if="isSandboxed" :size="15" />
+              <strong>{{ formattedRuntime }}</strong>
+            </span>
           </div>
         </div>
       </div>
@@ -363,7 +448,75 @@ onUnmounted(() => {
             </div>
           </dl>
         </div>
+
+        <div v-if="isSandboxed" class="content-card compact sandbox-card">
+          <div class="sandbox-card-head">
+            <WasmShieldIcon :size="18" />
+            <h2>{{ uiText.sandboxTitle }}</h2>
+          </div>
+          <p class="sandbox-card-desc">{{ uiText.sandboxDesc }}</p>
+          <a :href="wasmBlogHref" class="sandbox-notice-link">{{ uiText.whyWasm }} →</a>
+        </div>
       </aside>
+    </section>
+
+    <section v-if="widgetItems.length" id="widgets" class="widgets-section">
+      <div class="content-card compact widgets-card">
+        <div class="section-head permissions-head">
+          <div class="permissions-title-row">
+            <svg class="widget-section-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="3" y="3" width="8" height="10" rx="2" fill="currentColor" />
+              <rect x="13" y="3" width="8" height="6" rx="2" fill="currentColor" opacity="0.65" />
+              <rect x="13" y="11" width="8" height="10" rx="2" fill="currentColor" />
+              <rect x="3" y="15" width="8" height="6" rx="2" fill="currentColor" opacity="0.65" />
+            </svg>
+            <h2>{{ uiText.widgetsTitle }}</h2>
+          </div>
+        </div>
+
+        <div class="permissions-grid" :class="{ 'permissions-grid-two': widgetItems.length <= 2 }">
+          <div v-for="widget in widgetItems" :key="widget.Id" class="permission-item widget-item">
+            <div class="widget-item-copy">
+              <div class="permission-item-title">{{ widget.Name }}</div>
+              <p v-if="widget.Description" class="permission-item-desc">{{ widget.Description }}</p>
+              <ul v-if="widget.SupportedOS.length" class="permission-entries">
+                <li v-for="os in widget.SupportedOS" :key="os">
+                  <code>{{ normalizeOsLabel(os) }}</code>
+                </li>
+              </ul>
+            </div>
+            <WidgetTemplateThumbnail v-if="widget.Template" :template="widget.Template" class="widget-item-preview" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="isSandboxed && permissionItems.length" id="permissions" class="permissions-section">
+      <div class="content-card compact permissions-card">
+        <div class="section-head permissions-head">
+          <div class="permissions-title-row">
+            <WasmShieldIcon :size="18" />
+            <h2>{{ uiText.permissions }}</h2>
+          </div>
+        </div>
+
+        <div class="permissions-grid" :class="{ 'permissions-grid-two': permissionItems.length <= 2 }">
+          <div
+            v-for="item in permissionItems"
+            :key="item.key"
+            class="permission-item"
+            :class="{ 'permission-item-safe': item.tone === 'safe' }"
+          >
+            <div class="permission-item-title">{{ item.title }}</div>
+            <p v-if="item.description" class="permission-item-desc">{{ item.description }}</p>
+            <ul v-if="item.entries.length" class="permission-entries">
+              <li v-for="entry in item.entries" :key="entry">
+                <code>{{ entry }}</code>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section v-if="relatedPlugins.length" class="related-section">
@@ -372,13 +525,22 @@ onUnmounted(() => {
       </div>
 
       <div class="related-grid">
-        <a v-for="item in relatedPlugins" :key="item.Id" :href="pluginDetailHref(item.Id)" class="related-card" @click.prevent="openPluginDetail(item.Id)">
+        <a v-for="item in relatedPlugins" :key="item.Id" :href="pluginDetailHref(item.Id)" class="related-card">
           <div class="related-top">
-            <img v-if="item.IconUrl" :src="item.IconUrl" class="related-icon" alt="plugin icon" />
+            <img
+              v-if="item.IconUrl && !brokenIconIds[item.Id]"
+              :src="item.IconUrl"
+              class="related-icon"
+              alt="plugin icon"
+              @error="markIconBroken(item.Id)"
+            />
             <div v-else class="related-icon related-placeholder">{{ item.IconEmoji || "🧩" }}</div>
 
             <div class="related-copy">
-              <h3>{{ item.LocalizedName }}</h3>
+              <div class="related-title-row">
+                <h3>{{ item.LocalizedName }}</h3>
+                <WasmShieldIcon v-if="isWasmPlugin(item)" :size="15" />
+              </div>
               <span>{{ item.Author }}</span>
             </div>
           </div>
@@ -409,6 +571,7 @@ onUnmounted(() => {
 .back-link {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   margin-bottom: 18px;
   color: var(--vp-c-text-2);
   text-decoration: none;
@@ -422,6 +585,7 @@ onUnmounted(() => {
 .hero-card {
   display: grid;
   grid-template-columns: var(--plugin-detail-columns);
+  align-items: center;
   gap: var(--plugin-detail-gap);
   padding: var(--plugin-detail-card-padding);
   border: 1px solid color-mix(in srgb, var(--vp-c-divider) 82%, white 18%);
@@ -474,11 +638,35 @@ onUnmounted(() => {
   min-width: 0;
 }
 
+.hero-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
 .hero-title-wrap h1 {
   margin: 0;
   font-size: clamp(34px, 5vw, 48px);
   line-height: 1.02;
   letter-spacing: -0.03em;
+}
+
+.sandbox-pill {
+  position: relative;
+  cursor: help;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--wox-wasm-accent-border);
+  border-radius: 999px;
+  background: var(--wox-wasm-accent-bg);
+  color: var(--wox-wasm-accent);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1;
 }
 
 .hero-description {
@@ -526,7 +714,7 @@ onUnmounted(() => {
 
 .primary-action {
   background: var(--vp-c-brand-1);
-  color: white;
+  color: var(--vp-c-bg);
 }
 
 .secondary-action {
@@ -541,7 +729,7 @@ onUnmounted(() => {
 }
 
 .primary-action:hover {
-  color: white;
+  color: var(--vp-c-bg);
 }
 
 .secondary-action:hover {
@@ -597,24 +785,35 @@ onUnmounted(() => {
 
 .hero-stats {
   display: grid;
-  gap: 12px;
-  margin-top: 22px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 18px;
 }
 
 .stat-card {
-  padding: 16px;
-  border-radius: 18px;
+  padding: 12px 14px;
+  border-radius: 16px;
   background: color-mix(in srgb, var(--vp-c-bg-soft) 70%, transparent);
   border: 1px solid color-mix(in srgb, var(--vp-c-divider) 88%, white 12%);
+  min-width: 0;
 }
 
 .stat-label {
   display: block;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
   color: var(--vp-c-text-2);
-  font-size: 12px;
+  font-size: 11px;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat-value-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .content-grid {
@@ -711,6 +910,281 @@ onUnmounted(() => {
   text-align: center;
 }
 
+.sandbox-card {
+  border-color: var(--wox-wasm-accent-border);
+  background:
+    radial-gradient(circle at top right, rgba(34, 197, 94, 0.12), transparent 46%),
+    var(--vp-c-bg-soft);
+}
+
+.sandbox-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sandbox-card-head h2 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--wox-wasm-accent);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: normal;
+}
+
+.sandbox-card-desc {
+  margin: 10px 0 0;
+  color: var(--vp-c-text-2);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.sandbox-card .sandbox-notice-link {
+  display: inline-block;
+  margin-top: 12px;
+}
+
+.permissions-section,
+.widgets-section {
+  margin-top: 24px;
+}
+
+.widgets-card {
+  border-color: color-mix(in srgb, #4f7cff 35%, var(--vp-c-divider));
+}
+
+.widget-pill {
+  position: relative;
+  cursor: help;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1px solid color-mix(in srgb, #4f7cff 38%, var(--vp-c-divider));
+  border-radius: 999px;
+  background: color-mix(in srgb, #4f7cff 12%, transparent);
+  color: #4f7cff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.dark .widget-pill {
+  color: #8aa8ff;
+}
+
+.sandbox-pill:focus-visible,
+.widget-pill:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+
+.pill-tooltip {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 264px;
+  max-width: min(264px, calc(100vw - 48px));
+  padding: 10px 12px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  background: var(--vp-c-bg-elv, var(--vp-c-bg));
+  color: var(--vp-c-text-2);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: normal;
+  text-align: left;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition:
+    opacity 0.14s ease,
+    transform 0.14s ease,
+    visibility 0.14s ease;
+}
+
+.pill-tooltip strong {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.pill-tooltip-sandbox {
+  border-color: var(--wox-wasm-accent-border);
+}
+
+.pill-tooltip-sandbox strong {
+  color: var(--wox-wasm-accent);
+}
+
+.pill-tooltip-widget {
+  border-color: color-mix(in srgb, #4f7cff 36%, var(--vp-c-divider));
+}
+
+.pill-tooltip-widget strong {
+  color: #4f7cff;
+}
+
+.dark .pill-tooltip-widget strong {
+  color: #8aa8ff;
+}
+
+.pill-tooltip-meta {
+  color: var(--vp-c-text-1);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.sandbox-pill:hover .pill-tooltip,
+.sandbox-pill:focus .pill-tooltip,
+.sandbox-pill:focus-visible .pill-tooltip,
+.widget-pill:hover .pill-tooltip,
+.widget-pill:focus .pill-tooltip,
+.widget-pill:focus-visible .pill-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.widget-pill-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.widget-section-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: #4f7cff;
+}
+
+.dark .widget-section-icon {
+  color: #8aa8ff;
+}
+
+.permissions-card {
+  border-color: var(--wox-wasm-accent-border);
+}
+
+.permissions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+}
+
+.permissions-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sandbox-notice-link {
+  color: var(--wox-wasm-accent);
+  font-size: 13px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.sandbox-notice-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.permissions-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.permissions-grid-two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.permission-item {
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--vp-c-divider) 86%, white 14%);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--vp-c-bg) 82%, transparent);
+}
+
+.widget-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.widget-item-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.widget-item-preview {
+  flex-shrink: 0;
+}
+
+.permission-item-safe {
+  border-color: var(--wox-wasm-accent-border);
+  background: color-mix(in srgb, #22c55e 8%, var(--vp-c-bg));
+}
+
+.permission-item-title {
+  color: var(--vp-c-text-1);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.permission-item-safe .permission-item-title {
+  color: var(--wox-wasm-accent);
+}
+
+.permission-item-desc {
+  margin: 4px 0 0;
+  color: var(--vp-c-text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.permission-entries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.permission-entries li {
+  margin: 0;
+}
+
+.permission-entries code {
+  display: inline-block;
+  padding: 2px 7px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 7px;
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+  font-size: 11px;
+  line-height: 1.35;
+  word-break: break-all;
+}
+
 .metadata-list {
   display: flex;
   flex-direction: column;
@@ -788,6 +1262,12 @@ onUnmounted(() => {
   font-size: 24px;
 }
 
+.related-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .related-copy h3 {
   margin: 0;
   font-size: 16px;
@@ -848,6 +1328,10 @@ onUnmounted(() => {
   .related-grid {
     grid-template-columns: 1fr;
   }
+
+  .permissions-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 640px) {
@@ -876,6 +1360,12 @@ onUnmounted(() => {
 
   .metadata-row dd {
     text-align: left;
+  }
+
+  .hero-stats,
+  .permissions-grid,
+  .permissions-grid-two {
+    grid-template-columns: 1fr;
   }
 }
 </style>

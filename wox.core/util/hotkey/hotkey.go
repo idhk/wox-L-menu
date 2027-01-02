@@ -2,12 +2,30 @@ package hotkey
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/keyboard"
 )
+
+// addModifierKeyListener lets Windows replace an owned Win release with a masked
+// release. Native code preserves physical releases after ordinary keys, so
+// system Win combinations keep their original input sequence.
+func addModifierKeyListener(handler keyboard.RawKeyHandler, ownsKey func(keyboard.Key) bool) (keyboard.RawKeySubscription, error) {
+	return addRawKeyListener(func(event keyboard.RawKeyEvent) bool {
+		// Inspect the gesture before the handler clears release state.
+		mask := runtime.GOOS == "windows" && event.Type == keyboard.EventTypeKeyUp && (event.Key == keyboard.KeyLeftSuper || event.Key == keyboard.KeyRightSuper) && ownsKey(event.Key)
+		consume := handler(event)
+		if mask {
+			return true
+		}
+		return consume
+	})
+}
 
 // platformHotkeyAvailableCheck is a platform hook that can short-circuit the
 // standard register-test-unregister availability check. If non-nil, it is called
@@ -16,10 +34,12 @@ import (
 // fundamentally different hotkey model (e.g. Wayland's portal-based registration)
 // should set this in their init() to avoid incorrect or harmful probe behaviour.
 var (
-	platformHotkeyAvailableCheck func(ctx context.Context, hotkeyStr string) (available bool, handled bool)
+	platformHotkeyAvailableCheck func(ctx context.Context, hotkeyStr string) (available bool, handled bool, err error)
 	availabilityProbeMu          sync.Mutex
 	addRawKeyListener            = keyboard.AddRawKeyListener
+	registerStandaloneHold       = startStandaloneHold
 	registerGlobalHotkey         = keyboard.RegisterGlobalHotkey
+	tryRegisterGlobalHotkey      = keyboard.TryRegisterGlobalHotkey
 )
 
 const (
@@ -34,15 +54,37 @@ type Hotkey struct {
 	registration keyboard.HotkeyRegistration
 	key          keyboard.Key
 	modifierKeys []keyboard.Key
+	holdKey      *standaloneHold
+}
+
+// HoldEndReason distinguishes normal release from an interrupted gesture.
+type HoldEndReason string
+
+const (
+	HoldEndReleased    HoldEndReason = "released"
+	HoldEndInterrupted HoldEndReason = "interrupted"
+	HoldEndUnavailable HoldEndReason = "unavailable"
+)
+
+// HoldTransition is delivered synchronously to a short, nonblocking enqueue callback.
+type HoldTransition struct {
+	Started bool
+	Reason  HoldEndReason
 }
 
 type Spec struct {
-	CombineKey string
-	Callback   func() // onPress; required
+	// AllowShared permits a provisional OS listener when exclusive ownership is unavailable.
+	AllowShared      bool
+	OnHoldTransition func(HoldTransition)
+	CombineKey       string
+	Description      string
+	Callback         func() // onPress; required
+	// CanTriggerBeforeRelease opts safe Windows Caps callbacks out of the synthetic-input release guard.
+	// It runs on the callback goroutine, never on the keyboard hook thread.
+	CanTriggerBeforeRelease func() bool
 	// OnRelease, when non-nil, marks this spec as hold-mode: Callback fires on
-	// press and OnRelease fires on release. Only meaningful for special hotkeys
-	// (modifier chords) that go through the evdev path; normal combos always use
-	// press-only portal registration, so OnRelease is ignored for them.
+	// press and OnRelease fires on release. Hold supports modifier chords and
+	// standalone Delete, Insert, and function keys on supported platforms.
 	OnRelease func()
 }
 
@@ -50,6 +92,30 @@ type Group struct {
 	combineKeys  []string
 	registration keyboard.HotkeyRegistration
 	hotkeys      []*Hotkey
+}
+
+// DeliveryPending reports a live registration that still needs a real key press to prove delivery.
+func (g *Group) DeliveryPending(combineKey string) bool {
+	for _, hk := range g.hotkeys {
+		if hk.combineKey == combineKey {
+			return hk.deliveryPending()
+		}
+	}
+	return false
+}
+
+func (h *Hotkey) deliveryPending() bool {
+	pending, ok := h.registration.(interface{ DeliveryPending() bool })
+	return ok && pending.DeliveryPending()
+}
+
+// PruneStaleShortcuts lets a desktop with persistent bindings reconcile its
+// saved actions against the live registration that owns the complete group.
+func (g *Group) PruneStaleShortcuts(ctx context.Context) error {
+	if owner, ok := g.registration.(interface{ PruneStaleShortcuts(context.Context) error }); ok {
+		return owner.PruneStaleShortcuts(ctx)
+	}
+	return nil
 }
 
 // RegisteredCombineKeys returns the combine-key strings that this group
@@ -84,10 +150,7 @@ func (h *Hotkey) RegisterWithModifierPress(ctx context.Context, combineKey strin
 // the key combination is pressed, and onRelease fires when the main key is
 // released. This is used by the dictation plugin's hold trigger mode.
 //
-// Hold mode is currently supported for normal hotkeys (modifier+key),
-// double-modifier hotkeys, and exact left/right hold-modifier chords. CapsLock
-// combo hotkeys fall back to press-only behaviour because the CapsLock key does
-// not produce reliable key-up events on all platforms.
+// Hold mode supports exact modifier chords and supported standalone keys.
 func (h *Hotkey) RegisterWithRelease(ctx context.Context, combineKey string, onPress func(), onRelease func()) error {
 	return h.register(ctx, combineKey, onPress, onRelease, registerOptions{})
 }
@@ -105,15 +168,39 @@ func (h *Hotkey) register(ctx context.Context, combineKey string, onPress func()
 		return kindErr
 	}
 
+	// Raw gestures share callback tables, not OS hotkey registrations. A temporary
+	// registration could overwrite the owner and then remove it during probe cleanup.
+	if options.probe && kind != hotkeyKindNormalCombo {
+		var occupied bool
+		switch kind {
+		case hotkeyKindDoubleModifier:
+			_, occupied = doubleKeyCallbacks.Load(spec.doubleModifierKey)
+		case hotkeyKindPressModifier:
+			_, occupied = pressModifierCallbacks.Load(holdModifierComboString(canonicalHoldModifierKeys(spec.modifierChordKeys)))
+		case hotkeyKindCapsLockCombo:
+			capsLockComboMu.Lock()
+			_, occupied = capsLockComboCallbacks[spec.key]
+			capsLockComboMu.Unlock()
+		}
+		if occupied {
+			return keyboard.ErrHotkeyConflict
+		}
+		return nil
+	}
+
 	h.Unregister(ctx)
 	h.combineKey = combineKey
 	h.kind = kind
 
 	switch kind {
+	case hotkeyKindHoldKey:
+		hold, err := registerStandaloneHold(spec.key, onPress, onRelease, options.onHoldTransition)
+		h.holdKey = hold
+		return err
 	case hotkeyKindHoldModifier:
 		util.GetLogger().Info(ctx, fmt.Sprintf("register hold-modifier hotkey: %s", combineKey))
 		h.modifierKeys = canonicalHoldModifierKeys(spec.modifierChordKeys)
-		return startHoldModifierTracking(h.modifierKeys, onPress, onRelease)
+		return startHoldModifierTrackingWithEvents(h.modifierKeys, onPress, onRelease, options.onHoldTransition)
 	case hotkeyKindPressModifier:
 		util.GetLogger().Info(ctx, fmt.Sprintf("register press-modifier hotkey: %s", combineKey))
 		h.modifierKeys = canonicalHoldModifierKeys(spec.modifierChordKeys)
@@ -125,10 +212,14 @@ func (h *Hotkey) register(ctx context.Context, combineKey string, onPress func()
 	case hotkeyKindCapsLockCombo:
 		util.GetLogger().Info(ctx, fmt.Sprintf("register caps lock hotkey: %s", combineKey))
 		h.key = spec.key
-		return registerCapsLockComboHotKey(spec.key, onPress)
+		return registerCapsLockComboHotKey(spec.key, onPress, options.canTriggerBeforeRelease)
 	}
 
-	registration, err := registerGlobalHotkey(spec.modifiers, spec.key, onPress)
+	registerFn := registerGlobalHotkey
+	if options.probe {
+		registerFn = tryRegisterGlobalHotkey
+	}
+	registration, err := registerFn(spec.modifiers, spec.key, onPress)
 	if err != nil {
 		return err
 	}
@@ -155,6 +246,7 @@ func RegisterGroup(ctx context.Context, specs []Spec) (*Group, error) {
 	keyboardSpecs := make([]keyboard.GlobalHotkeySpec, 0, len(specs))
 
 	parser := &Hotkey{}
+	registeredSpecial := map[string]bool{}
 	for _, spec := range specs {
 		parsed, parseErr := parser.parseCombineKey(spec.CombineKey)
 		if parseErr != nil {
@@ -174,35 +266,40 @@ func RegisterGroup(ctx context.Context, specs []Spec) (*Group, error) {
 			return nil, validateErr
 		}
 
-		if parsed.isDoubleModifier() || parsed.isCapsLockKey() || parsed.isModifierChord() {
+		if parsed.isDoubleModifier() || parsed.isCapsLockKey() || parsed.isModifierChord() || spec.OnRelease != nil {
+			// Synced or older settings may bypass validation; keep the first owner.
+			binding, _ := BindingKey(spec.CombineKey)
+			if registeredSpecial[binding] {
+				util.GetLogger().Warn(ctx, fmt.Sprintf("skip duplicate special hotkey: %s", spec.CombineKey))
+				continue
+			}
 			hk := &Hotkey{}
 			var err error
 			if spec.OnRelease != nil {
-				// Hold-mode special hotkey: press fires Callback, release fires
-				// OnRelease. Only modifier chords use hold mode today; double-
-				// modifier and CapsLock fall back to press-only (RegisterWithRelease
-				// rejects non-chord release callbacks).
-				err = hk.RegisterWithRelease(ctx, spec.CombineKey, spec.Callback, spec.OnRelease)
+				// Hold-mode registration tracks both press and release events.
+				err = hk.register(ctx, spec.CombineKey, spec.Callback, spec.OnRelease, registerOptions{onHoldTransition: spec.OnHoldTransition})
 			} else if parsed.isModifierChord() {
 				// Press-only modifier chord needs RegisterWithModifierPress so the
 				// chord is resolved as a press trigger, not a normal combo.
 				err = hk.RegisterWithModifierPress(ctx, spec.CombineKey, spec.Callback)
 			} else {
-				err = hk.Register(ctx, spec.CombineKey, spec.Callback)
+				err = hk.register(ctx, spec.CombineKey, spec.Callback, nil, registerOptions{canTriggerBeforeRelease: spec.CanTriggerBeforeRelease})
 			}
 			if err != nil {
 				util.GetLogger().Warn(ctx, fmt.Sprintf("skip special hotkey in group, register failed: %s: %s", spec.CombineKey, err.Error()))
 				continue
 			}
+			registeredSpecial[binding] = true
 			group.hotkeys = append(group.hotkeys, hk)
 			continue
 		}
 
 		if util.IsLinux() {
 			keyboardSpecs = append(keyboardSpecs, keyboard.GlobalHotkeySpec{
-				Modifiers: parsed.modifiers,
-				Key:       parsed.key,
-				Callback:  spec.Callback,
+				Modifiers:   parsed.modifiers,
+				Key:         parsed.key,
+				Description: spec.Description,
+				Callback:    spec.Callback,
 			})
 			group.combineKeys = append(group.combineKeys, spec.CombineKey)
 			continue
@@ -213,6 +310,10 @@ func RegisterGroup(ctx context.Context, specs []Spec) (*Group, error) {
 		hk := &Hotkey{}
 		if err := hk.Register(ctx, spec.CombineKey, spec.Callback); err != nil {
 			util.GetLogger().Warn(ctx, fmt.Sprintf("skip unavailable normal hotkey in group: %s: %s", spec.CombineKey, err.Error()))
+			continue
+		}
+		if !spec.AllowShared && hk.deliveryPending() {
+			hk.Unregister(ctx)
 			continue
 		}
 		group.hotkeys = append(group.hotkeys, hk)
@@ -277,6 +378,12 @@ func (h *Hotkey) unregister(ctx context.Context) error {
 	// Stop hold-mode release tracking first so the release callback does not
 	// fire while we are tearing down the press registration.
 	switch h.kind {
+	case hotkeyKindHoldKey:
+		if h.holdKey != nil {
+			h.holdKey.close()
+			h.holdKey = nil
+		}
+		h.kind = hotkeyKindUnknown
 	case hotkeyKindHoldModifier:
 		stopHoldModifierTracking(h.modifierKeys)
 		h.modifierKeys = nil
@@ -314,47 +421,85 @@ func (h *Hotkey) unregister(ctx context.Context) error {
 	return nil
 }
 
-func IsHotkeyAvailable(ctx context.Context, hotkeyStr string) (isAvailable bool) {
+// IsHotkeyAvailable preserves the bool API for callers that do not display failure reasons.
+func IsHotkeyAvailable(ctx context.Context, hotkeyStr string) bool {
+	available, _ := CheckHotkeyAvailability(ctx, hotkeyStr)
+	return available
+}
+
+// CheckHotkeyAvailability preserves backend errors so unreadable configuration is not a conflict.
+func CheckHotkeyAvailability(ctx context.Context, hotkeyStr string) (bool, error) {
 	// Allow platforms to override the availability check with their own logic.
 	// On Wayland the XDG GlobalShortcuts portal does not have a "is this key
 	// taken" concept, so we cannot probe availability the same way we do on X11
 	// or macOS/Windows.
 	if platformHotkeyAvailableCheck != nil {
-		if available, handled := platformHotkeyAvailableCheck(ctx, hotkeyStr); handled {
-			return available
+		if available, handled, err := platformHotkeyAvailableCheck(ctx, hotkeyStr); handled {
+			return available, err
 		}
 	}
 
-	// The probe uses real global registration. Serialize and retry briefly so
-	// rapid recorder validation cannot observe a hotkey that the previous probe
-	// has just released but the OS has not made available yet.
+	// The probe uses a single-attempt registration. Windows RegisterHotKey
+	// otherwise retries a taken combo (Ctrl+Shift+P, etc.) as if Wox had just
+	// released it, which delayed the recorder error by more than a second.
+	// Serialize and retry the one-shot probe briefly so rapid validation cannot
+	// observe a hotkey the previous probe has just released.
 	availabilityProbeMu.Lock()
 	defer availabilityProbeMu.Unlock()
 
 	var lastRegisterErr error
 	for attempt := 1; attempt <= availabilityProbeMaxAttempts; attempt++ {
 		hk := Hotkey{}
-		registerErr := hk.Register(ctx, hotkeyStr, func() {})
+		registerErr := hk.register(ctx, hotkeyStr, func() {}, nil, registerOptions{probe: true})
 		if registerErr == nil {
 			if unregisterErr := hk.unregister(ctx); unregisterErr != nil {
-				util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe failed to unregister: hotkey=%s err=%s", hotkeyStr, unregisterErr.Error()))
-				return false
+				util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe failed to unregister: err=%s", diagnostic.ErrorKind(unregisterErr)))
+				return false, nil
 			}
 			if attempt > 1 {
-				util.GetLogger().Info(ctx, fmt.Sprintf("hotkey availability probe recovered after retry: hotkey=%s attempt=%d", hotkeyStr, attempt))
+				util.GetLogger().Info(ctx, fmt.Sprintf("hotkey availability probe recovered after retry: attempt=%d", attempt))
 			}
-			return true
+			return true, nil
 		}
 
+		if errors.Is(registerErr, keyboard.ErrHotkeyNeedsConfirmation) {
+			return false, registerErr
+		}
 		lastRegisterErr = registerErr
 		if attempt < availabilityProbeMaxAttempts {
-			util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe register failed, retrying: hotkey=%s attempt=%d err=%s", hotkeyStr, attempt, registerErr.Error()))
+			util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe register failed, retrying: attempt=%d err=%s", attempt, diagnostic.ErrorKind(registerErr)))
 			time.Sleep(availabilityProbeRetryDelay)
 		}
 	}
 
 	if lastRegisterErr != nil {
-		util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe unavailable after retries: hotkey=%s attempts=%d err=%s", hotkeyStr, availabilityProbeMaxAttempts, lastRegisterErr.Error()))
+		util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey availability probe unavailable after retries: attempts=%d err=%s", availabilityProbeMaxAttempts, diagnostic.ErrorKind(lastRegisterErr)))
 	}
-	return false
+	return false, nil
+}
+
+// ProbeHotkeyAvailability performs a quiet single-attempt availability check for
+// background polling without retries, sleep delays, or conflict warning logs.
+func ProbeHotkeyAvailability(ctx context.Context, hotkeyStr string) (bool, error) {
+	if platformHotkeyAvailableCheck != nil {
+		if available, handled, err := platformHotkeyAvailableCheck(ctx, hotkeyStr); handled {
+			return available, err
+		}
+	}
+
+	availabilityProbeMu.Lock()
+	defer availabilityProbeMu.Unlock()
+
+	hk := Hotkey{}
+	if err := hk.register(ctx, hotkeyStr, func() {}, nil, registerOptions{probe: true}); err != nil {
+		if errors.Is(err, keyboard.ErrGlobalHotkeysUnavailable) || errors.Is(err, keyboard.ErrHotkeyNeedsConfirmation) {
+			return false, err
+		}
+		return false, nil
+	}
+	if unregisterErr := hk.unregister(ctx); unregisterErr != nil {
+		util.GetLogger().Warn(ctx, fmt.Sprintf("hotkey quiet probe failed to unregister: err=%s", diagnostic.ErrorKind(unregisterErr)))
+		return false, nil
+	}
+	return true, nil
 }

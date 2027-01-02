@@ -8,8 +8,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"wox/ai"
 	"wox/common"
+	"wox/common/icons"
+	"wox/i18n"
+	"wox/internal/assetfs"
+	"wox/network"
 	"wox/plugin"
+	"wox/plugin/system"
 	"wox/setting"
 	"wox/setting/definition"
 	"wox/util"
@@ -21,10 +27,18 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-var emojiIcon = common.PluginEmojiIcon
+var emojiIcon = icons.Get(icons.PluginEmoji)
+
+var (
+	primaryActionSettingKey = "primary_action"
+	primaryActionValueCopy  = "copy"
+	primaryActionValuePaste = "paste"
+)
 
 //go:embed emoji-data.json
-var emojiFS embed.FS
+var rawEmojiFS embed.FS
+
+var emojiFS = assetfs.New(rawEmojiFS)
 
 func init() {
 	plugin.AllSystemPlugin = append(plugin.AllSystemPlugin, &EmojiPlugin{})
@@ -32,7 +46,6 @@ func init() {
 
 type EmojiData struct {
 	Emoji       string
-	Codes       string
 	Categories  map[string]string // language code -> category name
 	Names       map[string]string // language code -> emoji name
 	SearchTerms []string
@@ -90,7 +103,6 @@ func loadEmojiCatalog() ([]EmojiData, error) {
 
 				entries = append(entries, EmojiData{
 					Emoji:       char,
-					Codes:       emoji.Get("codes").String(),
 					Categories:  categoryNames,
 					Names:       names,
 					SearchTerms: emojisearch.BuildTerms(names, categoryNames),
@@ -122,10 +134,10 @@ type EmojiPlugin struct {
 
 func (e *EmojiPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "a5c7d25d-7a3b-4c45-8bd4-6e2d2c2f9e3a",
+		Id:            common.EmojiPluginID,
 		Name:          "i18n:plugin_emoji_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/emoji.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -137,6 +149,19 @@ func (e *EmojiPlugin) GetMetadata() plugin.Metadata {
 		},
 		Commands: []plugin.MetadataCommand{},
 		SettingDefinitions: definition.PluginSettingDefinitions{
+			{
+				Type: definition.PluginSettingDefinitionTypeSelect,
+				Value: &definition.PluginSettingValueSelect{
+					Key:          primaryActionSettingKey,
+					Label:        "i18n:plugin_emoji_primary_action",
+					Tooltip:      "i18n:plugin_emoji_primary_action_tooltip",
+					DefaultValue: primaryActionValuePaste,
+					Options: []definition.PluginSettingValueSelectOption{
+						{Label: "i18n:plugin_emoji_primary_action_copy_to_clipboard", Value: primaryActionValueCopy},
+						{Label: "i18n:plugin_emoji_primary_action_paste_to_active_app", Value: primaryActionValuePaste},
+					},
+				},
+			},
 			{
 				Type: definition.PluginSettingDefinitionTypeCheckBox,
 				Value: &definition.PluginSettingValueCheckBox{
@@ -163,6 +188,15 @@ func (e *EmojiPlugin) GetMetadata() plugin.Metadata {
 		Features: []plugin.MetadataFeature{
 			{
 				Name: plugin.MetadataFeatureAI,
+			},
+			{
+				Name: plugin.MetadataFeatureQueryEnv,
+				Params: map[string]any{
+					"requireActiveWindowName": true,
+					"requireActiveWindowPid":  true,
+					"requireActiveWindowId":   true,
+					"requireActiveWindowIcon": true,
+				},
 			},
 		},
 	}
@@ -224,7 +258,6 @@ func (e *EmojiPlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 	}
 
 	// Add frequently used emojis first (as a group)
-	frequentlyUsedCount := 0
 	for _, usage := range frequentlyUsed {
 		entry := e.findEmoji(usage.Emoji)
 		if entry == nil {
@@ -234,38 +267,52 @@ func (e *EmojiPlugin) Query(ctx context.Context, query plugin.Query) plugin.Quer
 			continue
 		}
 
-		result := e.createEmojiResult(ctx, *entry, true)
+		result := e.createEmojiResult(ctx, query, *entry, true)
 		result.Group = "i18n:plugin_emoji_frequently_used"
 		result.GroupScore = 100
 		results = append(results, result)
-		frequentlyUsedCount++
 	}
 
-	// Add other emojis
-	// If there are frequently used emojis in results, group other emojis under "Emojis"
-	count := 0
 	existingEmojiSet := make(map[string]bool)
 	for _, r := range results {
 		if r.Icon.ImageType == common.WoxImageTypeEmoji {
 			existingEmojiSet[r.Icon.ImageData] = true
 		}
 	}
-	for _, entry := range e.emojis {
-		if frequentlyUsedSet[entry.Emoji] {
-			continue // Already added in frequently used group
-		}
 
-		if e.matchEmoji(entry, search) {
-			result := e.createEmojiResult(ctx, entry, false)
-			result.Group = e.getCategoryName(ctx, entry)
+	if search == "" {
+		// Empty query: sample every category so browsing is not stuck in Smileys.
+		browseItems := selectBrowseEmojis(e.emojis, usageCountMap(e.loadUsages(ctx)), frequentlyUsedSet, func(entry EmojiData) string {
+			return e.getCategoryName(ctx, entry)
+		}, browsePerCategory)
+		for index, item := range browseItems {
+			result := e.createEmojiResult(ctx, query, item.Entry, false)
+			result.Group = item.Category
 			result.GroupScore = 50
+			// The manager sorts by score, so slice order alone cannot preserve the browse ranking.
+			result.Score = int64(len(browseItems) - index)
 			results = append(results, result)
-			existingEmojiSet[entry.Emoji] = true
-			count++
+			existingEmojiSet[item.Entry.Emoji] = true
 		}
+	} else {
+		count := 0
+		for _, entry := range e.emojis {
+			if frequentlyUsedSet[entry.Emoji] {
+				continue
+			}
 
-		if count >= 100 {
-			break
+			if e.matchEmoji(entry, search) {
+				result := e.createEmojiResult(ctx, query, entry, false)
+				result.Group = e.getCategoryName(ctx, entry)
+				result.GroupScore = 50
+				results = append(results, result)
+				existingEmojiSet[entry.Emoji] = true
+				count++
+			}
+
+			if count >= 100 {
+				break
+			}
 		}
 	}
 
@@ -278,7 +325,7 @@ func (e *EmojiPlugin) newEmojiQueryResponse(results []plugin.QueryResult) plugin
 	response := plugin.NewQueryResponse(results)
 	gridLayout := plugin.MetadataFeatureParamsGridLayout{
 		Columns:     10,
-		ItemPadding: 12,
+		ItemPadding: 8,
 		ItemMargin:  6,
 		ShowTitle:   false,
 	}
@@ -301,10 +348,14 @@ func (e *EmojiPlugin) maybeStartAIMatch(ctx context.Context, query plugin.Query,
 	if !ok {
 		return
 	}
+	if network.IsOffline() && !e.isModelAllowedOffline(ctx, model) {
+		return
+	}
 
 	aiGeneratingResult := e.createAIPlaceholderResult()
 	*results = append(*results, aiGeneratingResult)
 
+	ctx = plugin.QuerySessionContext(ctx)
 	util.Go(ctx, "emoji ai match", func() {
 		systemPrompt := "You are an emoji matcher. Return JSON only."
 		userPrompt := fmt.Sprintf("Query: %s\nReturn JSON: {\"emojis\": [\"😀\", \"😄\"]}. Return up to 12 emojis.", search)
@@ -347,7 +398,7 @@ func (e *EmojiPlugin) handleAIMatchResult(ctx context.Context, query plugin.Quer
 		if existingEmojiSet[entry.Emoji] {
 			continue
 		}
-		result := e.createEmojiResult(ctx, entry, false)
+		result := e.createEmojiResult(ctx, query, entry, false)
 		result.Group = "i18n:plugin_emoji_ai_group"
 		result.GroupScore = 90
 		result.Score = 90
@@ -411,7 +462,7 @@ func (e *EmojiPlugin) createAIPlaceholderResult() plugin.QueryResult {
 		Id:         uuid.New().String(),
 		Title:      "i18n:plugin_emoji_ai_matching",
 		SubTitle:   "i18n:plugin_emoji_ai_matching_subtitle",
-		Icon:       common.LoadingIcon,
+		Icon:       icons.Get(icons.StatusLoading),
 		Group:      "i18n:plugin_emoji_ai_group",
 		GroupScore: 90,
 		Score:      90,
@@ -467,53 +518,118 @@ func (e *EmojiPlugin) isAIMatchEnabled(ctx context.Context) bool {
 	return strings.EqualFold(strings.TrimSpace(e.api.GetSetting(ctx, "aiMatchEnabled")), "true")
 }
 
-func (e *EmojiPlugin) createEmojiResult(ctx context.Context, entry EmojiData, isFrequentlyUsed bool) plugin.QueryResult {
+// isModelAllowedOffline checks whether the configured provider resolves to a loopback host offline.
+func (e *EmojiPlugin) isModelAllowedOffline(ctx context.Context, model common.Model) bool {
+	woxSetting := setting.GetSettingManager().GetWoxSetting(ctx)
+	if woxSetting == nil {
+		return false
+	}
+	for _, providerSetting := range woxSetting.AIProviders.Get() {
+		if providerSetting.Name == model.Provider && providerSetting.Alias == model.ProviderAlias {
+			return ai.IsProviderAllowedOffline(ctx, providerSetting)
+		}
+	}
+	return false
+}
+
+func (e *EmojiPlugin) createEmojiResult(ctx context.Context, query plugin.Query, entry EmojiData, isFrequentlyUsed bool) plugin.QueryResult {
 	emoji := entry.Emoji
 	title := e.getDisplayName(ctx, entry)
 	subTitle := e.getSecondaryName(title, entry)
 
-	result := plugin.QueryResult{
-		Title:    title,
-		SubTitle: subTitle,
-		Icon:     common.NewWoxImageEmoji(emoji),
-		Actions: []plugin.QueryResultAction{
-			{
-				Name:      "i18n:plugin_emoji_copy",
-				Icon:      common.CopyIcon,
-				IsDefault: true,
-				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-					clipboard.WriteText(emoji)
-					e.recordUsage(ctx, emoji)
-				},
-			},
-			{
-				Name:   "i18n:plugin_emoji_copy_large",
-				Icon:   common.NewWoxImageEmoji("🖼️"),
-				Hotkey: util.PrimaryHotkey("enter"),
-				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
-					img, err := emojiimage.Render(emoji, 200)
-					if err != nil {
-						e.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to build emoji image: %v", err))
-						e.api.Notify(ctx, fmt.Sprintf("Failed to build emoji image: %v", err))
-						return
-					}
+	return plugin.QueryResult{
+		Title:       title,
+		SubTitle:    subTitle,
+		Icon:        common.NewWoxImageEmoji(emoji),
+		IdentityKey: emoji,
+		Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadText, Text: emoji}},
+		Actions:     e.buildEmojiActions(ctx, query, emoji, isFrequentlyUsed),
+		Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"emoji": emoji}},
+	}
+}
 
-					if err := clipboard.Write(&clipboard.ImageData{Image: img}); err != nil {
-						e.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to copy emoji image: %v", err))
-						return
-					}
+// RestoreQueryResult rebuilds an emoji result from the stored character.
+func (e *EmojiPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	emoji := strings.TrimSpace(request.Data["emoji"])
+	if emoji == "" {
+		emoji = strings.TrimSpace(request.IdentityKey)
+	}
+	if emoji == "" {
+		return nil, fmt.Errorf("empty emoji in restore data")
+	}
+	if !e.ensureEmojisLoaded(ctx) {
+		return nil, fmt.Errorf("emoji catalog is not available")
+	}
+	entry := e.findEmoji(emoji)
+	if entry == nil {
+		return nil, fmt.Errorf("emoji no longer exists: %s", emoji)
+	}
+	result := e.createEmojiResult(ctx, plugin.Query{}, *entry, false)
+	return &result, nil
+}
 
-					e.recordUsage(ctx, emoji)
-				},
+// buildEmojiActions wires copy/paste defaults from the primary action setting.
+func (e *EmojiPlugin) buildEmojiActions(ctx context.Context, query plugin.Query, emoji string, isFrequentlyUsed bool) []plugin.QueryResultAction {
+	primaryActionCode := e.primaryActionCode(ctx)
+	copyIsDefault := primaryActionCode == primaryActionValueCopy
+	alternateHotkey := util.PrimaryHotkey("enter")
+	actions := []plugin.QueryResultAction{
+		{
+			Name:      "i18n:plugin_emoji_copy",
+			Icon:      icons.Get(icons.ActionCopy),
+			IsDefault: copyIsDefault,
+			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+				if err := clipboard.WriteText(emoji); err != nil {
+					util.GetLogger().Error(ctx, fmt.Sprintf("Failed to copy emoji: %v", err))
+					return
+				}
+				e.recordUsage(ctx, emoji)
 			},
 		},
 	}
 
-	existingDescriptions := strings.Join(e.customDescriptions[emoji], ", ")
+	pasteAction, pasteErr := system.GetPasteToActiveWindowAction(ctx, e.api, query.Env, func(actionCtx context.Context) error {
+		if err := clipboard.WriteText(emoji); err != nil {
+			return fmt.Errorf("failed to copy emoji before paste: %w", err)
+		}
+		e.recordUsage(actionCtx, emoji)
+		return nil
+	})
+	if pasteErr == nil {
+		// The helper always marks paste as default; honor the plugin setting instead.
+		pasteAction.IsDefault = !copyIsDefault
+		if copyIsDefault {
+			pasteAction.Hotkey = alternateHotkey
+		} else {
+			actions[0].Hotkey = alternateHotkey
+		}
+		actions = append(actions, pasteAction)
+	}
 
-	result.Actions = append(result.Actions, plugin.QueryResultAction{
+	actions = append(actions, plugin.QueryResultAction{
+		Name: "i18n:plugin_emoji_copy_large",
+		Icon: icons.Get(icons.ActionCopyImage),
+		Action: func(ctx context.Context, actionContext plugin.ActionContext) {
+			img, err := emojiimage.Render(emoji, 200)
+			if err != nil {
+				e.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to build emoji image: %v", err))
+				e.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf("Failed to build emoji image: %v", err)})
+				return
+			}
+
+			if err := clipboard.Write(&clipboard.ImageData{Image: img}); err != nil {
+				e.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to copy emoji image: %v", err))
+				return
+			}
+
+			e.recordUsage(ctx, emoji)
+		},
+	})
+
+	existingDescriptions := strings.Join(e.customDescriptions[emoji], ", ")
+	actions = append(actions, plugin.QueryResultAction{
 		Name:                   "i18n:plugin_emoji_add_keyword",
-		Icon:                   common.AirdropIcon,
+		Icon:                   icons.Get(icons.ActionEdit),
 		Type:                   plugin.QueryResultActionTypeForm,
 		PreventHideAfterAction: true,
 		Form: definition.PluginSettingDefinitions{
@@ -548,9 +664,9 @@ func (e *EmojiPlugin) createEmojiResult(ctx context.Context, entry EmojiData, is
 	})
 
 	if isFrequentlyUsed {
-		result.Actions = append(result.Actions, plugin.QueryResultAction{
+		actions = append(actions, plugin.QueryResultAction{
 			Name:                   "i18n:plugin_emoji_remove_frequently_used",
-			Icon:                   common.TrashIcon,
+			Icon:                   icons.Get(icons.ActionRemove),
 			PreventHideAfterAction: true,
 			Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 				e.removeUsage(ctx, emoji)
@@ -559,7 +675,16 @@ func (e *EmojiPlugin) createEmojiResult(ctx context.Context, entry EmojiData, is
 		})
 	}
 
-	return result
+	return actions
+}
+
+// primaryActionCode returns the configured Enter action, defaulting to paste.
+func (e *EmojiPlugin) primaryActionCode(ctx context.Context) string {
+	code := strings.TrimSpace(e.api.GetSetting(ctx, primaryActionSettingKey))
+	if code == "" {
+		return primaryActionValuePaste
+	}
+	return code
 }
 
 func (e *EmojiPlugin) findEmoji(emoji string) *EmojiData {
@@ -571,7 +696,8 @@ func (e *EmojiPlugin) findEmoji(emoji string) *EmojiData {
 	return nil
 }
 
-func (e *EmojiPlugin) getFrequentlyUsed(ctx context.Context) []emojiUsage {
+// loadUsages returns the full persisted usage list without the display cap.
+func (e *EmojiPlugin) loadUsages(ctx context.Context) []emojiUsage {
 	data := e.api.GetSetting(ctx, "frequentlyUsed")
 	if data == "" {
 		return nil
@@ -582,22 +708,25 @@ func (e *EmojiPlugin) getFrequentlyUsed(ctx context.Context) []emojiUsage {
 		e.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("Failed to parse frequently used data: %v", err))
 		return nil
 	}
+	return usages
+}
 
-	// Sort by use count descending
+func (e *EmojiPlugin) getFrequentlyUsed(ctx context.Context) []emojiUsage {
+	usages := e.loadUsages(ctx)
 	sort.Slice(usages, func(i, j int) bool {
 		return usages[i].UseCount > usages[j].UseCount
 	})
 
 	// Limit to top 16 (2 rows in grid)
-	if len(usages) > 16 {
-		usages = usages[:16]
+	if len(usages) > frequentlyUsedLimit {
+		usages = usages[:frequentlyUsedLimit]
 	}
 
 	return usages
 }
 
 func (e *EmojiPlugin) recordUsage(ctx context.Context, emoji string) {
-	usages := e.getFrequentlyUsed(ctx)
+	usages := e.loadUsages(ctx)
 	if usages == nil {
 		usages = []emojiUsage{}
 	}
@@ -619,8 +748,8 @@ func (e *EmojiPlugin) recordUsage(ctx context.Context, emoji string) {
 	sort.Slice(usages, func(i, j int) bool {
 		return usages[i].UseCount > usages[j].UseCount
 	})
-	if len(usages) > 50 {
-		usages = usages[:50]
+	if len(usages) > frequentlyUsedStoreCap {
+		usages = usages[:frequentlyUsedStoreCap]
 	}
 
 	data, err := json.Marshal(usages)
@@ -632,7 +761,7 @@ func (e *EmojiPlugin) recordUsage(ctx context.Context, emoji string) {
 }
 
 func (e *EmojiPlugin) removeUsage(ctx context.Context, emoji string) {
-	usages := e.getFrequentlyUsed(ctx)
+	usages := e.loadUsages(ctx)
 	if len(usages) == 0 {
 		return
 	}
@@ -772,7 +901,7 @@ func pickLangValue(i18n map[string]string, fallback string) string {
 }
 
 func (e *EmojiPlugin) getDisplayName(ctx context.Context, entry EmojiData) string {
-	langCode := setting.GetSettingManager().GetWoxSetting(ctx).LangCode.Get()
+	langCode := i18n.GetI18nManager().GetCurrentLangCode()
 	preferred := e.getPreferredLangKeys(string(langCode))
 
 	for _, key := range preferred {
@@ -793,7 +922,7 @@ func (e *EmojiPlugin) getDisplayName(ctx context.Context, entry EmojiData) strin
 }
 
 func (e *EmojiPlugin) getCategoryName(ctx context.Context, entry EmojiData) string {
-	langCode := setting.GetSettingManager().GetWoxSetting(ctx).LangCode.Get()
+	langCode := i18n.GetI18nManager().GetCurrentLangCode()
 	preferred := e.getPreferredLangKeys(string(langCode))
 
 	for _, key := range preferred {

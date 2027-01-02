@@ -1,15 +1,20 @@
 package screenshot
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	"image/draw"
-	"image/jpeg"
+	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"wox/common"
+	"wox/common/icons"
 
 	woxui "wox/ui/runtime"
 	woxwidget "wox/ui/widget"
@@ -22,15 +27,74 @@ func (*screenshotTestSurface) MeasureText(text string, style TextStyle) (woxui.T
 	return woxui.TextMetrics{Size: Size{Width: float32(len([]rune(text))) * style.Size / 2, Height: style.Size + 6}}, nil
 }
 
+// TestScreenshotSizeLabelLock keeps the glyph and dimensions centered together at each display scale.
+func TestScreenshotSizeLabelLock(t *testing.T) {
+	surface := &screenshotTestSurface{}
+	for _, scale := range []float32{1, 1.25, 1.5, 2.5} {
+		label := "1725 x 1424"
+		frame := Size{Width: 1600, Height: 1000}
+		selection := Rect{X: 1500, Y: 300, Width: 100, Height: 100}
+		unlocked := screenshotEditorSizeLabelRect(surface, label, selection, Rect{}, frame, scale, false)
+		chip := screenshotEditorSizeLabelRect(surface, label, selection, Rect{}, frame, scale, true)
+		if chip.Width != unlocked.Width+20*scale || chip.X+chip.Width > frame.Width {
+			t.Fatalf("scale %v: locked chip does not fit: %+v", scale, chip)
+		}
+		actual := &DisplayList{}
+		drawScreenshotEditorSizeLabel(actual, surface, label, selection, Rect{}, frame, scale, true)
+		style := TextStyle{Size: 14 * scale, Weight: FontWeightSemibold}
+		metrics, _ := surface.MeasureText(label, style)
+		start := chip.X + (chip.Width-20*scale-metrics.Size.Width)/2
+		expected := &DisplayList{}
+		expected.FillRoundedRect(chip, 10*scale, Color{R: 23, G: 23, B: 23, A: 255})
+		drawScreenshotEditorToolbarIconSized(expected, icons.ControlLink, Rect{X: start, Y: chip.Y + (chip.Height-14*scale)/2, Width: 14 * scale, Height: 14 * scale}, Color{R: 255, G: 255, B: 255, A: 255}, scale, 14)
+		expected.DrawText(label, Rect{X: start + 20*scale, Y: chip.Y + (chip.Height-metrics.Size.Height)/2, Width: metrics.Size.Width, Height: metrics.Size.Height}, style, Color{R: 255, G: 255, B: 255, A: 255})
+		if err := actual.Compare(expected); err != nil {
+			t.Fatalf("scale %v: locked size label: %v", scale, err)
+		}
+	}
+}
+
+// TestScreenshotSizeLabelLockHitArea follows the applied lock and makes the added icon area clickable.
+func TestScreenshotSizeLabelLockHitArea(t *testing.T) {
+	state := &screenshotEditorOverlayState{
+		image: testScreenshotImage(t, 1200, 800), frameSize: Size{Width: 1200, Height: 800},
+		selection: Rect{X: 200, Y: 200, Width: 300, Height: 200}, hasSelection: true,
+	}
+	frame := FrameInfo{Size: state.frameSize}
+	state.draw(&DisplayList{}, frame)
+	unlocked := state.sizeLabelRect
+	state.openSizeDialog()
+	dialog := state.activeSizeDialog()
+	dialog.setRatioLocked(true)
+	dialog.apply()
+	state.draw(&DisplayList{}, frame)
+	locked := state.sizeLabelRect
+	if locked.Width <= unlocked.Width || locked.X != unlocked.X {
+		t.Fatalf("locked hit area = %+v, unlocked = %+v", locked, unlocked)
+	}
+	point := Point{X: locked.X + locked.Width - 1, Y: locked.Y + locked.Height/2}
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: point})
+	if state.activeSizeDialog() == nil {
+		t.Fatal("added chip area did not open the size dialog")
+	}
+}
+
+// screenshotTooltipTestSurface models glyphs wider and taller than the editor's character estimates.
+type screenshotTooltipTestSurface struct{ *Window }
+
+func (*screenshotTooltipTestSurface) MeasureText(text string, style TextStyle) (woxui.TextMetrics, error) {
+	return woxui.TextMetrics{Size: Size{Width: float32(len([]rune(text))) * style.Size * 1.1, Height: style.Size * 1.7}}, nil
+}
+
 // TestScreenshotSizeLabelCentersOpaqueChrome covers the stateless widget path at fractional DPI scales.
 func TestScreenshotSizeLabelCentersOpaqueChrome(t *testing.T) {
 	surface := &screenshotTestSurface{}
 	for _, scale := range []float32{1, 1.25, 1.5, 2.5} {
 		label := "1814 x 1280"
 		selection, frame := Rect{X: 200, Y: 300, Width: 400, Height: 200}, Size{Width: 1600, Height: 1000}
-		chip := screenshotEditorSizeLabelRect(label, selection, Rect{}, frame, scale)
+		chip := screenshotEditorSizeLabelRect(surface, label, selection, Rect{}, frame, scale, false)
 		actual := &DisplayList{}
-		drawScreenshotEditorSizeLabel(actual, surface, label, selection, Rect{}, frame, scale)
+		drawScreenshotEditorSizeLabel(actual, surface, label, selection, Rect{}, frame, scale, false)
 		style := TextStyle{Size: 14 * scale, Weight: FontWeightSemibold}
 		metrics, _ := surface.MeasureText(label, style)
 		expected := &DisplayList{}
@@ -212,6 +276,162 @@ func TestScreenshotSizeDialogKeyboardAndLayout(t *testing.T) {
 	}
 }
 
+// TestScreenshotSizeDialogTabSelectsDimensions exercises forward and reverse traversal without changing pointer editing.
+func TestScreenshotSizeDialogTabSelectsDimensions(t *testing.T) {
+	state := &screenshotEditorOverlayState{
+		image: testScreenshotImage(t, 1200, 800), frameSize: Size{Width: 1200, Height: 800},
+		selection: Rect{X: 200, Y: 200, Width: 300, Height: 200}, hasSelection: true,
+	}
+	state.openSizeDialog()
+	dialog := state.activeSizeDialog()
+	dialog.host = woxwidget.NewHost(dialog.build)
+	dialog.host.AttachServices(&screenshotTestSurface{})
+	defer dialog.host.Dispose()
+	draw := func() { dialog.host.Frame(&DisplayList{}, FrameInfo{Size: dialog.size()}) }
+	draw()
+	draw()
+	if !dialog.host.HasFocus("screenshot.size.width") || dialog.width.State().Selection.Collapsed() {
+		t.Fatal("initial width must be focused and selected")
+	}
+	dialog.key(KeyEvent{Key: woxui.KeyTab, Down: true})
+	if !dialog.host.HasFocus("screenshot.size.swap") {
+		t.Fatal("Tab must retain the existing focus order")
+	}
+	dialog.key(KeyEvent{Key: woxui.KeyTab, Down: true})
+	if !dialog.host.HasFocus("screenshot.size.height") || dialog.height.State().Selection.Start() != 0 || dialog.height.State().Selection.End() != len([]rune(dialog.height.Text())) {
+		t.Fatal("Tab to height must select the complete value")
+	}
+	dialog.host.TextInput(TextInputEvent{Kind: TextInputCommit, Text: "151"})
+	if dialog.height.Text() != "151" {
+		t.Fatalf("typing after Tab should replace the height: %q", dialog.height.Text())
+	}
+	dialog.key(KeyEvent{Key: woxui.KeyTab, Modifiers: KeyModifierShift, Down: true})
+	dialog.key(KeyEvent{Key: woxui.KeyTab, Modifiers: KeyModifierShift, Down: true})
+	if !dialog.host.HasFocus("screenshot.size.width") || dialog.width.State().Selection.Start() != 0 || dialog.width.State().Selection.End() != len([]rune(dialog.width.Text())) {
+		t.Fatal("Shift+Tab to width must select the complete value")
+	}
+	draw()
+	var heightBounds Rect
+	for _, node := range dialog.host.Snapshot().Tree.Nodes {
+		if node.AutomationID == "screenshot.size.height" {
+			heightBounds = node.Bounds
+		}
+	}
+	point := Point{X: heightBounds.X + heightBounds.Width/2, Y: heightBounds.Y + heightBounds.Height/2}
+	dialog.host.Pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: point})
+	dialog.host.Pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: point})
+	if !dialog.host.HasFocus("screenshot.size.height") || !dialog.height.State().Selection.Collapsed() {
+		t.Fatal("pointer focus must place a caret instead of selecting the whole value")
+	}
+}
+
+// TestScreenshotSizeRatioPresetLayout checks translated labels and preset controls at each interface density.
+func TestScreenshotSizeRatioPresetLayout(t *testing.T) {
+	surface := &screenshotTestSurface{}
+	for _, density := range []float32{0.9, 1, 1.1} {
+		for _, label := range []string{"Aspect ratio presets", "常用宽高比", "アスペクト比のプリセット", "종횡비 프리셋", "Proporções predefinidas", "Готовые пропорции"} {
+			state := &screenshotEditorOverlayState{
+				image: testScreenshotImage(t, 1000, 800), frameSize: Size{Width: 1000, Height: 800},
+				selection: Rect{X: 100, Y: 100, Width: 300, Height: 200}, hasSelection: true,
+				sizeDialogOptions: ScreenshotOptions{SizeLabels: ScreenshotSizeLabels{RatioPresets: label}},
+			}
+			state.sizeDialogOptions.Theme.DensityScale = density
+			state.openSizeDialog()
+			dialog := state.activeSizeDialog()
+			dialog.host = woxwidget.NewHost(dialog.build)
+			dialog.host.AttachServices(surface)
+			dialog.host.Frame(&DisplayList{}, FrameInfo{Size: dialog.size()})
+			count := 0
+			for _, node := range dialog.host.Snapshot().Tree.Nodes {
+				if strings.HasPrefix(node.AutomationID, "screenshot.size.ratio.") {
+					count++
+					if node.Bounds.X < 20 || node.Bounds.X+node.Bounds.Width > dialog.size().Width-20 {
+						t.Fatalf("density=%v label=%q: preset outside content: %+v", density, label, node.Bounds)
+					}
+					metrics, _ := surface.MeasureText(node.Label, TextStyle{Size: 11 * density})
+					if metrics.Size.Width > node.Bounds.Width {
+						t.Fatalf("density=%v: preset %q clipped", density, node.Label)
+					}
+				}
+			}
+			if count != len(screenshotSizeRatioPresets) {
+				t.Fatalf("density=%v label=%q: got %d presets", density, label, count)
+			}
+			dialog.host.Dispose()
+		}
+	}
+}
+
+// TestScreenshotSizeRatioPresets covers selection, bounds, cancel, and the applied drag ratio.
+func TestScreenshotSizeRatioPresets(t *testing.T) {
+	state := &screenshotEditorOverlayState{
+		image: testScreenshotImage(t, 1200, 800), frameSize: Size{Width: 1200, Height: 800},
+		selection: Rect{X: 800, Y: 600, Width: 300, Height: 100}, hasSelection: true,
+		sizeDialogOptions: ScreenshotOptions{SizeLabels: ScreenshotSizeLabels{RatioPresets: "Aspect ratio presets"}},
+	}
+	state.openSizeDialog()
+	dialog := state.activeSizeDialog()
+	dialog.host = woxwidget.NewHost(dialog.build)
+	dialog.host.AttachServices(&screenshotTestSurface{})
+	defer dialog.host.Dispose()
+	draw := func() { dialog.host.Frame(&DisplayList{}, FrameInfo{Size: dialog.size()}) }
+	draw()
+	draw()
+	for _, preset := range screenshotSizeRatioPresets {
+		var bounds Rect
+		for _, node := range dialog.host.Snapshot().Tree.Nodes {
+			if node.AutomationID == "screenshot.size.ratio."+preset.label {
+				bounds = node.Bounds
+			}
+		}
+		if bounds.Width != 40 || bounds.X+bounds.Width > dialog.size().Width {
+			t.Fatalf("preset %s outside dialog: %+v", preset.label, bounds)
+		}
+		point := Point{X: bounds.X + bounds.Width/2, Y: bounds.Y + bounds.Height/2}
+		dialog.host.Pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: point})
+		dialog.host.Pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: point})
+		draw()
+		width, _ := strconv.Atoi(dialog.width.Text())
+		height, _ := strconv.Atoi(dialog.height.Text())
+		if !dialog.lockRatio || dialog.aspectRatio != preset.ratio || width < 1 || width > dialog.maxWidth || height < 1 || height > dialog.maxHeight || math.Abs(float64(height)-float64(width)/preset.ratio) > 1 {
+			t.Fatalf("preset %s produced %dx%d, ratio %v", preset.label, width, height, dialog.aspectRatio)
+		}
+		selected := false
+		for _, node := range dialog.host.Snapshot().Tree.Nodes {
+			if node.AutomationID == "screenshot.size.ratio."+preset.label {
+				selected = node.Selected
+			}
+		}
+		if !selected {
+			t.Fatalf("preset %s is not selected", preset.label)
+		}
+	}
+	if !dialog.host.FocusAutomationID("screenshot.size.ratio.16:9") || !dialog.key(KeyEvent{Key: woxui.KeySpace, Down: true}) || dialog.aspectRatio != 16.0/9 {
+		t.Fatal("keyboard activation did not select the preset")
+	}
+	dialog.width.SetText("0", false)
+	dialog.selectRatioPreset(1)
+	if !dialog.invalid || dialog.aspectRatio != 16.0/9 {
+		t.Fatal("an invalid width must not replace the selected preset")
+	}
+	original := state.selection
+	state.closeSizeDialog(false)
+	if state.selection != original || state.selectionAspectRatio != 0 {
+		t.Fatal("cancel applied the preset")
+	}
+	state.openSizeDialog()
+	dialog = state.activeSizeDialog()
+	dialog.selectRatioPreset(16.0 / 9)
+	dialog.apply()
+	if state.selectionAspectRatio != 16.0/9 {
+		t.Fatal("applied preset did not lock the selected ratio")
+	}
+	pixels, err := state.selectionPixelBoundsLocked()
+	if err != nil || pixels.Dx() != 300 || pixels.Dy() != 169 {
+		t.Fatalf("applied 16:9 crop = %v, err=%v", pixels, err)
+	}
+}
+
 // TestScreenshotSizeDialogRatioAndSwap routes pointer and text events through the actual form controls.
 func TestScreenshotSizeDialogRatioAndSwap(t *testing.T) {
 	state := &screenshotEditorOverlayState{
@@ -229,11 +449,13 @@ func TestScreenshotSizeDialogRatioAndSwap(t *testing.T) {
 		t.Helper()
 		frame.Size = dialog.size()
 		dialog.draw(&DisplayList{}, frame)
-		var lock, apply, errorBounds Rect
+		var lock, ratios, apply, errorBounds Rect
 		for _, node := range dialog.host.Snapshot().Tree.Nodes {
 			switch node.AutomationID {
 			case "screenshot.size.lock-row":
 				lock = node.Bounds
+			case "screenshot.size.ratios":
+				ratios = node.Bounds
 			case "screenshot.size.apply":
 				apply = node.Bounds
 			case "screenshot.size.error":
@@ -243,10 +465,13 @@ func TestScreenshotSizeDialogRatioAndSwap(t *testing.T) {
 		if bottom := frame.Size.Height - apply.Y - apply.Height; bottom != 20 {
 			t.Fatalf("footer bottom padding = %v, want 20", bottom)
 		}
-		previous := lock
+		if ratios.Y-lock.Y-lock.Height != 12 {
+			t.Fatalf("presets must follow lock row: lock=%+v ratios=%+v", lock, ratios)
+		}
+		previous := ratios
 		if dialog.invalid {
-			if errorBounds.Height != 36 || errorBounds.Y-lock.Y-lock.Height != 12 {
-				t.Fatalf("validation must fit between checkbox and actions: lock=%+v error=%+v", lock, errorBounds)
+			if errorBounds.Height != 36 || errorBounds.Y-ratios.Y-ratios.Height != 12 {
+				t.Fatalf("validation must fit between presets and actions: ratios=%+v error=%+v", ratios, errorBounds)
 			}
 			previous = errorBounds
 		} else if errorBounds != (Rect{}) {
@@ -291,28 +516,33 @@ func TestScreenshotSizeDialogRatioAndSwap(t *testing.T) {
 			t.Fatalf("draft = %s x %s, want %s x %s", dialog.width.Text(), dialog.height.Text(), width, height)
 		}
 	}
-	typeValue("width", "450")
-	typeValue("height", "100")
+	typeValue("width", "0")
 	click("lock-row")
-	assertSize("450", "300")
-	if !dialog.lockRatio || dialog.aspectRatio != 1.5 {
-		t.Fatal("lock must use the selected region's 3:2 ratio")
+	if dialog.lockRatio || !dialog.invalid {
+		t.Fatal("invalid draft must not produce a locked ratio")
+	}
+	typeValue("width", "450")
+	typeValue("height", "150")
+	click("lock-row")
+	assertSize("450", "150")
+	if !dialog.lockRatio || dialog.aspectRatio != 3 {
+		t.Fatal("lock must use the entered 3:1 ratio")
 	}
 	typeValue("width", "501")
-	assertSize("501", "334")
-	typeValue("height", "333")
-	assertSize("500", "333")
+	assertSize("501", "167")
+	typeValue("height", "100")
+	assertSize("300", "100")
 	click("swap")
-	assertSize("333", "500")
+	assertSize("100", "300")
 	typeValue("width", "200")
-	assertSize("200", "300")
+	assertSize("200", "600")
 	click("lock")
 	typeValue("width", "250")
-	assertSize("250", "300")
+	assertSize("250", "600")
 	click("lock")
-	assertSize("250", "167")
-	if dialog.aspectRatio != 1.5 {
-		t.Fatal("relocking must return to the actual selection ratio")
+	assertSize("250", "600")
+	if dialog.aspectRatio != 250.0/600 {
+		t.Fatal("relocking must use the current draft ratio")
 	}
 	original := state.selection
 	typeValue("width", "1001")
@@ -331,8 +561,8 @@ func TestScreenshotSizeDialogRatioAndSwap(t *testing.T) {
 	}
 }
 
-func TestWriteScreenshotImageUsesJPEGForJPG(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "capture.jpg")
+func TestWriteScreenshotImagePreservesOpaquePixelsInPNG(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture.png")
 	source := image.NewRGBA(image.Rect(0, 0, 32, 24))
 	draw.Draw(source, source.Bounds(), &image.Uniform{C: color.RGBA{R: 40, G: 80, B: 120, A: 255}}, image.Point{}, draw.Src)
 	if err := writeScreenshotImage(path, source); err != nil {
@@ -344,12 +574,15 @@ func TestWriteScreenshotImageUsesJPEGForJPG(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	decoded, err := jpeg.Decode(file)
+	decoded, err := png.Decode(file)
 	if err != nil {
-		t.Fatalf("decode screenshot JPEG: %v", err)
+		t.Fatalf("decode screenshot PNG: %v", err)
 	}
 	if decoded.Bounds().Size() != source.Bounds().Size() {
-		t.Fatalf("JPEG size = %v, want %v", decoded.Bounds().Size(), source.Bounds().Size())
+		t.Fatalf("PNG size = %v, want %v", decoded.Bounds().Size(), source.Bounds().Size())
+	}
+	if color.RGBAModel.Convert(decoded.At(0, 0)) != source.RGBAAt(0, 0) {
+		t.Fatal("opaque screenshot lost color precision")
 	}
 }
 
@@ -656,8 +889,8 @@ func TestScreenshotEditorToolbarUsesCompactCreationTools(t *testing.T) {
 	}
 	state.draw(&DisplayList{}, FrameInfo{Size: Size{Width: 1200, Height: 700}})
 
-	if state.toolbarRect.Width != 686 || state.toolbarRect.Height != 60 {
-		t.Fatalf("toolbar bounds = %+v, want 686x60", state.toolbarRect)
+	if state.toolbarRect.Width != 756 || state.toolbarRect.Height != 48 {
+		t.Fatalf("toolbar bounds = %+v, want 756x48", state.toolbarRect)
 	}
 	if state.toolbarRect.X != state.selection.X+state.selection.Width-state.toolbarRect.Width {
 		t.Fatalf("toolbar left = %v, want right-aligned to selection", state.toolbarRect.X)
@@ -674,9 +907,16 @@ func TestScreenshotEditorToolbarUsesCompactCreationTools(t *testing.T) {
 	if state.toolRects[screenshotEditorToolRect].Width != 40 || state.toolRects[screenshotEditorToolMosaic].Width != 40 {
 		t.Fatalf("creation tool bounds = rect %+v mosaic %+v", state.toolRects[screenshotEditorToolRect], state.toolRects[screenshotEditorToolMosaic])
 	}
-	for tool := screenshotEditorToolRect + 1; tool < screenshotEditorToolCount; tool++ {
-		if gap := state.toolRects[tool].X - state.toolRects[tool-1].X; gap != 48 {
-			t.Fatalf("tool %d slot gap = %v, want 48", tool, gap)
+	buttons := append([]Rect(nil), state.toolRects[1:]...)
+	buttons = append(buttons, state.undoRect, state.scrollRect, state.cursorRect, state.backgroundRect,
+		state.pinRect, state.cancelRect, state.saveRect, state.confirmRect)
+	for index := 1; index < len(buttons); index++ {
+		want := float32(40)
+		if buttons[index] == state.scrollRect || buttons[index] == state.cancelRect {
+			want += 12
+		}
+		if step := buttons[index].X - buttons[index-1].X; step != want {
+			t.Fatalf("toolbar button %d step = %v, want %v", index, step, want)
 		}
 	}
 	rectTool := state.toolRects[screenshotEditorToolRect]
@@ -702,12 +942,98 @@ func TestScreenshotEditorToolbarUsesCompactCreationTools(t *testing.T) {
 	}
 }
 
+func TestScreenshotEditorToolbarGripDragsTheBar(t *testing.T) {
+	state := &screenshotEditorOverlayState{
+		image:        testScreenshotImage(t, 1, 1),
+		selection:    Rect{X: 100, Y: 100, Width: 900, Height: 400},
+		hasSelection: true,
+		result:       make(chan screenshotEditorOverlayOutcome, 1),
+	}
+	frame := FrameInfo{Size: Size{Width: 1200, Height: 700}}
+	state.draw(&DisplayList{}, frame)
+	origin := state.toolbarRect
+	firstTool := state.toolRects[screenshotEditorToolRect]
+	grip := state.toolbarGripRect
+	if grip.Width != 28 || grip.Height != 48 || grip.X != origin.X || grip.X+grip.Width > firstTool.X {
+		t.Fatalf("grip = %+v, toolbar = %+v, first tool = %+v", grip, origin, firstTool)
+	}
+	gripIcon := screenshotEditorToolbarIconRect(grip, 16, 1)
+	toolIcon := screenshotEditorToolbarIconRect(firstTool, 24, 1)
+	if gripIcon.Y+gripIcon.Height/2 != toolIcon.Y+toolIcon.Height/2 {
+		t.Fatalf("grip icon %+v is not on the tool icon center line %+v", gripIcon, toolIcon)
+	}
+	press := Point{X: grip.X + 4, Y: grip.Y + 8}
+	state.pointer(PointerEvent{Kind: PointerMove, Position: press})
+	if state.pointerCursor != PointerCursorMove || state.activeTool != screenshotEditorToolSelect {
+		t.Fatalf("grip hover cursor = %v tool = %d", state.pointerCursor, state.activeTool)
+	}
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: press})
+	if state.activeTool != screenshotEditorToolSelect || !state.toolbarDragging {
+		t.Fatalf("grip press activated tool %d or failed to drag", state.activeTool)
+	}
+	release := Point{X: press.X - 80, Y: press.Y - 40}
+	state.pointer(PointerEvent{Kind: PointerMove, Button: PointerButtonPrimary, Position: release})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: release})
+	if state.toolbarDragging || !state.toolbarMoved {
+		t.Fatalf("drag state dragging=%t moved=%t", state.toolbarDragging, state.toolbarMoved)
+	}
+	state.draw(&DisplayList{}, frame)
+	if state.toolbarRect.X != origin.X-80 || state.toolbarRect.Y != origin.Y-40 {
+		t.Fatalf("toolbar = %+v, want moved from %+v by (-80,-40)", state.toolbarRect, origin)
+	}
+	if state.toolRects[screenshotEditorToolRect].X != firstTool.X-80 || state.toolbarGripRect.X != grip.X-80 {
+		t.Fatalf("grip/tool did not follow the toolbar: grip %+v tool %+v", state.toolbarGripRect, state.toolRects[screenshotEditorToolRect])
+	}
+	state.draw(&DisplayList{}, frame)
+	if state.toolbarRect.X != origin.X-80 || state.toolbarRect.Y != origin.Y-40 {
+		t.Fatalf("toolbar snapped back to %+v", state.toolbarRect)
+	}
+}
+
+func TestScreenshotEditorToolbarShowsExtraActionsBetweenRecordAndCancel(t *testing.T) {
+	action := common.ScreenshotExtraAction{ID: "ai", Icon: icons.ScreenshotAIChat, Tooltip: "Send to AI Chat"}
+	state := newScreenshotEditorOverlayState(ScreenshotOptions{
+		AllowVideoRecording: true,
+		ExtraActions:        []common.ScreenshotExtraAction{action},
+	}, testScreenshotImage(t, 10, 10), screenshotEditorPlatform{})
+	state.selection = Rect{X: 100, Y: 100, Width: 900, Height: 400}
+	state.hasSelection = true
+	state.draw(&DisplayList{}, FrameInfo{Size: Size{Width: 1200, Height: 700}})
+	if state.toolbarRect.Width != 836 || len(state.extraActionRects) != 1 || state.extraActionRects[0].Width != 40 {
+		t.Fatalf("toolbar=%+v extra=%+v", state.toolbarRect, state.extraActionRects)
+	}
+	if state.extraActionRects[0].X-state.recordRect.X != 40 || state.cancelRect.X-state.extraActionRects[0].X != 52 {
+		t.Fatalf("extra=%+v should follow record=%+v with a group gap before cancel=%+v", state.extraActionRects[0], state.recordRect, state.cancelRect)
+	}
+
+	imageOnly := newScreenshotEditorOverlayState(ScreenshotOptions{ExtraActions: []common.ScreenshotExtraAction{action}}, testScreenshotImage(t, 10, 10), screenshotEditorPlatform{})
+	imageOnly.selection = state.selection
+	imageOnly.hasSelection = true
+	imageOnly.draw(&DisplayList{}, FrameInfo{Size: Size{Width: 1200, Height: 700}})
+	if imageOnly.toolbarRect.Width != 796 || imageOnly.recordRect != (Rect{}) {
+		t.Fatalf("image-only extra toolbar=%+v record=%+v", imageOnly.toolbarRect, imageOnly.recordRect)
+	}
+	if imageOnly.extraActionRects[0].X <= imageOnly.pinRect.X || imageOnly.extraActionRects[0].X >= imageOnly.cancelRect.X {
+		t.Fatalf("image-only extra=%+v should sit between pin=%+v and cancel=%+v", imageOnly.extraActionRects[0], imageOnly.pinRect, imageOnly.cancelRect)
+	}
+
+	state.pointer(PointerEvent{Kind: PointerMove, Position: Point{X: state.extraActionRects[0].X + 20, Y: state.extraActionRects[0].Y + 20}})
+	if state.hoveredExtraIndex != 0 {
+		t.Fatalf("hovered extra = %d, want 0", state.hoveredExtraIndex)
+	}
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: state.extraActionRects[0].X + 20, Y: state.extraActionRects[0].Y + 20}})
+	outcome := <-state.result
+	if outcome.extraActionID != "ai" || outcome.cancelled || outcome.pinned {
+		t.Fatalf("extra outcome = %+v", outcome)
+	}
+}
+
 func TestScreenshotEditorToolbarShowsRecordingOnlyWhenAllowed(t *testing.T) {
 	state := newScreenshotEditorOverlayState(ScreenshotOptions{AllowVideoRecording: true}, testScreenshotImage(t, 10, 10), screenshotEditorPlatform{})
 	state.selection = Rect{X: 100, Y: 100, Width: 900, Height: 400}
 	state.hasSelection = true
 	state.draw(&DisplayList{}, FrameInfo{Size: Size{Width: 1200, Height: 700}})
-	if state.toolbarRect.Width != 740 || state.recordRect.Width != 40 {
+	if state.toolbarRect.Width != 796 || state.recordRect.Width != 40 {
 		t.Fatalf("recording toolbar=%+v button=%+v", state.toolbarRect, state.recordRect)
 	}
 
@@ -715,7 +1041,7 @@ func TestScreenshotEditorToolbarShowsRecordingOnlyWhenAllowed(t *testing.T) {
 	imageOnly.selection = state.selection
 	imageOnly.hasSelection = true
 	imageOnly.draw(&DisplayList{}, FrameInfo{Size: Size{Width: 1200, Height: 700}})
-	if imageOnly.toolbarRect.Width != 686 || imageOnly.recordRect != (Rect{}) {
+	if imageOnly.toolbarRect.Width != 756 || imageOnly.recordRect != (Rect{}) {
 		t.Fatalf("image-only toolbar=%+v button=%+v", imageOnly.toolbarRect, imageOnly.recordRect)
 	}
 }
@@ -756,7 +1082,7 @@ func TestScreenshotEditorSaveActionDownloadsToChosenPath(t *testing.T) {
 	}
 	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: state.saveRect.X + 20, Y: state.saveRect.Y + 20}})
 	outcome := <-state.result
-	if outcome.cancelled || !strings.HasSuffix(outcome.saveAsPath, "shot.jpg") {
+	if outcome.cancelled || !strings.HasSuffix(outcome.saveAsPath, "shot.png") {
 		t.Fatalf("save outcome = %+v", outcome)
 	}
 }
@@ -780,15 +1106,16 @@ func TestScreenshotEditorSaveShortcutUsesPrimaryModifier(t *testing.T) {
 	}
 }
 
-func TestScreenshotSaveAsExportPathAddsJPEGWhenMissing(t *testing.T) {
-	if got := screenshotSaveAsExportPath("shot"); got != "shot.jpg" {
-		t.Fatalf("path = %q", got)
-	}
-	if got := screenshotSaveAsExportPath("shot.png"); got != "shot.png" {
-		t.Fatalf("png path = %q", got)
-	}
-	if screenshotSaveAsExportPath("  ") != "" {
-		t.Fatal("blank path should stay empty")
+// The UI and caller-supplied export path share this normalization before writing.
+func TestScreenshotSaveAsExportPathUsesPNG(t *testing.T) {
+	for input, want := range map[string]string{
+		"shot": "shot.png", "shot.png": "shot.png", "shot.PNG": "shot.PNG",
+		"shot.jpg": "shot.png", "shot.JPEG": "shot.png", "shot.webp": "shot.png",
+		"capture.v2.jpg": "capture.v2.png", "  shot  ": "shot.png", "  ": "",
+	} {
+		if got := screenshotSaveAsExportPath(input); got != want {
+			t.Fatalf("path %q = %q, want %q", input, got, want)
+		}
 	}
 }
 
@@ -812,7 +1139,7 @@ func TestScreenshotEditorToolbarPlacementKeepsSixteenPixelGap(t *testing.T) {
 		t.Fatalf("above property bar Y = %v, want over toolbar", got)
 	}
 
-	aboveLabel := screenshotEditorSizeLabelRect("900 x 290", aboveSelection, above, Size{Width: 1200, Height: 700}, 1)
+	aboveLabel := screenshotEditorSizeLabelRect((*Window)(nil), "900 x 290", aboveSelection, above, Size{Width: 1200, Height: 700}, 1, false)
 	if aboveLabel.Y != aboveSelection.Y+8 {
 		t.Fatalf("above size label = %+v, want inside selection below the toolbar", aboveLabel)
 	}
@@ -820,7 +1147,7 @@ func TestScreenshotEditorToolbarPlacementKeepsSixteenPixelGap(t *testing.T) {
 		t.Fatalf("size label %+v overlaps toolbar %+v", aboveLabel, above)
 	}
 
-	belowLabel := screenshotEditorSizeLabelRect("900 x 400", belowSelection, below, Size{Width: 1200, Height: 700}, 1)
+	belowLabel := screenshotEditorSizeLabelRect((*Window)(nil), "900 x 400", belowSelection, below, Size{Width: 1200, Height: 700}, 1, false)
 	if belowLabel.Y != belowSelection.Y-32 {
 		t.Fatalf("below size label = %+v, want above selection", belowLabel)
 	}
@@ -846,7 +1173,7 @@ func TestScreenshotEditorToolbarKeepsSameGapAboveAndBelowSelection(t *testing.T)
 	if state.toolbarRect != initialToolbar {
 		t.Fatalf("toolbar jumped after property bar appeared: before %+v, after %+v", initialToolbar, state.toolbarRect)
 	}
-	wantEditBarY := screenshotEditorEditBarTop(state.toolbarRect, state.selection, 56, 8, 24)
+	wantEditBarY := screenshotEditorEditBarTop(state.toolbarRect, state.selection, 48, 8, 24)
 	if state.editBarRect.Y != wantEditBarY || state.editBarRect.Y+state.editBarRect.Height+8 != state.toolbarRect.Y {
 		t.Fatalf("property bar = %+v, toolbar = %+v, want above toolbar at Y=%v", state.editBarRect, state.toolbarRect, wantEditBarY)
 	}
@@ -857,6 +1184,8 @@ func TestScreenshotEditorToolbarIconsRenderFromSharedSVGs(t *testing.T) {
 		"control.undo",
 		"screenshot.scrolling-capture",
 		"screenshot.cursor",
+		icons.ScreenshotCursorToggle,
+		icons.ScreenshotSwatchCheck,
 		"screenshot.pin",
 		"control.close",
 		"control.download",
@@ -864,6 +1193,15 @@ func TestScreenshotEditorToolbarIconsRenderFromSharedSVGs(t *testing.T) {
 		"control.remove",
 		"control.add",
 		"control.delete",
+		"screenshot.video-camera",
+		icons.ScreenshotAIChat,
+		"control.record",
+		"control.pause",
+		"control.play-circle",
+		"control.play-arrow",
+		"control.refresh",
+		"control.keyboard",
+		"control.stop",
 	)
 	for _, name := range names {
 		displayList := &DisplayList{}
@@ -871,12 +1209,29 @@ func TestScreenshotEditorToolbarIconsRenderFromSharedSVGs(t *testing.T) {
 		if displayList.CommandCount() != 1 {
 			t.Fatalf("toolbar icon %q did not render as an SVG image", name)
 		}
+		renderer, err := woxui.NewSoftwareRenderer(40, 40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := renderer.Render(displayList); err != nil {
+			t.Fatalf("render toolbar icon %q: %v", name, err)
+		}
+		visible := false
+		for index := 3; index < len(renderer.RGBA().Pix); index += 4 {
+			if renderer.RGBA().Pix[index] > 0 {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			t.Fatalf("toolbar icon %q rendered blank", name)
+		}
 	}
 }
 
 func TestScreenshotEditorAnnotationToolsHaveTooltips(t *testing.T) {
 	configured := [screenshotEditorToolCount]string{"", "Localized rectangle"}
-	for tool := int(screenshotEditorToolRect); tool <= int(screenshotEditorToolMosaic); tool++ {
+	for tool := int(screenshotEditorToolRect); tool < int(screenshotEditorToolCount); tool++ {
 		if tooltip := screenshotEditorToolTooltip(tool, configured); tooltip == "" {
 			t.Fatalf("tool %d tooltip is empty", tool)
 		}
@@ -884,11 +1239,21 @@ func TestScreenshotEditorAnnotationToolsHaveTooltips(t *testing.T) {
 	if got := screenshotEditorToolTooltip(int(screenshotEditorToolRect), configured); got != "Localized rectangle (R)" {
 		t.Fatalf("configured tooltip = %q", got)
 	}
-	anchor, actionTooltip := screenshotEditorActionTooltip(screenshotEditorActionCursor, ScreenshotActionTooltips{Cursor: "Localized cursor"}, Rect{}, Rect{}, Rect{X: 10, Y: 20, Width: 40, Height: 40}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{})
+	if got := screenshotEditorToolTooltip(int(screenshotEditorToolHighlighter), configured); got != "Highlighter (H)" {
+		t.Fatalf("highlighter tooltip = %q", got)
+	}
+	if got := screenshotEditorToolTooltip(int(screenshotEditorToolEraser), configured); got != "Eraser (X)" {
+		t.Fatalf("eraser tooltip = %q", got)
+	}
+	anchor, actionTooltip := screenshotEditorActionTooltip(screenshotEditorActionCursor, ScreenshotActionTooltips{Cursor: "Localized cursor"}, Rect{}, Rect{}, Rect{X: 10, Y: 20, Width: 40, Height: 40}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{})
 	if anchor.X != 10 || actionTooltip != "Localized cursor (C)" {
 		t.Fatalf("cursor tooltip = anchor:%+v text:%q", anchor, actionTooltip)
 	}
-	saveAnchor, saveTooltip := screenshotEditorActionTooltip(screenshotEditorActionSave, ScreenshotActionTooltips{Save: "Localized save"}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{X: 40, Y: 20, Width: 40, Height: 40}, Rect{})
+	backgroundAnchor, backgroundTooltip := screenshotEditorActionTooltip(screenshotEditorActionBackground, ScreenshotActionTooltips{Background: "Localized background"}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{X: 80, Y: 20, Width: 40, Height: 40})
+	if backgroundAnchor.X != 80 || backgroundTooltip != "Localized background (Space)" {
+		t.Fatalf("background tooltip = anchor:%+v text:%q", backgroundAnchor, backgroundTooltip)
+	}
+	saveAnchor, saveTooltip := screenshotEditorActionTooltip(screenshotEditorActionSave, ScreenshotActionTooltips{Save: "Localized save"}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{}, Rect{X: 40, Y: 20, Width: 40, Height: 40}, Rect{}, Rect{})
 	if saveAnchor.X != 40 || !strings.HasPrefix(saveTooltip, "Localized save (") {
 		t.Fatalf("save tooltip = anchor:%+v text:%q", saveAnchor, saveTooltip)
 	}
@@ -896,7 +1261,7 @@ func TestScreenshotEditorAnnotationToolsHaveTooltips(t *testing.T) {
 		t.Fatalf("estimated CJK tooltip width = %v, want 24", got)
 	}
 	displayList := &DisplayList{}
-	drawScreenshotEditorToolTooltip(displayList, Size{Width: 400, Height: 240}, Rect{X: 100, Y: 100, Width: 40, Height: 40}, Rect{}, "Rectangle", 1)
+	drawScreenshotEditorToolTooltip(displayList, &screenshotTestSurface{}, Size{Width: 400, Height: 240}, Rect{X: 100, Y: 100, Width: 40, Height: 40}, Rect{}, "Rectangle", 1)
 	if displayList.CommandCount() != 2 {
 		t.Fatalf("tooltip commands = %d, want background and text", displayList.CommandCount())
 	}
@@ -906,19 +1271,59 @@ func TestScreenshotEditorToolTooltipStaysOnSelectionSide(t *testing.T) {
 	frame := Size{Width: 1200, Height: 700}
 	anchor := Rect{X: 400, Y: 100, Width: 40, Height: 40}
 	belowSelection := Rect{X: 100, Y: 20, Width: 900, Height: 60}
-	above := screenshotEditorToolTooltipRect(frame, anchor, belowSelection, "Arrow (A)", 1)
+	above := screenshotEditorToolTooltipRect(&screenshotTestSurface{}, frame, anchor, belowSelection, "Arrow (A)", 1)
 	if above.Y != 64 {
 		t.Fatalf("below-toolbar tooltip = %+v, want 8px above the icon", above)
 	}
 
 	aboveSelection := Rect{X: 100, Y: 160, Width: 900, Height: 200}
-	below := screenshotEditorToolTooltipRect(frame, anchor, aboveSelection, "Arrow (A)", 1)
+	below := screenshotEditorToolTooltipRect(&screenshotTestSurface{}, frame, anchor, aboveSelection, "Arrow (A)", 1)
 	if below.Y != 148 {
 		t.Fatalf("above-toolbar tooltip = %+v, want 8px below the icon", below)
 	}
 	editBar := Rect{X: 400, Y: 36, Width: 192, Height: 56}
 	if below.Y < editBar.Y+editBar.Height && below.Y+below.Height > editBar.Y {
 		t.Fatalf("tooltip %+v overlaps property bar %+v", below, editBar)
+	}
+}
+
+// TestScreenshotEditorTooltipUsesFontMetrics checks complete labels and centering at screen edges across DPI scales.
+func TestScreenshotEditorTooltipUsesFontMetrics(t *testing.T) {
+	surface := &screenshotTooltipTestSurface{}
+	frame := Size{Width: 1600, Height: 900}
+	for _, scale := range []float32{1, 1.25, 1.5, 2.5} {
+		for _, label := range []string{"Record video (V)", "录制视频 (V)", "Записать видео (V)"} {
+			for _, left := range []float32{0, 700, frame.Width - 40*scale} {
+				anchor := Rect{X: left, Y: 500, Width: 40 * scale, Height: 40 * scale}
+				style := TextStyle{Size: 12 * scale}
+				metrics, _ := surface.MeasureText(label, style)
+				rect := screenshotEditorToolTooltipRect(surface, frame, anchor, Rect{}, label, scale)
+				if rect.Width < metrics.Size.Width+20*scale || rect.Height < metrics.Size.Height+8*scale {
+					t.Fatalf("scale %v: tooltip %q bounds %+v clip measured text %+v", scale, label, rect, metrics.Size)
+				}
+				if rect.X < 8*scale || rect.X+rect.Width > frame.Width-8*scale {
+					t.Fatalf("scale %v: tooltip %q escapes frame: %+v", scale, label, rect)
+				}
+				actual := &DisplayList{}
+				drawScreenshotEditorToolTooltip(actual, surface, frame, anchor, Rect{}, label, scale)
+				expected := &DisplayList{}
+				expected.FillRoundedRect(rect, 8*scale, screenshotToolbarSurface)
+				expected.DrawText(label, Rect{
+					X: rect.X + (rect.Width-metrics.Size.Width)/2, Y: rect.Y + (rect.Height-metrics.Size.Height)/2,
+					Width: metrics.Size.Width, Height: metrics.Size.Height,
+				}, style, Color{R: 255, G: 255, B: 255, A: 255})
+				if err := actual.Compare(expected); err != nil {
+					t.Fatalf("scale %v: tooltip %q should draw the complete centered label: %v", scale, label, err)
+				}
+				toolbar := Rect{X: 150, Y: 250}
+				origin := Point{X: -900, Y: -300}
+				localAnchor := Rect{X: anchor.X - toolbar.X, Y: anchor.Y - toolbar.Y, Width: anchor.Width, Height: anchor.Height}
+				local := recordingToolbarTooltipLocalRect(surface, frame, toolbar, localAnchor, Rect{}, origin, label, scale)
+				if math.Abs(float64(local.X+origin.X-rect.X)) > 0.001 || local.Y+origin.Y != rect.Y || local.Width != rect.Width || local.Height != rect.Height {
+					t.Fatalf("scale %v: recording tooltip %q lost measured bounds after origin conversion: %+v, want %+v", scale, label, local, rect)
+				}
+			}
+		}
 	}
 }
 
@@ -933,11 +1338,14 @@ func TestScreenshotEditorChromeUsesSelectionMonitorScale(t *testing.T) {
 	if state.uiScale != 1.5 {
 		t.Fatalf("chrome scale = %.2f, want 1.5", state.uiScale)
 	}
-	if state.toolbarRect.Width != 1029 || state.toolbarRect.Height != 90 {
-		t.Fatalf("scaled toolbar = %+v, want 1029x90", state.toolbarRect)
+	if state.toolbarRect.Width != 1134 || state.toolbarRect.Height != 72 {
+		t.Fatalf("scaled toolbar = %+v, want 1134x72", state.toolbarRect)
 	}
 	if state.confirmRect.Width != 60 || state.confirmRect.Height != 60 {
 		t.Fatalf("scaled confirm action = %+v, want 60x60", state.confirmRect)
+	}
+	if step := state.toolRects[screenshotEditorToolEllipse].X - state.toolRects[screenshotEditorToolRect].X; step != 60 {
+		t.Fatalf("scaled tool step = %v, want 60", step)
 	}
 }
 
@@ -1139,6 +1547,48 @@ func TestScreenshotEditorNumberToolCreatesConsecutiveMovableMarkers(t *testing.T
 	}
 }
 
+// TestScreenshotEditorNumberColorPersistsAfterRecoloring catches a palette showing the selected color while creation still uses the old one.
+func TestScreenshotEditorNumberColorPersistsAfterRecoloring(t *testing.T) {
+	for _, scale := range []float32{1, 1.5, 2} {
+		state := &screenshotEditorOverlayState{
+			image: testScreenshotImage(t, 1, 1), frameSize: Size{Width: 1600, Height: 1000},
+			selection: Rect{X: 100, Y: 100, Width: 800, Height: 500}, hasSelection: true,
+			activeTool: screenshotEditorToolNumber, annotationColor: screenshotEditorPalette[1],
+			chromeScale: func(Rect) float32 { return scale },
+		}
+		click := func(point Point) {
+			state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: point})
+			state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: point})
+			state.draw(&DisplayList{}, FrameInfo{Size: state.frameSize})
+		}
+		click(Point{X: 200, Y: 200})
+		red := state.editColorRects[0]
+		click(Point{X: red.X + red.Width/2, Y: red.Y + red.Height/2})
+		if state.annotations[0].color != screenshotEditorPalette[0] {
+			t.Fatal("palette did not recolor the selected number")
+		}
+		for index, point := range []Point{{X: 350, Y: 200}, {X: 500, Y: 200}} {
+			click(point)
+			if len(state.annotations) != index+2 || state.annotations[index+1].color != screenshotEditorPalette[0] || state.annotationColor != screenshotEditorPalette[0] {
+				t.Fatalf("scale %v: number %d reverted to the old color: %+v", scale, index+2, state.annotations)
+			}
+			if state.annotations[index+1].number != index+2 || state.activeTool != screenshotEditorToolNumber {
+				t.Fatal("continuing in the new color changed number sequencing or the active tool")
+			}
+		}
+		// Explicit selection edits change only that marker, preserving the creation preference.
+		click(Point{X: 200, Y: 200})
+		if state.activeTool != screenshotEditorToolSelect {
+			t.Fatal("clicking an existing number did not enter selection mode")
+		}
+		blue := state.editColorRects[3]
+		click(Point{X: blue.X + blue.Width/2, Y: blue.Y + blue.Height/2})
+		if state.annotations[0].color != screenshotEditorPalette[3] || state.annotations[1].color != screenshotEditorPalette[0] || state.annotationColor != screenshotEditorPalette[0] {
+			t.Fatal("recoloring a selected marker changed other marks or the creation preference")
+		}
+	}
+}
+
 func TestScreenshotEditorNumberAnnotationDrawsAndExports(t *testing.T) {
 	annotation := screenshotEditorAnnotation{
 		tool: screenshotEditorToolNumber, start: Point{X: 40, Y: 30}, number: 12, color: screenshotEditorAnnotationColor,
@@ -1149,7 +1599,7 @@ func TestScreenshotEditorNumberAnnotationDrawsAndExports(t *testing.T) {
 		t.Fatalf("number text rect = %+v, want center %+v", textRect, annotation.start)
 	}
 	displayList := &DisplayList{}
-	drawScreenshotEditorAnnotations(displayList, []screenshotEditorAnnotation{annotation}, nil, Size{Width: 80, Height: 60}, 1)
+	drawScreenshotEditorAnnotations(displayList, nil, []screenshotEditorAnnotation{annotation}, nil, Size{Width: 80, Height: 60}, 1)
 	if displayList.CommandCount() != 2 {
 		t.Fatalf("number preview commands = %d, want circle and text", displayList.CommandCount())
 	}
@@ -1321,6 +1771,203 @@ func TestScreenshotEditorTextFrameSeparatesEditingAndDragging(t *testing.T) {
 	}
 }
 
+func TestScreenshotEditorTextToolDragsFromDashedFrame(t *testing.T) {
+	annotation := screenshotEditorAnnotation{
+		tool: screenshotEditorToolText, start: Point{X: 50, Y: 40}, text: "Wox", color: screenshotEditorAnnotationColor, fontSize: 20,
+	}
+	state := &screenshotEditorOverlayState{
+		frameSize: Size{Width: 240, Height: 140}, selection: Rect{Width: 240, Height: 140}, hasSelection: true,
+		activeTool: screenshotEditorToolText, annotations: []screenshotEditorAnnotation{annotation}, uiScale: 1,
+	}
+	frame := screenshotEditorTextFrame(annotation, 1)
+	borderPoint := Point{X: frame.X + frame.Width/2, Y: frame.Y}
+	state.pointer(PointerEvent{Kind: PointerMove, Position: borderPoint})
+	if !state.hasHoveredMark || state.pointerCursor != PointerCursorMove {
+		t.Fatalf("text-tool border hover = hovered:%t cursor:%d, want move", state.hasHoveredMark, state.pointerCursor)
+	}
+
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: borderPoint})
+	if state.textEditing || state.editMode != screenshotEditorEditMoveAnnotation {
+		t.Fatalf("text-tool border press = editing:%t mode:%d, want move", state.textEditing, state.editMode)
+	}
+	movedPoint := Point{X: borderPoint.X + 20, Y: borderPoint.Y + 10}
+	state.pointer(PointerEvent{Kind: PointerMove, Position: movedPoint})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: movedPoint})
+	if got := state.annotations[0].start; got != (Point{X: 70, Y: 50}) {
+		t.Fatalf("text-tool dragged start = %+v, want {70 50}", got)
+	}
+	if state.textDraft != "" || len(state.annotations) != 1 {
+		t.Fatalf("text-tool drag created a new label: draft=%q annotations=%d", state.textDraft, len(state.annotations))
+	}
+}
+
+func screenshotEditorPrimaryModifier() KeyModifiers {
+	if runtime.GOOS == "darwin" {
+		return KeyModifierMeta
+	}
+	return KeyModifierControl
+}
+
+func TestScreenshotEditorTextEditingSupportsSelectionShortcutsAndMultiClick(t *testing.T) {
+	annotation := screenshotEditorAnnotation{
+		tool: screenshotEditorToolText, start: Point{X: 30, Y: 30}, text: "Hello World", color: screenshotEditorAnnotationColor, fontSize: 20,
+	}
+	state := &screenshotEditorOverlayState{
+		frameSize: Size{Width: 320, Height: 160}, selection: Rect{Width: 320, Height: 160}, hasSelection: true,
+		activeTool: screenshotEditorToolSelect, annotations: []screenshotEditorAnnotation{annotation}, uiScale: 1,
+	}
+	click := Point{X: 45, Y: 40}
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: click})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: click})
+	if !state.textEditing || state.textDraft != "Hello World" {
+		t.Fatalf("edit start = editing:%t draft:%q", state.textEditing, state.textDraft)
+	}
+
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: click})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: click})
+	if got := state.textEditor.SelectedText(); got != "Hello" {
+		t.Fatalf("double-click selected %q, want Hello", got)
+	}
+
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: click})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary, Position: click})
+	if got := state.textEditor.SelectedText(); got != "Hello World" {
+		t.Fatalf("triple-click selected %q, want Hello World", got)
+	}
+
+	state.textEditor.SetCaret(5)
+	state.syncTextEditorLocked()
+	if !state.key(KeyEvent{Key: Key("a"), Down: true, Modifiers: screenshotEditorPrimaryModifier()}) {
+		t.Fatal("select-all shortcut was not handled")
+	}
+	if got := state.textEditor.SelectedText(); got != "Hello World" {
+		t.Fatalf("Ctrl+A selected %q, want Hello World", got)
+	}
+
+	state.textEditor.SetCaret(11)
+	state.syncTextEditorLocked()
+	state.textInput(TextInputEvent{Kind: TextInputCommit, Text: "!"})
+	if state.textDraft != "Hello World!" {
+		t.Fatalf("typed draft = %q", state.textDraft)
+	}
+	if !state.key(KeyEvent{Key: Key("z"), Down: true, Modifiers: screenshotEditorPrimaryModifier()}) {
+		t.Fatal("undo shortcut was not handled")
+	}
+	if state.textDraft != "Hello World" {
+		t.Fatalf("undo draft = %q, want Hello World", state.textDraft)
+	}
+}
+
+func TestScreenshotEditorAnnotationDirtyRectCoversMove(t *testing.T) {
+	annotation := screenshotEditorAnnotation{
+		tool: screenshotEditorToolText, start: Point{X: 50, Y: 40}, text: "Wox", fontSize: 20,
+		textSize: Size{Width: 40, Height: 24}, measuredSize: 20,
+	}
+	before := screenshotEditorAnnotationDirtyRect(annotation, 1)
+	moved := annotation
+	moved.start = Point{X: 70, Y: 50}
+	after := screenshotEditorAnnotationDirtyRect(moved, 1)
+	combined := unionScreenshotEditorRects(before, after)
+	if combined.X > before.X || combined.Y > before.Y || combined.X+combined.Width < after.X+after.Width {
+		t.Fatalf("move dirty rect = %+v, before=%+v after=%+v", combined, before, after)
+	}
+}
+
+// TestScreenshotEditorDragCanRepaintReusedBuffers covers native damage expansion after commands are recorded.
+func TestScreenshotEditorDragCanRepaintReusedBuffers(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 800, 600))
+	draw.Draw(source, source.Bounds(), image.NewUniform(color.RGBA{R: 100, G: 140, B: 200, A: 255}), image.Point{}, draw.Src)
+	background, err := NewImage(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scale := range []float32{1, 1.25, 1.5, 2} {
+		state := &screenshotEditorOverlayState{
+			image: background, frameSize: Size{Width: 800, Height: 600},
+			selection: Rect{X: 40, Y: 40, Width: 700, Height: 400}, hasSelection: true,
+			activeTool: screenshotEditorToolSelect, hasSelectedMark: true, colorInspectorDismissed: true,
+			chromeScale: func(Rect) float32 { return scale },
+			annotations: []screenshotEditorAnnotation{{
+				tool: screenshotEditorToolEllipse, rect: Rect{X: 100, Y: 100, Width: 80, Height: 60}, color: screenshotEditorAnnotationColor,
+			}, {
+				tool: screenshotEditorToolRect, rect: Rect{X: 600, Y: 300, Width: 100, Height: 70}, color: screenshotEditorAnnotationColor,
+			}},
+		}
+		frame := FrameInfo{Size: state.frameSize, Scale: scale}
+		state.draw(&DisplayList{}, frame)
+		state.editMode = screenshotEditorEditMoveAnnotation
+		state.editOriginalMark = state.annotations[0]
+		state.start = Point{X: 140, Y: 130}
+		for _, point := range []Point{{X: 200.3, Y: 160.7}, {X: 340.8, Y: 220.2}, {X: 170.6, Y: 140.9}} {
+			damage := state.updateSelectEditLocked(point, 0)
+			if damage.Width <= 0 || damage.Height <= 0 {
+				t.Fatal("annotation drag did not produce partial damage")
+			}
+			partial := &DisplayList{}
+			frame.Damage = damage
+			state.draw(partial, frame)
+			if partial.NativeDamage() != damage {
+				t.Fatalf("scale %v: lost annotation damage: %+v, want %+v", scale, partial.NativeDamage(), damage)
+			}
+			full := &DisplayList{}
+			frame.Damage = Rect{}
+			state.draw(full, frame)
+			// A fresh or sufficiently old native back buffer can require the complete frame.
+			partial.SetDamage(Rect{})
+			actual, _ := woxui.NewSoftwareRenderer(800, 600)
+			expected, _ := woxui.NewSoftwareRenderer(800, 600)
+			if err := actual.Render(partial); err != nil {
+				t.Fatal(err)
+			}
+			if err := expected.Render(full); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(actual.RGBA().Pix, expected.RGBA().Pix) {
+				t.Fatalf("scale %v: expanded annotation repaint lost scene pixels at pointer %+v", scale, point)
+			}
+		}
+	}
+}
+
+func TestScreenshotEditorExportCropsBeforeAnnotating(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 800, 400))
+	draw.Draw(source, source.Bounds(), image.NewUniform(color.RGBA{R: 20, G: 30, B: 40, A: 255}), image.Point{}, draw.Src)
+	source.SetRGBA(500, 250, color.RGBA{R: 9, G: 8, B: 7, A: 255})
+	selection := Rect{X: 400, Y: 200, Width: 200, Height: 100}
+	frame := Size{Width: 800, Height: 400}
+	output, err := renderScreenshotEditorAnnotations(source, []screenshotEditorAnnotation{{
+		tool: screenshotEditorToolRect, rect: Rect{X: 450, Y: 220, Width: 40, Height: 20}, color: screenshotEditorAnnotationColor,
+	}}, selection, frame, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.Bounds() != image.Rect(400, 200, 600, 300) {
+		t.Fatalf("export bounds = %v, want cropped selection", output.Bounds())
+	}
+	if got := output.RGBAAt(500, 250); got.R != 9 || got.G != 8 || got.B != 7 {
+		t.Fatalf("cropped source pixel = %+v, want 9,8,7", got)
+	}
+	if got := output.RGBAAt(470, 220); got.R != screenshotEditorAnnotationColor.R || got.G != screenshotEditorAnnotationColor.G || got.B != screenshotEditorAnnotationColor.B {
+		t.Fatalf("cropped annotation pixel = %+v", got)
+	}
+	if output.Stride != output.Rect.Dx()*4 || len(output.Pix) < output.Rect.Dy()*output.Stride {
+		t.Fatalf("cropped buffer stride = %d pix=%d, want tightly packed RGBA", output.Stride, len(output.Pix))
+	}
+
+	cursor := Point{X: 500, Y: 250}
+	cursorRaster := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	cursorRaster.SetRGBA(0, 0, color.RGBA{R: 200, G: 30, B: 20, A: 255})
+	exported, err := exportScreenshotSelection(source, nil, selection, frame, 1, &cursor, true, &screenshotEditorCapturedCursor{
+		raster: cursorRaster, hotspot: Point{},
+	})
+	if err != nil {
+		t.Fatalf("export crop with cursor: %v", err)
+	}
+	if got := exported.RGBAAt(500, 250); got.R != 200 || got.G != 30 || got.B != 20 {
+		t.Fatalf("cropped cursor pixel = %+v", got)
+	}
+}
+
 func TestScreenshotEditorArrowShaftStopsInsideHead(t *testing.T) {
 	source := image.NewRGBA(image.Rect(0, 0, 120, 80))
 	draw.Draw(source, source.Bounds(), image.NewUniform(color.RGBA{R: 255, G: 255, B: 255, A: 255}), image.Point{}, draw.Src)
@@ -1406,6 +2053,28 @@ func TestScreenshotEditorToolbarKeyboardShortcuts(t *testing.T) {
 	state.activeTool = screenshotEditorToolText
 	if state.key(KeyEvent{Key: Key("r"), Down: true}) || state.activeTool != screenshotEditorToolText {
 		t.Fatal("tool shortcut should not run while entering annotation text")
+	}
+	state.allowVideoRecording = true
+	state.result = make(chan screenshotEditorOverlayOutcome, 1)
+	if state.key(KeyEvent{Key: Key("v"), Down: true}) {
+		t.Fatal("recording shortcut should leave annotation text input alone")
+	}
+	state.textEditing = false
+	state.allowVideoRecording = false
+	if state.key(KeyEvent{Key: Key("v"), Down: true}) {
+		t.Fatal("recording shortcut should not run for image-only requests")
+	}
+	state.allowVideoRecording = true
+	if !state.key(KeyEvent{Key: Key("v"), Down: true}) {
+		t.Fatal("recording shortcut was not handled")
+	}
+	select {
+	case outcome := <-state.result:
+		if !outcome.record || outcome.cancelled || outcome.pinned {
+			t.Fatalf("recording shortcut outcome = %+v", outcome)
+		}
+	default:
+		t.Fatal("recording shortcut did not enter the recording flow")
 	}
 }
 
@@ -1531,28 +2200,29 @@ func TestScreenshotEditorTextToolHoverShowsNestedTextWithoutSelectingShape(t *te
 	}
 }
 
-func TestScreenshotEditorAnnotationHandlesMatchFlutterContract(t *testing.T) {
+func TestScreenshotEditorAnnotationResizeHandles(t *testing.T) {
 	displayList := &DisplayList{}
 	drawScreenshotEditorAnnotationHandles(displayList, screenshotEditorAnnotation{
 		tool: screenshotEditorToolRect,
 		rect: Rect{X: 20, Y: 20, Width: 80, Height: 50},
 	}, 1)
-	if displayList.CommandCount() != 8 {
-		t.Fatalf("rectangle handle commands = %d, want 8", displayList.CommandCount())
+	if displayList.CommandCount() != 16 {
+		t.Fatalf("rectangle handle commands = %d, want 16", displayList.CommandCount())
 	}
 	expected := &DisplayList{}
 	for _, point := range screenshotEditorRectHandlePoints(Rect{X: 20, Y: 20, Width: 80, Height: 50}) {
 		expected.StrokeRoundedRect(Rect{X: point.X - 5, Y: point.Y - 5, Width: 10, Height: 10}, 5, 1.5, Color{R: 255, G: 255, B: 255, A: 255})
 	}
+	drawScreenshotEditorRectRadiusHandles(expected, screenshotEditorAnnotation{tool: screenshotEditorToolRect, rect: Rect{X: 20, Y: 20, Width: 80, Height: 50}}, 1)
 	if err := displayList.Compare(expected); err != nil {
-		t.Fatalf("rectangle handles are not uniform small white circles: %v", err)
+		t.Fatalf("rectangle resize handles changed when adding radius controls: %v", err)
 	}
 	arrowDisplayList := &DisplayList{}
 	drawScreenshotEditorAnnotationHandles(arrowDisplayList, screenshotEditorAnnotation{
 		tool: screenshotEditorToolArrow, start: Point{X: 20, Y: 20}, end: Point{X: 80, Y: 50}, color: screenshotEditorAnnotationColor,
 	}, 1)
 	arrowExpected := &DisplayList{}
-	for _, point := range []Point{{X: 20, Y: 20}, {X: 80, Y: 50}} {
+	for _, point := range []Point{{X: 20, Y: 20}, {X: 50, Y: 35}, {X: 80, Y: 50}} {
 		arrowExpected.StrokeRoundedRect(Rect{X: point.X - 5, Y: point.Y - 5, Width: 10, Height: 10}, 5, 1.5, Color{R: 255, G: 255, B: 255, A: 255})
 	}
 	if err := arrowDisplayList.Compare(arrowExpected); err != nil {
@@ -1581,7 +2251,7 @@ func TestScreenshotEditorEditBarUpdatesCreationAndSelectedAnnotation(t *testing.
 		textFontSize:    screenshotEditorTextFontSize,
 	}
 	state.draw(&DisplayList{}, FrameInfo{Size: state.frameSize})
-	if state.editBarRect.Height != 56 || state.editBarRect.Y != state.toolbarRect.Y+state.toolbarRect.Height+8 {
+	if state.editBarRect.Height != 48 || state.editBarRect.Y != state.toolbarRect.Y+state.toolbarRect.Height+8 {
 		t.Fatalf("secondary toolbar = %+v, main toolbar = %+v", state.editBarRect, state.toolbarRect)
 	}
 	greenRect := state.editColorRects[2]
@@ -1601,10 +2271,11 @@ func TestScreenshotEditorEditBarUpdatesCreationAndSelectedAnnotation(t *testing.
 	state.activeTool = screenshotEditorToolText
 	state.hasSelectedMark = false
 	state.draw(&DisplayList{}, FrameInfo{Size: state.frameSize})
-	increaseCreationTextRect := state.editIncreaseRect
-	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: increaseCreationTextRect.X + 21, Y: increaseCreationTextRect.Y + 21}})
-	if state.textFontSize != 22 {
-		t.Fatalf("creation text font size = %v, want 22", state.textFontSize)
+	slider := state.editFontSizeRect
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: slider.X + slider.Width/2, Y: slider.Y + 21}})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary})
+	if state.textFontSize != 30 {
+		t.Fatalf("creation text font size = %v, want 30", state.textFontSize)
 	}
 
 	state.activeTool = screenshotEditorToolSelect
@@ -1612,10 +2283,11 @@ func TestScreenshotEditorEditBarUpdatesCreationAndSelectedAnnotation(t *testing.
 	state.selectedAnnotation = 0
 	state.hasSelectedMark = true
 	state.draw(&DisplayList{}, FrameInfo{Size: state.frameSize})
-	increaseRect := state.editIncreaseRect
-	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: increaseRect.X + 21, Y: increaseRect.Y + 21}})
-	if state.annotations[0].fontSize != 22 {
-		t.Fatalf("text font size = %v, want 22", state.annotations[0].fontSize)
+	slider = state.editFontSizeRect
+	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: slider.X + slider.Width/2, Y: slider.Y + 21}})
+	state.pointer(PointerEvent{Kind: PointerUp, Button: PointerButtonPrimary})
+	if state.annotations[0].fontSize != 30 {
+		t.Fatalf("text font size = %v, want 30", state.annotations[0].fontSize)
 	}
 	deleteRect := state.editDeleteRect
 	state.pointer(PointerEvent{Kind: PointerDown, Button: PointerButtonPrimary, Position: Point{X: deleteRect.X + 21, Y: deleteRect.Y + 21}})

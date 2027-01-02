@@ -10,9 +10,12 @@ import (
 	"sync"
 	"time"
 	"wox/common"
+	"wox/common/icons"
 	"wox/i18n"
 	"wox/plugin"
 	"wox/setting/definition"
+	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/window"
 )
 
@@ -23,11 +26,11 @@ const (
 )
 
 const (
-	windowManagerMRUTypeKey     = "type"
-	windowManagerMRUCommandKey  = "command"
-	windowManagerMRUGroupIDKey  = "groupId"
-	windowManagerMRUTypeCommand = "command"
-	windowManagerMRUTypeGroup   = "group"
+	windowManagerRestoreTypeKey     = "type"
+	windowManagerRestoreCommandKey  = "command"
+	windowManagerRestoreGroupIDKey  = "groupId"
+	windowManagerRestoreTypeCommand = "command"
+	windowManagerRestoreTypeGroup   = "group"
 )
 
 type windowOperation string
@@ -65,7 +68,7 @@ type windowManagerCommand struct {
 	Op       windowOperation
 }
 
-var windowManagerIcon = common.PluginWindowManagerIcon
+var windowManagerIcon = icons.Get(icons.PluginWindowManager)
 var windowManagerCommands = []windowManagerCommand{
 	{Command: "left-half", TitleKey: "plugin_window_manager_command_left_half", Aliases: []string{"left", "left half", "左半屏"}, Op: operationLeftHalf},
 	{Command: "right-half", TitleKey: "plugin_window_manager_command_right_half", Aliases: []string{"right", "right half", "右半屏"}, Op: operationRightHalf},
@@ -103,11 +106,11 @@ type WindowManagerPlugin struct {
 }
 
 func (p *WindowManagerPlugin) GetMetadata() plugin.Metadata {
-	return plugin.Metadata{
-		Id:            "5b7d9f22-4d87-4c0f-a2c1-8e2b50c8bca0",
+	metadata := plugin.Metadata{
+		Id:            common.WindowManagerPluginID,
 		Name:          "i18n:plugin_window_manager_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/features/window-layouts.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -164,12 +167,6 @@ func (p *WindowManagerPlugin) GetMetadata() plugin.Metadata {
 		},
 		Features: []plugin.MetadataFeature{
 			{
-				Name: plugin.MetadataFeatureMRU,
-				Params: map[string]any{
-					"HashBy": "scoreKey",
-				},
-			},
-			{
 				Name: plugin.MetadataFeatureQueryEnv,
 				Params: map[string]any{
 					"requireActiveWindowName": true,
@@ -180,16 +177,26 @@ func (p *WindowManagerPlugin) GetMetadata() plugin.Metadata {
 			},
 		},
 	}
+	if util.IsHyprlandSession() {
+		metadata.SupportedOS = append(metadata.SupportedOS, "Linux")
+		metadata.SettingDefinitions = nil
+	}
+	return metadata
 }
 
 func (p *WindowManagerPlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	p.api = initParams.API
 	p.restore = make(map[string]window.WindowRect)
-	p.api.OnMRURestore(ctx, p.handleMRURestore)
+	if util.IsHyprlandSession() {
+		hyprlandWorkspaceIDs(ctx)
+	}
 }
 
 // Query lists available window layout commands or returns the explicitly parsed command.
 func (p *WindowManagerPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
+	if util.IsHyprlandSession() {
+		return p.queryHyprlandWindows(ctx, query)
+	}
 	if strings.EqualFold(query.Command, windowManagerCommandGroup) {
 		return p.queryWindowGroups(ctx, query)
 	}
@@ -203,8 +210,8 @@ func (p *WindowManagerPlugin) Query(ctx context.Context, query plugin.Query) plu
 		if len(groupResults) > 0 {
 			return plugin.NewQueryResponse(groupResults)
 		}
-		if p.shouldShowNoActiveWindowResult(ctx, query) {
-			return plugin.NewQueryResponse([]plugin.QueryResult{p.noActiveWindowResult()})
+		if !query.IsGlobalQuery() && p.shouldShowNoActiveWindowResult(ctx, query) {
+			return noActiveWindowResponse()
 		}
 		return plugin.QueryResponse{}
 	}
@@ -227,7 +234,7 @@ func (p *WindowManagerPlugin) Query(ctx context.Context, query plugin.Query) plu
 	return plugin.NewQueryResponse(results)
 }
 
-// shouldShowNoActiveWindowResult keeps the explanatory row scoped to window-manager queries.
+// Leave unmatched searches to the launcher even when there is no target window.
 func (p *WindowManagerPlugin) shouldShowNoActiveWindowResult(ctx context.Context, query plugin.Query) bool {
 	if query.Command != "" {
 		return true
@@ -235,7 +242,7 @@ func (p *WindowManagerPlugin) shouldShowNoActiveWindowResult(ctx context.Context
 
 	search := strings.TrimSpace(query.Search)
 	if search == "" {
-		return !query.IsGlobalQuery()
+		return true
 	}
 
 	for _, command := range windowManagerCommands {
@@ -246,13 +253,12 @@ func (p *WindowManagerPlugin) shouldShowNoActiveWindowResult(ctx context.Context
 	return false
 }
 
-// noActiveWindowResult explains why the plugin cannot act on the current query.
-func (p *WindowManagerPlugin) noActiveWindowResult() plugin.QueryResult {
-	return plugin.QueryResult{
+// A window operation needs a target even if there is no result to select.
+func noActiveWindowResponse() plugin.QueryResponse {
+	return plugin.QueryResponse{EmptyState: &plugin.QueryEmptyState{
 		Title:    "i18n:plugin_window_manager_no_active_window_title",
 		SubTitle: "i18n:plugin_window_manager_no_active_window_subtitle",
-		Icon:     windowManagerIcon,
-	}
+	}}
 }
 
 // commandResult captures the active-window query env so delayed actions still target the original window.
@@ -266,20 +272,27 @@ func (p *WindowManagerPlugin) commandResult(ctx context.Context, query plugin.Qu
 	capturedEnv := query.Env
 	capturedCommand := command
 	return plugin.QueryResult{
-		Title:    "i18n:" + command.TitleKey,
-		SubTitle: subtitle,
-		Icon:     windowManagerCommandIcon(command.Op),
-		Score:    score,
-		ScoreKey: "window-command:" + command.Command,
-		Tails:    targetWindowIconTail(query.Env.ActiveWindowIcon),
+		Title:       "i18n:" + command.TitleKey,
+		SubTitle:    subtitle,
+		Icon:        windowManagerCommandIcon(command.Op),
+		Score:       score,
+		IdentityKey: "window-command:" + command.Command,
+		Tails:       targetWindowIconTail(query.Env.ActiveWindowIcon),
+		Restore: &plugin.QueryResultRestore{
+			Data: map[string]string{
+				windowManagerRestoreTypeKey:    windowManagerRestoreTypeCommand,
+				windowManagerRestoreCommandKey: command.Command,
+			},
+		},
 		Actions: []plugin.QueryResultAction{
 			{
 				Name:                   "i18n:plugin_window_manager_action_apply",
+				Icon:                   icons.Get(icons.ActionExecute),
 				IsDefault:              true,
 				PreventHideAfterAction: true,
 				ContextData: map[string]string{
-					windowManagerMRUTypeKey:    windowManagerMRUTypeCommand,
-					windowManagerMRUCommandKey: command.Command,
+					windowManagerRestoreTypeKey:    windowManagerRestoreTypeCommand,
+					windowManagerRestoreCommandKey: command.Command,
 				},
 				Action: func(actionCtx context.Context, actionContext plugin.ActionContext) {
 					p.applyCommand(actionCtx, capturedCommand, capturedEnv)
@@ -307,105 +320,79 @@ func (p *WindowManagerPlugin) commandMatches(ctx context.Context, command window
 	return bestScore > 0, bestScore
 }
 
-const (
-	layoutIconFill   = "#2563EB"
-	layoutIconEmpty  = "#F8FAFC"
-	layoutIconStroke = "#64748B"
-)
-
-type layoutIconRect struct {
-	X      float64
-	Y      float64
-	Width  float64
-	Height float64
-}
-
-// windowManagerCommandIcon renders the target layout as a compact SVG preview.
+// windowManagerCommandIcon maps each operation to a theme-aware semantic glyph.
 func windowManagerCommandIcon(operation windowOperation) common.WoxImage {
+	var name string
 	switch operation {
 	case operationLeftHalf:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 16, Height: 32})
+		name = icons.LayoutLeftHalf
 	case operationRightHalf:
-		return layoutSummaryIcon(layoutIconRect{X: 24, Y: 8, Width: 16, Height: 32})
+		name = icons.LayoutRightHalf
 	case operationTopHalf:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 32, Height: 16})
+		name = icons.LayoutTopHalf
 	case operationBottomHalf:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 24, Width: 32, Height: 16})
+		name = icons.LayoutBottomHalf
 	case operationTopLeftQuarter:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 16, Height: 16})
+		name = icons.LayoutTopLeft
 	case operationTopRightQuarter:
-		return layoutSummaryIcon(layoutIconRect{X: 24, Y: 8, Width: 16, Height: 16})
+		name = icons.LayoutTopRight
 	case operationBottomLeftQuarter:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 24, Width: 16, Height: 16})
+		name = icons.LayoutBottomLeft
 	case operationBottomRightQuarter:
-		return layoutSummaryIcon(layoutIconRect{X: 24, Y: 24, Width: 16, Height: 16})
+		name = icons.LayoutBottomRight
 	case operationFirstThird:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 11, Height: 32})
+		name = icons.LayoutFirstThird
 	case operationCenterThird:
-		return layoutSummaryIcon(layoutIconRect{X: 19, Y: 8, Width: 10, Height: 32})
+		name = icons.LayoutCenterThird
 	case operationLastThird:
-		return layoutSummaryIcon(layoutIconRect{X: 29, Y: 8, Width: 11, Height: 32})
+		name = icons.LayoutLastThird
 	case operationFirstTwoThirds:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 21, Height: 32})
+		name = icons.LayoutFirstTwoThirds
 	case operationLastTwoThirds:
-		return layoutSummaryIcon(layoutIconRect{X: 19, Y: 8, Width: 21, Height: 32})
+		name = icons.LayoutLastTwoThirds
 	case operationMaximize:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 8, Width: 32, Height: 32})
+		name = icons.WindowMaximize
 	case operationAlmostMaximize:
-		return layoutSummaryIcon(layoutIconRect{X: 10, Y: 10, Width: 28, Height: 28})
+		name = icons.LayoutAlmostMaximize
 	case operationCenter:
-		return layoutSummaryIcon(layoutIconRect{X: 14, Y: 12, Width: 20, Height: 24})
+		name = icons.LayoutCenter
 	case operationReasonableSize:
-		return layoutSummaryIcon(layoutIconRect{X: 12, Y: 12, Width: 24, Height: 24})
+		name = icons.LayoutReasonable
 	case operationMaximizeHeight:
-		return layoutSummaryIcon(layoutIconRect{X: 18, Y: 8, Width: 12, Height: 32})
+		name = icons.LayoutMaximizeHeight
 	case operationMaximizeWidth:
-		return layoutSummaryIcon(layoutIconRect{X: 8, Y: 18, Width: 32, Height: 12})
+		name = icons.LayoutMaximizeWidth
 	case operationNextDisplay:
-		return displayMoveIcon(true)
+		name = icons.WindowNextDisplay
 	case operationPreviousDisplay:
-		return displayMoveIcon(false)
+		name = icons.WindowPreviousDisplay
 	case operationMinimize:
-		return layoutSummaryIcon(layoutIconRect{X: 13, Y: 35, Width: 22, Height: 4})
-	case operationRestore:
-		return layoutSummaryIcon(layoutIconRect{X: 14, Y: 14, Width: 20, Height: 20})
+		name = icons.WindowMinimize
+	case operationRestore, "restore-maximized":
+		name = icons.WindowRestore
+	case "toggle-fullscreen":
+		name = icons.WindowFullscreen
+	case "toggle-floating":
+		name = icons.WindowFloating
+	case "swap-left":
+		name = icons.WindowSwapLeft
+	case "swap-right":
+		name = icons.WindowSwapRight
+	case "swap-up":
+		name = icons.WindowSwapUp
+	case "swap-down":
+		name = icons.WindowSwapDown
+	case "focus-window":
+		name = icons.WindowFocus
 	default:
+		if strings.HasPrefix(string(operation), "workspace-") {
+			name = icons.WindowMoveWorkspace
+		}
+	}
+	if name == "" {
 		return windowManagerIcon
 	}
-}
-
-// layoutSummaryIcon draws an empty desktop frame and fills the target area.
-func layoutSummaryIcon(filledRects ...layoutIconRect) common.WoxImage {
-	var filled strings.Builder
-	for _, rect := range filledRects {
-		filled.WriteString(layoutIconRectSvg(rect))
-	}
-
-	return common.NewWoxImageSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="8" y="8" width="32" height="32" rx="5" fill="` + layoutIconEmpty + `"/>` + filled.String() + `<rect x="8" y="8" width="32" height="32" rx="5" fill="none" stroke="` + layoutIconStroke + `" stroke-width="2.5"/></svg>`)
-}
-
-// displayMoveIcon uses two frames because display movement is not a single-display layout.
-func displayMoveIcon(next bool) common.WoxImage {
-	targetX := 29.0
-	arrowPath := "M20 24H28M25 21L28 24L25 27"
-	if !next {
-		targetX = 9
-		arrowPath = "M28 24H20M23 21L20 24L23 27"
-	}
-
-	return common.NewWoxImageSvg(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="6" y="13" width="16" height="22" rx="3" fill="%s" stroke="%s" stroke-width="2.3"/><rect x="26" y="13" width="16" height="22" rx="3" fill="%s" stroke="%s" stroke-width="2.3"/><rect x="%s" y="19" width="10" height="10" rx="1.8" fill="%s"/><path d="%s" fill="none" stroke="%s" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`, layoutIconEmpty, layoutIconStroke, layoutIconEmpty, layoutIconStroke, svgNumber(targetX), layoutIconFill, arrowPath, layoutIconFill))
-}
-
-// layoutIconRectSvg converts a logical filled area into SVG markup.
-func layoutIconRectSvg(rect layoutIconRect) string {
-	return fmt.Sprintf(`<rect x="%s" y="%s" width="%s" height="%s" rx="1.8" fill="%s"/>`, svgNumber(rect.X), svgNumber(rect.Y), svgNumber(rect.Width), svgNumber(rect.Height), layoutIconFill)
-}
-
-func svgNumber(value float64) string {
-	if value == math.Trunc(value) {
-		return strconv.Itoa(int(value))
-	}
-	return strconv.FormatFloat(value, 'f', 1, 64)
+	return icons.Get(name)
 }
 
 // targetWindowIconTail shows which captured window will be adjusted without taking over the main layout icon.
@@ -427,17 +414,23 @@ func targetWindowIconTail(icon common.WoxImage) []plugin.QueryResultTail {
 
 // applyCommand hides Wox before moving the captured window so the launcher never becomes the target.
 func (p *WindowManagerPlugin) applyCommand(ctx context.Context, command windowManagerCommand, env plugin.QueryEnv) {
-	p.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("window manager apply command: command=%s op=%s activeWindowId=%s activeWindowPid=%d activeWindowTitle=%q", command.Command, command.Op, env.ActiveWindowId, env.ActiveWindowPid, env.ActiveWindowTitle))
+	p.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("window manager apply command: command=%s op=%s activeWindowId=%s activeWindowPid=%d", command.Command, command.Op, env.ActiveWindowId, env.ActiveWindowPid))
 
 	p.api.HideApp(ctx)
 	time.Sleep(120 * time.Millisecond)
+	if util.IsHyprlandSession() {
+		if err := applyHyprlandWindowCommand(ctx, command, env); err != nil {
+			p.notifyFailure(ctx, err)
+		}
+		return
+	}
 
 	managedWindow, err := window.GetManagedWindow(env.ActiveWindowId, env.ActiveWindowPid, env.ActiveWindowTitle)
 	if err != nil {
 		p.notifyFailure(ctx, err)
 		return
 	}
-	p.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("window manager resolved target: id=%s pid=%d title=%q bounds=%+v displayId=%s workArea=%+v", managedWindow.Id, managedWindow.Pid, managedWindow.Title, managedWindow.Bounds, managedWindow.Display.Id, managedWindow.Display.WorkArea))
+	p.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("window manager resolved target: id=%s pid=%d bounds=%+v displayId=%s workArea=%+v", managedWindow.Id, managedWindow.Pid, managedWindow.Bounds, managedWindow.Display.Id, managedWindow.Display.WorkArea))
 
 	if command.Op == operationRestore {
 		p.restoreWindow(ctx, managedWindow)
@@ -477,7 +470,7 @@ func (p *WindowManagerPlugin) applyCommand(ctx context.Context, command windowMa
 
 	updatedWindow, err := window.GetManagedWindow(managedWindow.Id, managedWindow.Pid, managedWindow.Title)
 	if err != nil {
-		p.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("window manager failed to verify moved window: id=%s pid=%d err=%s", managedWindow.Id, managedWindow.Pid, err.Error()))
+		p.api.Log(ctx, plugin.LogLevelWarning, fmt.Sprintf("window manager failed to verify moved window: id=%s pid=%d err=%s", managedWindow.Id, managedWindow.Pid, diagnostic.ErrorKind(err)))
 		return
 	}
 	p.api.Log(ctx, plugin.LogLevelInfo, fmt.Sprintf("window manager applied rect: command=%s before=%+v target=%+v after=%+v", command.Command, managedWindow.Bounds, targetRect, updatedWindow.Bounds))
@@ -498,7 +491,7 @@ func (p *WindowManagerPlugin) restoreWindow(ctx context.Context, managedWindow w
 	p.restoreM.Unlock()
 
 	if !ok {
-		p.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_restore_missing"))
+		p.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_restore_missing")})
 		return
 	}
 
@@ -518,13 +511,13 @@ func (p *WindowManagerPlugin) storeRestoreRect(managedWindow window.ManagedWindo
 func (p *WindowManagerPlugin) notifyFailure(ctx context.Context, err error) {
 	switch {
 	case errors.Is(err, window.ErrWindowManagementPermissionDenied):
-		p.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_permission_denied"))
+		p.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_permission_denied")})
 	case errors.Is(err, window.ErrWindowManagementNoAdjacentDisplay):
-		p.api.Notify(ctx, i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_no_adjacent_display"))
+		p.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_no_adjacent_display")})
 	default:
-		p.api.Notify(ctx, fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_action_failed"), err.Error()))
+		p.api.ShowToastMsg(ctx, plugin.ShowToastMsgOption{Message: fmt.Sprintf(i18n.GetI18nManager().TranslateWox(ctx, "plugin_window_manager_action_failed"), err.Error())})
 	}
-	p.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("window manager command failed: %s", err.Error()))
+	p.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("window manager command failed: %s", diagnostic.ErrorKind(err)))
 }
 
 // targetRect converts a semantic command into a concrete desktop rectangle.

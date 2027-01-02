@@ -1,14 +1,13 @@
 package screenshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
-	"image/draw"
-	"image/jpeg"
-	"image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,16 +16,24 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"wox/util/diagnostic"
 
 	"wox/common"
+	"wox/common/icons"
+	woxcomponent "wox/ui/launcher/component"
 	woxwidget "wox/ui/widget"
 	"wox/util"
+	"wox/util/imageencode"
+	"wox/util/overlay"
+	"wox/util/overlay/imageoverlay"
+	"wox/util/screen"
 	woxsvg "wox/util/svg"
 )
 
-const screenshotJPEGQuality = 90
+const screenshotEditorDimAlpha = 119
 
 type screenshotEditorOverlayOutcome struct {
+	confirmedAt time.Time
 	cancelled   bool
 	pinned      bool
 	record      bool
@@ -34,6 +41,8 @@ type screenshotEditorOverlayOutcome struct {
 	// saveAsPath is set when the user asked to download the image to a chosen file.
 	// Confirm still copies to the clipboard; save keeps that path as an extra export.
 	saveAsPath string
+	// extraActionID is set when a caller-owned toolbar button completed the capture.
+	extraActionID string
 }
 
 type screenshotEditorTool uint8
@@ -46,6 +55,9 @@ const (
 	screenshotEditorToolArrow
 	screenshotEditorToolNumber
 	screenshotEditorToolMosaic
+	screenshotEditorToolBrush
+	screenshotEditorToolHighlighter
+	screenshotEditorToolEraser
 	screenshotEditorToolCount
 )
 
@@ -57,6 +69,9 @@ var screenshotEditorToolIconNames = [...]string{
 	"screenshot.arrow",
 	"screenshot.number",
 	"screenshot.mosaic",
+	icons.ScreenshotBrush,
+	icons.ScreenshotHighlighter,
+	icons.ScreenshotEraser,
 }
 
 var screenshotEditorDefaultTooltips = [...]string{
@@ -67,9 +82,22 @@ var screenshotEditorDefaultTooltips = [...]string{
 	"Arrow",
 	"Number",
 	"Mosaic",
+	"Brush",
+	"Highlighter",
+	"Eraser",
 }
 
-var screenshotEditorToolShortcuts = [...]string{"", "R", "E", "T", "A", "N", "M"}
+var screenshotEditorToolShortcuts = [screenshotEditorToolCount]Key{
+	screenshotEditorToolRect:        "r",
+	screenshotEditorToolEllipse:     "e",
+	screenshotEditorToolText:        "t",
+	screenshotEditorToolArrow:       "a",
+	screenshotEditorToolNumber:      "n",
+	screenshotEditorToolMosaic:      "m",
+	screenshotEditorToolBrush:       "b",
+	screenshotEditorToolHighlighter: "h",
+	screenshotEditorToolEraser:      "x",
+}
 
 type screenshotEditorAction uint8
 
@@ -78,6 +106,7 @@ const (
 	screenshotEditorActionUndo
 	screenshotEditorActionScrollingCapture
 	screenshotEditorActionCursor
+	screenshotEditorActionBackground
 	screenshotEditorActionPin
 	screenshotEditorActionRecord
 	screenshotEditorActionCancel
@@ -85,18 +114,11 @@ const (
 	screenshotEditorActionConfirm
 )
 
-type screenshotEditorIconCacheKey struct {
-	name  string
-	color Color
-}
-
 type screenshotEditorCapturedCursor struct {
 	raster  *image.RGBA
 	preview *Image
 	hotspot Point
 }
-
-var screenshotEditorIconCache sync.Map
 
 const (
 	screenshotEditorCursorWidth    = float32(28)
@@ -120,6 +142,8 @@ const (
 	screenshotEditorEditResizeAnnotation
 	screenshotEditorEditArrowStart
 	screenshotEditorEditArrowEnd
+	screenshotEditorEditArrowMiddle
+	screenshotEditorEditRectRadius
 )
 
 type screenshotEditorHandle uint8
@@ -136,17 +160,59 @@ const (
 )
 
 type screenshotEditorOverlayState struct {
-	mu                      sync.Mutex
-	once                    sync.Once
-	window                  *Window
-	image                   *Image
-	frameSize               Size
-	workspaceSize           Size
-	start                   Point
-	selection               Rect
+	capturedDisplays []screenshotDisplay
+	document         *screenshotDocument
+	viewportScale    float32
+	viewportOffset   Point
+	mu               sync.Mutex
+	once             sync.Once
+	window           *Window
+	image            *Image
+	frameSize        Size
+	workspaceSize    Size
+	start            Point
+	selection        Rect
+	// Window and display candidates use editor coordinates; windows retain the pre-overlay stacking order.
+	windowCandidates  []Rect
+	displayCandidates []Rect
+	objectSelection   screenshotObjectSelection
+	objectQuery       screenshotObjectQuery
+	objectQueryClose  func()
+	objectRequests    chan screenshotObjectRequest
+	objectCancel      context.CancelFunc
+	objectStop        context.CancelFunc
+	objectClosed      bool
+	pressedWindow     Rect
+	selectionDragged  bool
+	// Native window pixels are export-only; any selection change cancels their use.
+	originalSource        image.Image
+	windowSource          *screenshotWindowCaptureImage
+	backgroundSource      *image.RGBA
+	backgroundPreview     *Image // Cropped padded capture card drawn over the cached dimmed desktop.
+	showBackground        bool
+	backgroundLoading     bool
+	backgroundFailed      bool
+	backgroundDone        chan struct{}
+	backgroundWallpaper   *screenshotWallpaperLoad
+	preloadBackground     bool
+	backgroundPreviewOnly bool // Exclude unused preloads from editable history.
+	backgroundClosed      bool
+	backgroundCancel      context.CancelFunc
+	// Track abandoned selections too, so no preparation worker owns capture pixels after cleanup.
+	backgroundWorkers       sync.WaitGroup
+	backgroundRect          Rect
+	windowSelection         *Rect
+	captureWindow           func(Rect) (*image.RGBA, error)
+	windowCaptureDone       chan struct{}
+	windowCaptureGeneration uint64
 	sizeLabelRect           Rect
+	sizeRatioRect           Rect
+	sizeRatioMenuRect       Rect
+	sizeRatioMenuOpen       bool
+	sizeRatioMenuIndex      int
 	sizeDialog              *screenshotSizeDialog
 	sizeDialogOptions       ScreenshotOptions
+	selectionAspectRatio    float64 // Pixel width divided by pixel height; zero means unlocked.
 	confirmRect             Rect
 	cancelRect              Rect
 	saveRect                Rect
@@ -155,15 +221,26 @@ type screenshotEditorOverlayState struct {
 	scrollRect              Rect
 	cursorRect              Rect
 	recordRect              Rect
+	extraActions            []common.ScreenshotExtraAction
+	extraActionRects        []Rect
+	hoveredExtraIndex       int
 	toolbarRect             Rect
+	toolbarGripRect         Rect
+	// toolbarMoved keeps a dragged toolbar at the user's position instead of snapping back to the selection.
+	toolbarMoved            bool
+	toolbarOrigin           Point
+	toolbarDragging         bool
+	toolbarDragGrab         Point
 	toolRects               [screenshotEditorToolCount]Rect
 	tooltips                [screenshotEditorToolCount]string
 	actionTooltips          ScreenshotActionTooltips
 	editBarRect             Rect
 	editColorRects          [6]Rect
 	editSizeRects           [3]Rect
-	editDecreaseRect        Rect
-	editIncreaseRect        Rect
+	editFontSizeRect        Rect
+	fontSizeDragging        bool
+	fontSizeFocused         bool
+	fontSizeLabel           string
 	editDeleteRect          Rect
 	activeTool              screenshotEditorTool
 	annotations             []screenshotEditorAnnotation
@@ -185,11 +262,17 @@ type screenshotEditorOverlayState struct {
 	pointerInside           bool
 	colorInspectorDismissed bool
 	writeClipboardText      func(string) error
+	readClipboardText       func() (string, error)
 	setPointerPosition      func(Point) error
 	textPosition            Point
 	textDraft               string
 	textMarked              string
 	textCaret               int
+	textEditor              *TextEditor
+	textSelecting           bool
+	textTapCount            int
+	textTapAt               time.Time
+	textTapPoint            Point
 	textEditing             bool
 	editingTextIndex        int
 	hasEditingText          bool
@@ -217,7 +300,14 @@ type screenshotEditorOverlayState struct {
 	startScrolling          func()
 	annotationColor         Color
 	mosaicRadius            float32
+	brushRadius             float32
+	highlighterColor        Color
+	highlighterRadius       float32
+	highlighterSnapping     bool
+	highlighterPreview      screenshotEditorHighlighterPreview
+	eraserRadius            float32
 	textFontSize            float32
+	numberFontSize          float32
 	nextNumber              int
 	cursorPixel             *Point
 	capturedCursor          *screenshotEditorCapturedCursor
@@ -227,27 +317,46 @@ type screenshotEditorOverlayState struct {
 	desktopPixelOrigin      Point
 	recordingUI             *recordingToolbarState
 	result                  chan screenshotEditorOverlayOutcome
+
+	// selectionReleasedAt measures the first toolbar build after the selection gesture.
+	selectionReleasedAt time.Time
 }
 
 type screenshotEditorPlatform struct {
-	setWindowBounds    func(window *Window) error
-	logicalSelection   func(selection Rect, frameSize Size) Rect
-	captureDesktop     func() (screenshotDesktopCapture, error)
-	captureDesktopRect func(pixelBounds image.Rectangle) (*image.RGBA, error)
+	document            *screenshotDocument
+	restoredAnnotations []screenshotEditorAnnotation
+	setWindowBounds     func(window *Window) error
+	logicalSelection    func(selection Rect, frameSize Size) Rect
+	captureDesktop      func() (screenshotDesktopCapture, error)
+	captureDesktopRect  func(pixelBounds image.Rectangle) (*image.RGBA, error)
 	// openRecordingCapture keeps a reusable OS capture surface for one recording session.
-	openRecordingCapture func(pixelBounds image.Rectangle) (func() (*image.RGBA, error), func(), error)
-	setScrollBounds      func(window *Window, controls Rect, frameSize Size) error
-	showScrollBorder     func(selection Rect, frameSize Size) (func(), error)
-	frameSize            Size
-	initialSelection     *Rect
-	cursorPixel          *Point
-	capturedCursor       *screenshotEditorCapturedCursor
-	afterShow            func()
-	chromeScale          func(selection Rect) float32
-	desktopPixelOrigin   Point
-	setPointerPosition   func(Point) error
-	cursorPosition       func() *Point
-	setRecordingBounds   func(*Window, Rect, Size, float32) error
+	openRecordingCapture func(pixelBounds image.Rectangle) (func(*image.RGBA) error, func(), error)
+	// waitRecordingOverlayHidden waits for the compositor to present a frame
+	// without the countdown overlay before recording samples its first frame.
+	waitRecordingOverlayHidden func(context.Context) error
+	setScrollBounds            func(window *Window, controls Rect, frameSize Size) error
+	showScrollBorder           func(selection Rect, frameSize Size) (func(), error)
+	showRecordingBorder        func(selection Rect, frameSize Size) (func(), error)
+	recordingWorkAreas         []Rect
+	frameSize                  Size
+	initialSelection           *Rect
+	windowCandidates           []Rect
+	displayCandidates          []Rect
+	objectQuery                screenshotObjectQuery
+	objectQueryClose           func()
+	captureWindow              func(Rect) (*image.RGBA, error)
+	initialWindowSource        *image.RGBA
+	initialBackgroundSource    *image.RGBA
+	cursorPixel                *Point
+	capturedCursor             *screenshotEditorCapturedCursor
+	showWindow                 func(*ManagedWindow) error
+	afterShow                  func()
+	chromeScale                func(selection Rect) float32
+	desktopPixelOrigin         Point
+	setPointerPosition         func(Point) error
+	cursorPosition             func() *Point
+	setRecordingBounds         func(*Window, Rect, Size, float32) error
+	prepareRecordingToolbar    func(*Window) error
 	// retainRecordingBorder keeps the Go-drawn selection stroke visible while
 	// recording. Linux has no native hollow strip windows like Windows.
 	retainRecordingBorder bool
@@ -272,15 +381,30 @@ func (capture screenshotDesktopCapture) close() {
 // newScreenshotEditorOverlayState applies an optional native selection before the portable editor is shown.
 func newScreenshotEditorOverlayState(options ScreenshotOptions, uiImage *Image, platform screenshotEditorPlatform) *screenshotEditorOverlayState {
 	state := &screenshotEditorOverlayState{
+		writeClipboardText:  options.PublishClipboardText,
+		capturedDisplays:    options.capturedDisplays,
+		document:            platform.document,
+		backgroundWallpaper: options.preloadedWallpaper,
+		preloadBackground:   options.preloadedWallpaper != nil,
+		viewportScale:       1,
 		image:               uiImage,
+		captureWindow:       platform.captureWindow,
 		sizeDialogOptions:   options,
 		frameSize:           platform.frameSize,
+		windowCandidates:    platform.windowCandidates,
+		displayCandidates:   platform.displayCandidates,
+		objectQuery:         platform.objectQuery,
+		objectQueryClose:    platform.objectQueryClose,
 		autoConfirm:         options.AutoConfirm,
 		hideTools:           options.HideAnnotationToolbar,
 		allowVideoRecording: options.AllowVideoRecording,
+		extraActions:        append([]common.ScreenshotExtraAction(nil), options.ExtraActions...),
+		hoveredExtraIndex:   -1,
 		annotationColor:     screenshotEditorAnnotationColor,
+		highlighterColor:    screenshotEditorHighlighterColor,
 		mosaicRadius:        screenshotEditorMosaicRadius,
 		textFontSize:        screenshotEditorTextFontSize,
+		numberFontSize:      screenshotEditorNumberFontSize,
 		nextNumber:          1,
 		cursorPixel:         platform.cursorPixel,
 		capturedCursor:      platform.capturedCursor,
@@ -301,12 +425,23 @@ func newScreenshotEditorOverlayState(options ScreenshotOptions, uiImage *Image, 
 		options.AnnotationTooltips.Arrow,
 		options.AnnotationTooltips.Number,
 		options.AnnotationTooltips.Mosaic,
+		options.AnnotationTooltips.Brush,
+		options.AnnotationTooltips.Highlighter,
+		options.AnnotationTooltips.Eraser,
 	}
 	state.actionTooltips = options.ActionTooltips
+	state.fontSizeLabel = options.AnnotationTooltips.FontSize
 	if platform.initialSelection != nil {
 		state.selection = normalizeScreenshotEditorRect(*platform.initialSelection, platform.frameSize)
 		state.hasSelection = state.selection.Width >= 2 && state.selection.Height >= 2
 		state.colorInspectorDismissed = true
+	}
+	if platform.document != nil {
+		state.annotations = platform.restoredAnnotations
+		state.showCursor = platform.document.ShowCursor
+		for _, mark := range state.annotations {
+			state.nextNumber = max(state.nextNumber, mark.number+1)
+		}
 	}
 	return state
 }
@@ -318,7 +453,7 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 			_ = managed.Close()
 		}
 	}()
-	if source == nil || platform.setWindowBounds == nil || platform.logicalSelection == nil || platform.captureDesktop == nil {
+	if source == nil || platform.setWindowBounds == nil || platform.logicalSelection == nil || (platform.document == nil && platform.captureDesktop == nil) {
 		return ScreenshotResult{}, errors.New("screenshot editor platform is incomplete")
 	}
 	uiImage, err := newScreenshotEditorImage(source)
@@ -327,8 +462,31 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 	}
 
 	state := newScreenshotEditorOverlayState(options, uiImage, platform)
-	state.startScrolling = func() {
-		state.beginScrollingCapture(source, platform)
+	state.startObjectSelection()
+	defer state.stopObjectSelection()
+	state.originalSource = source
+	defer state.releaseWindowBackground()
+	if platform.initialWindowSource != nil && platform.initialSelection != nil {
+		if err := state.installWindowCapture(*platform.initialSelection, platform.initialWindowSource); err != nil {
+			return ScreenshotResult{}, err
+		}
+	}
+	if platform.initialBackgroundSource != nil && state.hasSelection {
+		state.backgroundSource = platform.initialBackgroundSource
+		state.showBackground = platform.document != nil && platform.document.ShowBackground
+		if state.showBackground {
+			clip, err := screenshotEditorPixelSelection(source.Bounds(), state.selection, state.frameSize)
+			if err != nil {
+				return ScreenshotResult{}, err
+			}
+			state.backgroundPreview, err = newScreenshotEditorImage(composeScreenshotWindowBackgroundPreview(state.backgroundCaptureSourceLocked(), clip, state.backgroundSource))
+			if err != nil {
+				return ScreenshotResult{}, err
+			}
+		}
+	}
+	if platform.document == nil {
+		state.startScrolling = func() { state.beginScrollingCapture(source, platform) }
 	}
 	manager := options.WindowManager
 	if manager == nil {
@@ -343,7 +501,10 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 	}
 	defer host.end(state)
 	defer func() {
-		_ = Call(func() { state.closeSizeDialog(false) })
+		_ = Call(func() {
+			state.setPointerCursor(PointerCursorDefault)
+			state.closeSizeDialog(false)
+		})
 	}()
 	var openErr error
 	err = Call(func() {
@@ -356,11 +517,26 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 		overlay := managed.Window()
 		state.mu.Lock()
 		state.window = overlay
-		state.writeClipboardText = overlay.WriteClipboardText
+		if state.writeClipboardText == nil {
+			state.writeClipboardText = overlay.WriteClipboardText
+		}
 		state.mu.Unlock()
 		openErr = platform.setWindowBounds(overlay)
+		if openErr == nil && platform.document == nil && platform.cursorPosition != nil {
+			if pointer := platform.cursorPosition(); pointer != nil {
+				state.mu.Lock()
+				state.pointerPosition = *pointer
+				state.pointerInside = true
+				state.updateObjectSelectionLocked(*pointer)
+				state.mu.Unlock()
+			}
+		}
 		if openErr == nil {
-			_, openErr = managed.Show()
+			if platform.showWindow != nil {
+				openErr = platform.showWindow(managed)
+			} else {
+				_, openErr = managed.Show()
+			}
 		}
 		if openErr == nil && platform.afterShow != nil {
 			platform.afterShow()
@@ -385,6 +561,30 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 	case <-time.After(175 * time.Second):
 		outcome.cancelled = true
 	}
+	completionStartedAt := outcome.confirmedAt
+	if completionStartedAt.IsZero() {
+		completionStartedAt = time.Now()
+	}
+	if outcome.cancelled {
+		state.hideEditorWindow()
+	}
+	// Native window capture may still be detaching pixels from the desktop DIB when the user cancels.
+	state.mu.Lock()
+	windowCaptureDone := state.windowCaptureDone
+	state.mu.Unlock()
+	if windowCaptureDone != nil {
+		<-windowCaptureDone
+	}
+	// Only an enabled effect waits for wallpaper decoding; cancellation below joins any active pixel composition.
+	// Read this after native capture finishes, since it can start background preparation itself.
+	state.mu.Lock()
+	backgroundDone := state.backgroundDone
+	waitForBackground := !outcome.cancelled && !outcome.record && outcome.copiedColor == "" && state.showBackground
+	state.mu.Unlock()
+	if waitForBackground && backgroundDone != nil {
+		<-backgroundDone
+	}
+	state.stopWindowBackgroundPreparation()
 	state.stopScrollingCapture()
 	if outcome.cancelled {
 		return ScreenshotResult{Cancelled: true}, nil
@@ -392,9 +592,20 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 	if outcome.copiedColor != "" {
 		return ScreenshotResult{CopiedColor: outcome.copiedColor}, nil
 	}
-
+	if !outcome.record {
+		state.hideEditorWindow()
+	}
 	state.mu.Lock()
+	// The hidden editor no longer needs its full-desktop background preview while export or recording proceeds.
+	state.backgroundPreview = nil
 	selection := state.selection
+	exportSource := source
+	windowCapture := state.windowSource != nil && state.windowSelection != nil && *state.windowSelection == selection
+	if windowCapture {
+		exportSource = state.windowSource
+	}
+	backgroundSource := state.backgroundSource
+	showBackground := state.showBackground && backgroundSource != nil && !state.scrolling
 	frameSize := state.frameSize
 	if state.workspaceSize.Width > 0 && state.workspaceSize.Height > 0 {
 		frameSize = state.workspaceSize
@@ -404,19 +615,58 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 	scrollingFrames := append([]screenshotScrollingFrame(nil), state.scrollingFrames...)
 	cursorPixel := state.cursorPixel
 	showCursor := state.showCursor
-	annotationScale := max(float32(1), state.uiScale)
+	annotationScale := state.annotationScale()
+	logicalSelectionInput := selection
+	if showBackground {
+		logicalSelectionInput = screenshotWindowBackgroundBounds(selection, backgroundSource, source.Bounds(), frameSize)
+	}
+	if state.document != nil {
+		logicalSelectionInput = state.surfaceRect(logicalSelectionInput)
+	}
 	state.mu.Unlock()
 	if outcome.record {
+		state.releaseWindowBackground()
+		backgroundSource, exportSource = nil, nil
 		return runScreenshotRecording(options, state, selection, frameSize, platform)
 	}
-	exportPath := options.ExportFilePath
-	reservedExport := false
-	if exportPath == "" {
-		exportPath, err = reserveScreenshotExportFilePath()
+	// Re-editing always creates a new record, even if Save As selects the original file.
+	if options.EditScreenshotPath != "" && outcome.saveAsPath != "" && screenshotExportPathsEqual(screenshotSaveAsExportPath(outcome.saveAsPath), options.EditScreenshotPath) {
+		return ScreenshotResult{}, errors.New("cannot overwrite the original screenshot while re-editing")
+	}
+	var exportedImage image.Image
+	exportStartedAt := time.Now()
+	if scrolling {
+		stitched, stitchErr := stitchScreenshotScrollingFrames(scrollingFrames)
+		if stitchErr != nil {
+			return ScreenshotResult{}, stitchErr
+		}
+		exportedImage = stitched
+	} else {
+		composited, composeErr := exportScreenshotSelection(exportSource, annotations, selection, frameSize, annotationScale, cursorPixel, showCursor, state.capturedCursor)
+		if composeErr != nil {
+			return ScreenshotResult{}, composeErr
+		}
+		exportedImage = composited
+		// Unpainted window pixels already carry their original alpha; only new paint needs clipping.
+		if windowCapture && (len(annotations) > 0 || (showCursor && cursorPixel != nil)) {
+			clipScreenshotWindowAlpha(composited, exportSource, selection, frameSize)
+		}
+		if showBackground {
+			exportedImage = composeScreenshotWindowBackground(composited, backgroundSource)
+		}
+	}
+	util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+		"screenshot_export stage=composed prepareMs=%d composeMs=%d totalMs=%d size=%dx%d background=%t",
+		exportStartedAt.Sub(completionStartedAt).Milliseconds(), time.Since(exportStartedAt).Milliseconds(),
+		time.Since(completionStartedAt).Milliseconds(), exportedImage.Bounds().Dx(), exportedImage.Bounds().Dy(), showBackground,
+	))
+	exportPath := screenshotSaveAsExportPath(options.ExportFilePath)
+	reservedExport := exportPath == ""
+	if reservedExport {
+		exportPath, err = reserveScreenshotExportFilePath(options.ExportDirectory)
 		if err != nil {
 			return ScreenshotResult{}, err
 		}
-		reservedExport = true
 	}
 	exportSucceeded := false
 	if reservedExport {
@@ -426,57 +676,99 @@ func runScreenshotEditor(options ScreenshotOptions, source image.Image, platform
 			}
 		}()
 	}
-	var exportedImage image.Image
-	if scrolling {
-		stitched, stitchErr := stitchScreenshotScrollingFrames(scrollingFrames)
-		if stitchErr != nil {
-			return ScreenshotResult{}, stitchErr
+	logicalSelection := platform.logicalSelection(logicalSelectionInput, frameSize)
+	pinOverlayShown := false
+	if outcome.pinned && !options.inHelper {
+		pinStartedAt := time.Now()
+		if pinErr := pinScreenshotOverlay(exportedImage, exportPath, logicalSelection); pinErr != nil {
+			util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to pin screenshot overlay: pathKind=%s err=%s", diagnostic.PathKind(exportPath), diagnostic.ErrorKind(pinErr)))
+		} else {
+			pinOverlayShown = true
 		}
-		if err := writeScreenshotImage(exportPath, stitched); err != nil {
-			return ScreenshotResult{}, err
-		}
-		exportedImage = stitched
-	} else {
-		pixelSelection, err := screenshotEditorPixelSelection(source.Bounds(), selection, frameSize)
-		if err != nil {
-			return ScreenshotResult{}, err
-		}
-		composited, err := renderScreenshotEditorAnnotations(source, annotations, selection, frameSize, annotationScale)
-		if err != nil {
-			return ScreenshotResult{}, err
-		}
-		if showCursor && cursorPixel != nil {
-			if err := renderScreenshotEditorCursor(composited, *cursorPixel, selection, frameSize, state.capturedCursor); err != nil {
-				return ScreenshotResult{}, err
-			}
-		}
-		cropped := image.NewRGBA(image.Rect(0, 0, pixelSelection.Dx(), pixelSelection.Dy()))
-		draw.Draw(cropped, cropped.Bounds(), composited, pixelSelection.Min, draw.Src)
-		if err := writeScreenshotImage(exportPath, cropped); err != nil {
-			return ScreenshotResult{}, err
-		}
-		exportedImage = cropped
+		util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+			"screenshot pin overlay ready: compose=%s overlay=%s size=%dx%d",
+			pinStartedAt.Sub(exportStartedAt).Round(time.Millisecond), time.Since(pinStartedAt).Round(time.Millisecond),
+			exportedImage.Bounds().Dx(), exportedImage.Bounds().Dy(),
+		))
 	}
-	if savePath := screenshotSaveAsExportPath(outcome.saveAsPath); savePath != "" && !screenshotExportPathsEqual(savePath, exportPath) {
-		if err := writeScreenshotImage(savePath, exportedImage); err != nil {
-			util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to write screenshot download: path=%s err=%s", savePath, err.Error()))
-		}
-	}
-
+	copyToClipboard := options.CopyToClipboard && !outcome.pinned && outcome.saveAsPath == ""
 	result := ScreenshotResult{
 		PinToScreen:             outcome.pinned,
+		PinOverlayShown:         pinOverlayShown,
 		ArtifactKind:            "image",
 		ArtifactPath:            exportPath,
 		ScreenshotPath:          exportPath,
 		ClipboardWriteSucceeded: outcome.pinned || outcome.saveAsPath != "" || !options.CopyToClipboard,
-		LogicalSelection:        platform.logicalSelection(selection, frameSize),
+		LogicalSelection:        logicalSelection,
+		ExtraActionID:           outcome.extraActionID,
 	}
-	if options.CopyToClipboard && !outcome.pinned && outcome.saveAsPath == "" {
-		if err := overlay.WriteClipboardImage(exportedImage); err != nil {
+	var clipboardPNG bytes.Buffer
+	if copyToClipboard {
+		encodeStartedAt := time.Now()
+		if err := imageencode.PNG(&clipboardPNG, exportedImage); err != nil {
+			return ScreenshotResult{}, fmt.Errorf("encode screenshot clipboard image: %w", err)
+		}
+		util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+			"screenshot_export stage=png_encoded durationMs=%d totalMs=%d bytes=%d",
+			time.Since(encodeStartedAt).Milliseconds(), time.Since(completionStartedAt).Milliseconds(), clipboardPNG.Len(),
+		))
+		// Publish before filesystem work; history reuses the exact bytes after the image becomes pasteable.
+		clipboardStartedAt := time.Now()
+		write := overlay.WriteClipboardImageWithPNG
+		if options.publishPNG != nil {
+			write = func(_ image.Image, png []byte) error { return options.publishPNG(png) }
+		}
+		if err := publishScreenshotClipboard(write, exportedImage, clipboardPNG.Bytes(), options.OnClipboardReady); err != nil {
 			result.ClipboardWarningMessage = err.Error()
 		} else {
 			result.ClipboardWriteSucceeded = true
 		}
+		util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+			"screenshot_export stage=clipboard_ready durationMs=%d totalMs=%d success=%t reusedPNG=%t",
+			time.Since(clipboardStartedAt).Milliseconds(), time.Since(completionStartedAt).Milliseconds(), result.ClipboardWriteSucceeded, clipboardPNG.Len() > 0,
+		))
+	}
+	fileStartedAt := time.Now()
+	if copyToClipboard {
+		err = writeScreenshotPNG(exportPath, clipboardPNG.Bytes())
+	} else {
+		err = writeScreenshotImage(exportPath, exportedImage)
+	}
+	if err != nil {
+		return ScreenshotResult{}, err
+	}
+	util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+		"screenshot_export stage=file_written durationMs=%d totalMs=%d format=%s retainedPNGBytes=%d",
+		time.Since(fileStartedAt).Milliseconds(), time.Since(completionStartedAt).Milliseconds(), filepath.Ext(exportPath), clipboardPNG.Len(),
+	))
+	if savePath := screenshotSaveAsExportPath(outcome.saveAsPath); savePath != "" && !screenshotExportPathsEqual(savePath, exportPath) {
+		if err := writeScreenshotImage(savePath, exportedImage); err != nil {
+			util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to write screenshot download: pathKind=%s err=%s", diagnostic.PathKind(savePath), diagnostic.ErrorKind(err)))
+		}
+	}
+	if options.SaveEditableScene && !scrolling {
+		sceneStartedAt := time.Now()
+		// Refuse an editable scene if the desktop changed while the capture editor was open.
+		displays, err := screen.ListDisplays()
+		if err == nil && !screenshotDisplayLayoutMatches(options.capturedDisplays, displays) {
+			err = ErrScreenshotDisplayLayoutChanged
+		}
+		util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+			"screenshot_export stage=scene_display_checked durationMs=%d totalMs=%d success=%t",
+			time.Since(sceneStartedAt).Milliseconds(), time.Since(completionStartedAt).Milliseconds(), err == nil,
+		))
+		if err == nil {
+			state.mu.Lock()
+			result.SaveEditableScene, err = prepareScreenshotDocumentSave(exportPath, source, exportedImage, state)
+			state.mu.Unlock()
+		}
+		if err != nil {
+			result.EditableSceneWarning = err.Error()
+		}
+		util.GetLogger().Debug(context.Background(), fmt.Sprintf(
+			"screenshot_export stage=scene_prepared durationMs=%d totalMs=%d success=%t",
+			time.Since(sceneStartedAt).Milliseconds(), time.Since(completionStartedAt).Milliseconds(), err == nil,
+		))
 	}
 	exportSucceeded = true
 	return result, nil
@@ -514,27 +806,41 @@ func screenshotEditorPixelSelection(sourceBounds image.Rectangle, selection Rect
 	return pixelSelection, nil
 }
 
-// writeScreenshotImage uses JPEG for default exports while honoring explicit PNG paths from callers.
+// writeScreenshotImage uses the same PNG encoder for history and user-chosen destinations.
 func writeScreenshotImage(path string, source image.Image) error {
+	return writeScreenshotExport(path, func(writer io.Writer) error {
+		return imageencode.PNG(writer, source)
+	})
+}
+
+// writeScreenshotPNG saves the already-published clipboard image without another encoding pass.
+func writeScreenshotPNG(path string, encoded []byte) error {
+	return writeScreenshotExport(path, func(writer io.Writer) error {
+		_, err := writer.Write(encoded)
+		return err
+	})
+}
+
+// writeScreenshotExport atomically publishes an encoded image so history never reads an incomplete export.
+func writeScreenshotExport(path string, write func(io.Writer) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create screenshot export directory: %w", err)
 	}
-	file, err := os.Create(path)
+	// History queries must see either the previous export or a complete image, never an encoding in progress.
+	file, err := os.CreateTemp(filepath.Dir(path), ".screenshot-export-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create screenshot export file: %w", err)
 	}
-	var encodeErr error
-	if extension := strings.ToLower(filepath.Ext(path)); extension == ".jpg" || extension == ".jpeg" {
-		encodeErr = jpeg.Encode(file, source, &jpeg.Options{Quality: screenshotJPEGQuality})
-	} else {
-		encodeErr = png.Encode(file, source)
-	}
-	if encodeErr != nil {
+	defer os.Remove(file.Name())
+	if err := write(file); err != nil {
 		_ = file.Close()
-		return fmt.Errorf("encode screenshot image: %w", encodeErr)
+		return fmt.Errorf("write screenshot image: %w", err)
 	}
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("close screenshot export file: %w", err)
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("publish screenshot export file: %w", err)
 	}
 	return nil
 }
@@ -549,22 +855,72 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 		state.cancelRect = cancel
 		state.saveRect = save
 		state.toolbarRect = toolbar
+		state.toolbarGripRect = Rect{}
 		state.sizeLabelRect = Rect{}
+		state.sizeRatioRect, state.sizeRatioMenuRect, state.sizeRatioMenuOpen = Rect{}, Rect{}, false
 		state.mu.Unlock()
 		state.publishSizeLabel(Rect{}, "")
 		drawScreenshotScrollingControls(displayList, frame.Size, preview, uiScale)
 		return
 	}
+	if frame.Damage.Width > 0 && frame.Damage.Height > 0 {
+		// Rotating native buffers can expand damage after recording; they need the complete scene to restore older pixels.
+		if state.window.DisplayListDamageCullingEnabled() {
+			displayList.SetDamage(frame.Damage)
+		}
+		displayList.SetNativeDamage(frame.Damage)
+	}
 	state.frameSize = frame.Size
 	selection := normalizeScreenshotEditorRect(state.selection, frame.Size)
 	hasSelection := state.hasSelection || state.dragging
+	previewImage := state.image
+	backgroundAvailable := state.hasSelection && !state.dragging
+	if state.preloadBackground && backgroundAvailable && state.editMode == screenshotEditorEditNone && state.backgroundDone == nil && !state.backgroundClosed && !state.scrollingStarting {
+		// The first frame of each settled selection has its actual geometry and display scale.
+		defer state.prepareWindowBackground()
+	}
+	backgroundEnabled := state.showBackground && state.backgroundSource != nil
+	backgroundLoading := (state.showBackground && state.backgroundLoading) || (state.windowSelection != nil && state.windowSource == nil)
+	backgroundFailed := state.backgroundFailed
+	backgroundImage := state.backgroundPreview
+	previewSource := state.originalSource
+	var previewWallpaper *image.RGBA
+	var previewWindowAlpha bool
+	if backgroundEnabled && backgroundImage != nil {
+		previewSource = state.backgroundCaptureSourceLocked()
+		previewWallpaper = state.backgroundSource
+		previewWindowAlpha = state.windowSource != nil && state.windowSelection != nil && *state.windowSelection == state.selection
+	}
+	backgroundSize := image.Point{}
+	if state.backgroundSource != nil {
+		backgroundSize = state.backgroundSource.Bounds().Size()
+	}
+	// Creation drags can have negative dimensions; their border and handles must follow the normalized crop.
+	backgroundBounds := selection
+	toolbarFrame := screenshotEditorToolbarFrame(selection, Rect{Width: frame.Size.Width, Height: frame.Size.Height}, state.displayCandidates)
+	if backgroundEnabled {
+		// Keep intentional off-screen wallpaper padding instead of clamping the outer canvas to the desktop.
+		backgroundBounds = state.selectionBoundsLocked()
+	}
+	previewWindow := !hasSelection && state.pointerInside
+	if previewWindow {
+		state.updateObjectSelectionLocked(state.pointerPosition)
+		var animating bool
+		selection, animating = state.objectSelection.transition.sample(time.Now())
+		state.objectSelection.transition.presented = selection.Width >= 2 && selection.Height >= 2
+		if animating && state.window != nil {
+			defer state.window.RequestAnimationFrame()
+		}
+		backgroundBounds = selection
+		hasSelection = selection.Width >= 2 && selection.Height >= 2
+	}
 	pointerPosition := state.pointerPosition
 	pointerInside := state.pointerInside
 	colorInspectorDismissed := state.colorInspectorDismissed
 	uiScale := float32(1)
 	if state.chromeScale != nil {
 		scaleRect := selection
-		if !hasSelection && pointerInside {
+		if (!hasSelection || previewWindow) && pointerInside {
 			scaleRect = Rect{X: pointerPosition.X, Y: pointerPosition.Y, Width: 1, Height: 1}
 		}
 		if scaleRect.Width > 0 && scaleRect.Height > 0 {
@@ -575,24 +931,57 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 	if pointerInside && state.chromeScale != nil {
 		inspectorScale = max(float32(1), state.chromeScale(Rect{X: pointerPosition.X, Y: pointerPosition.Y, Width: 1, Height: 1}))
 	}
+	if state.document != nil {
+		uiScale /= state.viewportScale
+	}
 	state.uiScale = uiScale
+	annotationScale := state.annotationScale()
 	scaled := func(value float32) float32 { return value * uiScale }
 	for index := range state.annotations {
-		state.measureTextAnnotation(&state.annotations[index], uiScale)
-		state.measureNumberAnnotation(&state.annotations[index], uiScale)
+		state.annotations[index].measureLabel(state.window, annotationScale)
 	}
 	dragging := state.dragging
+	ratio := state.selectionAspectRatio
+	ratioLocked := ratio > 0
+	selectionReleasedAt := state.selectionReleasedAt
+	if !dragging && !selectionReleasedAt.IsZero() {
+		state.selectionReleasedAt = time.Time{}
+		buildStartedAt := time.Now()
+		defer func() {
+			util.GetLogger().Debug(context.Background(), fmt.Sprintf("screenshot_toolbar stage=frame_built selectionToBuildUs=%d buildUs=%d", time.Since(selectionReleasedAt).Microseconds(), time.Since(buildStartedAt).Microseconds()))
+		}()
+	}
 	activeTool := state.activeTool
 	hideTools := state.hideTools
+	toolbarMoved := state.toolbarMoved
+	toolbarOrigin := state.toolbarOrigin
 	annotationColor := state.annotationColor
+	creationColor := state.creationColorLocked()
 	mosaicRadius := state.mosaicRadius
+	showMosaicCursor := activeTool == screenshotEditorToolMosaic && !state.autoConfirm && state.pointerCursor == PointerCursorHidden &&
+		state.mosaicPointerCursorLocked(pointerPosition) == PointerCursorHidden
+	if state.annotationDragging && state.draft != nil && state.draft.tool == screenshotEditorToolMosaic {
+		mosaicRadius = screenshotEditorAnnotationMosaicRadius(*state.draft)
+	}
+	strokeRadius := state.strokeRadiusLocked(activeTool) * annotationScale
+	showStrokeCursor := activeTool.isFreehand() &&
+		!state.autoConfirm && state.pointerCursor == PointerCursorHidden && state.mosaicPointerCursorLocked(pointerPosition) == PointerCursorHidden
 	textFontSize := state.textFontSize
+	fontSize := state.fontSizeLocked()
 	textEditing := state.textEditing
 	caretVisible := state.caretVisible
 	editingTextIndex := state.editingTextIndex
 	hasEditingText := state.hasEditingText && editingTextIndex >= 0 && editingTextIndex < len(state.annotations)
 	textPosition := state.textPosition
+	textValue := state.textDraft
 	textPreview, textCaretPrefix := screenshotEditorTextEditingValue(state.textDraft, state.textMarked, state.textCaret)
+	textSelection := TextSelection{}
+	if state.textEditor != nil {
+		snapshot := state.textEditor.State()
+		textValue = snapshot.Text
+		textSelection = snapshot.Selection
+		textPreview, textCaretPrefix = screenshotEditorTextEditingPreview(snapshot)
+	}
 	scrollingStarting := state.scrollingStarting
 	cursorPixel := state.cursorPixel
 	capturedCursor := state.capturedCursor
@@ -607,7 +996,7 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 		annotations[editingTextIndex].text = textPreview
 		annotations[editingTextIndex].color = annotationColor
 		annotations[editingTextIndex].fontSize = textFontSize
-		state.measureTextAnnotation(&annotations[editingTextIndex], uiScale)
+		annotations[editingTextIndex].measureLabel(state.window, annotationScale)
 	}
 	drawAnnotations := annotations
 	selectedAnnotation := state.selectedAnnotation
@@ -619,10 +1008,17 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 	tooltips := state.tooltips
 	hoveredAction := state.hoveredAction
 	hasHoveredAction := state.hasHoveredAction
+	hoveredExtraIndex := state.hoveredExtraIndex
 	actionTooltips := state.actionTooltips
+	var highlighterDraft *screenshotEditorAnnotation
 	if state.draft != nil {
-		annotations = append(annotations, *state.draft)
-		drawAnnotations = annotations
+		if state.draft.tool == screenshotEditorToolHighlighter {
+			draft := *state.draft
+			highlighterDraft = &draft
+		} else {
+			annotations = append(annotations, *state.draft)
+			drawAnnotations = annotations
+		}
 	}
 	if hasEditingText {
 		drawAnnotations = append([]screenshotEditorAnnotation(nil), annotations[:editingTextIndex]...)
@@ -631,9 +1027,12 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 	if textEditing && textPreview != "" {
 		preview := screenshotEditorAnnotation{
 			tool: screenshotEditorToolText, start: textPosition, text: textPreview,
-			color: annotationColor, fontSize: textFontSize,
+			color: annotationColor, fontSize: textFontSize, paintOrder: state.nextAnnotationPaintOrderLocked(),
 		}
-		state.measureTextAnnotation(&preview, uiScale)
+		if hasEditingText {
+			preview.paintOrder = annotations[editingTextIndex].paintOrder
+		}
+		preview.measureLabel(state.window, annotationScale)
 		drawAnnotations = append(drawAnnotations, preview)
 	}
 	state.confirmRect = Rect{}
@@ -643,177 +1042,244 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 	state.undoRect = Rect{}
 	state.scrollRect = Rect{}
 	state.cursorRect = Rect{}
+	state.backgroundRect = Rect{}
 	state.recordRect = Rect{}
 	state.toolbarRect = Rect{}
+	state.toolbarGripRect = Rect{}
 	state.sizeLabelRect = Rect{}
+	state.sizeRatioRect = Rect{}
 	state.toolRects = [screenshotEditorToolCount]Rect{}
 	state.editBarRect = Rect{}
 	state.editColorRects = [6]Rect{}
 	state.editSizeRects = [3]Rect{}
-	state.editDecreaseRect = Rect{}
-	state.editIncreaseRect = Rect{}
+	state.editFontSizeRect = Rect{}
 	state.editDeleteRect = Rect{}
 	state.mu.Unlock()
 
 	displayList.Clear(Color{A: 255})
-	displayList.DrawImage(state.image, Rect{Width: frame.Size.Width, Height: frame.Size.Height})
-	dim := Color{A: 119}
+	frameRect := Rect{Width: frame.Size.Width, Height: frame.Size.Height}
+	hasBackgroundPreview := backgroundEnabled && backgroundImage != nil
+	displayList.DrawImage(previewImage, frameRect)
+	dim := Color{A: screenshotEditorDimAlpha}
 	if !hasSelection || selection.Width <= 0 || selection.Height <= 0 {
 		state.publishSizeLabel(Rect{}, "")
-		displayList.FillRect(Rect{Width: frame.Size.Width, Height: frame.Size.Height}, dim)
+		displayList.FillRect(frameRect, dim)
 		if pointerInside && !colorInspectorDismissed {
-			drawScreenshotEditorColorInspector(displayList, state.image, frame.Size, pointerPosition, desktopPixelOrigin, inspectorScale)
+			drawScreenshotEditorColorInspector(displayList, previewImage, frame.Size, pointerPosition, desktopPixelOrigin, inspectorScale)
 		}
 		return
 	}
-	displayList.FillRect(Rect{Width: frame.Size.Width, Height: selection.Y}, dim)
-	displayList.FillRect(Rect{Y: selection.Y + selection.Height, Width: frame.Size.Width, Height: max(float32(0), frame.Size.Height-selection.Y-selection.Height)}, dim)
-	displayList.FillRect(Rect{Y: selection.Y, Width: selection.X, Height: selection.Height}, dim)
-	displayList.FillRect(Rect{X: selection.X + selection.Width, Y: selection.Y, Width: max(float32(0), frame.Size.Width-selection.X-selection.Width), Height: selection.Height}, dim)
-
+	// Adjacent translucent bands leave bright seams where their antialiased edges meet.
+	displayList.FillRect(frameRect, dim)
+	if hasBackgroundPreview {
+		// Clip to the editor surface when off-screen wallpaper padding extends beyond the desktop.
+		displayList.PushClipRect(frameRect)
+		displayList.DrawImage(backgroundImage, backgroundBounds)
+		displayList.PopClipRect()
+	}
 	displayList.PushClipRect(selection)
-	drawScreenshotEditorAnnotations(displayList, drawAnnotations, state.image, frame.Size, uiScale)
+	if !hasBackgroundPreview {
+		// Restore the opaque base as well so transparent capture pixels are not blended twice.
+		displayList.FillRect(frameRect, Color{A: 255})
+		displayList.DrawImage(previewImage, frameRect)
+	}
+	if textEditing && !textSelection.Collapsed() {
+		drawScreenshotEditorTextSelection(displayList, state.window, textPosition, textValue, textSelection, textFontSize*annotationScale, annotationColor, annotationScale)
+	}
+	drawScreenshotEditorAnnotations(displayList, state.window, drawAnnotations, previewImage, frame.Size, annotationScale)
+	state.highlighterPreview.draw(displayList, previewSource, previewWallpaper, previewWindowAlpha, selection, frame.Size, annotationScale, drawAnnotations, highlighterDraft)
 	if textEditing && caretVisible {
-		renderedTextSize := textFontSize * uiScale
-		caretX := textPosition.X + screenshotEditorEstimatedTextWidth(textCaretPrefix, renderedTextSize)
-		displayList.FillRect(Rect{X: caretX, Y: textPosition.Y, Width: max(float32(1), 1.5*uiScale), Height: renderedTextSize + 4*uiScale}, annotationColor)
+		displayList.FillRect(screenshotEditorTextCaretRect(state.window, textPosition, textCaretPrefix, textFontSize, annotationScale), annotationColor)
 	}
 	if showCursor && cursorPixel != nil {
-		drawScreenshotEditorCursor(displayList, screenshotEditorCursorLogicalPoint(*cursorPixel, state.image, frame.Size), capturedCursor, state.image, frame.Size)
+		drawScreenshotEditorCursor(displayList, screenshotEditorCursorLogicalPoint(*cursorPixel, previewImage, frame.Size), capturedCursor, previewImage, frame.Size)
 	}
 	if hasHoveredMark {
-		drawScreenshotEditorAnnotationHandles(displayList, annotations[hoveredAnnotation], uiScale)
+		drawScreenshotEditorAnnotationHandles(displayList, annotations[hoveredAnnotation], annotationScale)
 	} else if hasSelectedMark {
-		drawScreenshotEditorAnnotationHandles(displayList, annotations[selectedAnnotation], uiScale)
+		drawScreenshotEditorAnnotationHandles(displayList, annotations[selectedAnnotation], annotationScale)
 	}
 	displayList.PopClipRect()
 
 	green := Color{R: 41, G: 255, B: 114, A: 255}
-	displayList.StrokeRoundedRect(selection, 0, scaled(2), green)
-	drawScreenshotEditorHandles(displayList, selection, green, uiScale)
-	toolbarRect := Rect{}
-	if !dragging && !state.autoConfirm {
-		toolbarWidth := scaled(182)
-		if !hideTools {
-			toolbarWidth = scaled(686)
-			if state.allowVideoRecording {
-				toolbarWidth += scaled(54)
-			}
+	displayList.StrokeRoundedRect(backgroundBounds, 0, scaled(2), green)
+	if previewWindow {
+		state.publishSizeLabel(Rect{}, "")
+		if pointerInside && !colorInspectorDismissed {
+			drawScreenshotEditorColorInspector(displayList, previewImage, frame.Size, pointerPosition, desktopPixelOrigin, inspectorScale)
 		}
-		toolbarHeight := scaled(60)
+		return
+	}
+	drawScreenshotEditorHandles(displayList, backgroundBounds, green, uiScale)
+	if showMosaicCursor {
+		drawScreenshotEditorMosaicCursor(displayList, pointerPosition, mosaicRadius, uiScale)
+	}
+	if showStrokeCursor {
+		drawScreenshotEditorStrokeCursor(displayList, pointerPosition, strokeRadius, uiScale)
+	}
+	toolbarRect := Rect{}
+	toolbarSize, toolbarButtons := screenshotEditorToolbarLayout(toolbarFrame.Width, uiScale, hideTools, state.allowVideoRecording, state.document == nil, backgroundAvailable, len(state.extraActions))
+	if !dragging && !state.autoConfirm {
+		toolbarWidth, toolbarHeight := toolbarSize.Width, toolbarSize.Height
 		toolbarStackHeight := toolbarHeight
 		if !hideTools {
-			toolbarStackHeight += scaled(64)
+			editTool := activeTool
+			if hasSelectedMark {
+				editTool = annotations[selectedAnnotation].tool
+			}
+			_, editHeight, _ := screenshotEditorEditBarSize(toolbarFrame.Width, editTool, hasSelectedMark, uiScale)
+			toolbarStackHeight += editHeight + scaled(8)
 		}
-		toolbarRect = screenshotEditorToolbarPlacement(selection, Rect{Width: frame.Size.Width, Height: frame.Size.Height}, toolbarWidth, toolbarHeight, toolbarStackHeight, uiScale)
+		toolbarRect = screenshotEditorToolbarPlacement(backgroundBounds, toolbarFrame, toolbarWidth, toolbarHeight, toolbarStackHeight, uiScale)
+		if toolbarMoved {
+			origin := clampScreenshotEditorToolbarOrigin(toolbarOrigin, toolbarWidth, toolbarHeight, frame.Size, uiScale)
+			toolbarRect.X, toolbarRect.Y = origin.X, origin.Y
+		}
 	}
 	label := fmt.Sprintf("%.0f x %.0f", selection.Width, selection.Height)
-	if state.image != nil {
-		if pixels, err := screenshotEditorPixelSelection(image.Rect(0, 0, state.image.Width, state.image.Height), selection, frame.Size); err == nil {
+	if previewImage != nil {
+		if pixels, err := screenshotEditorPixelSelection(image.Rect(0, 0, previewImage.Width, previewImage.Height), selection, frame.Size); err == nil {
 			label = fmt.Sprintf("%d x %d", pixels.Dx(), pixels.Dy())
 		}
 	}
-	drawScreenshotEditorSizeLabel(displayList, state.window, label, selection, toolbarRect, frame.Size, uiScale)
+	if backgroundEnabled && backgroundImage != nil {
+		label = fmt.Sprintf("%d x %d", backgroundSize.X, backgroundSize.Y)
+	}
+	drawScreenshotEditorSizeLabel(displayList, state.window, label, backgroundBounds, toolbarRect, frame.Size, uiScale, ratioLocked)
 	if dragging || state.autoConfirm {
 		state.publishSizeLabel(Rect{}, "")
 		return
 	}
-	chip := screenshotEditorSizeLabelRect(label, selection, toolbarRect, frame.Size, uiScale)
+	chip := screenshotEditorSizeLabelRect(state.window, label, backgroundBounds, toolbarRect, frame.Size, uiScale, ratioLocked)
+	ratioRect := screenshotRatioTriggerRect(state.window, chip, backgroundBounds, toolbarFrame, state.sizeDialogOptions.SizeLabels, ratio, uiScale)
 	state.mu.Lock()
 	state.sizeLabelRect = chip
+	state.sizeRatioRect = ratioRect
+	ratioMenuOpen := state.sizeRatioMenuOpen
+	if ratioMenuOpen {
+		state.sizeRatioMenuRect = screenshotRatioMenuRect(state.window, ratioRect, toolbarFrame, state.sizeDialogOptions.SizeLabels, uiScale)
+	} else {
+		state.sizeRatioMenuRect = Rect{}
+	}
+	ratioMenuRect := state.sizeRatioMenuRect
+	ratioMenuIndex := state.sizeRatioMenuIndex
 	state.mu.Unlock()
-	state.publishSizeLabel(chip, label)
+	drawScreenshotRatioTrigger(displayList, state.window, ratioRect, state.sizeDialogOptions.SizeLabels, ratio, ratioMenuOpen, uiScale)
 	if pointerInside && screenshotEditorRectContains(chip, pointerPosition) {
 		displayList.StrokeRoundedRect(chip, scaled(10), scaled(1), green)
 	}
-	toolbarLeft := toolbarRect.X
-	toolbarTop := toolbarRect.Y
-	slotLeft := toolbarLeft + scaled(16)
+	if pointerInside && screenshotEditorRectContains(ratioRect, pointerPosition) {
+		displayList.StrokeRoundedRect(ratioRect, scaled(10), scaled(1), green)
+	}
+	gripRect := screenshotEditorToolbarGripRect(toolbarRect, uiScale)
+	buttonIndex := 0
+	nextButton := func() Rect {
+		rect := toolbarButtons[buttonIndex]
+		buttonIndex++
+		rect.X += toolbarRect.X
+		rect.Y += toolbarRect.Y
+		return rect
+	}
 	var toolRects [screenshotEditorToolCount]Rect
 	pinRect := Rect{}
 	undoRect := Rect{}
 	scrollRect := Rect{}
 	cursorRect := Rect{}
+	backgroundRect := Rect{}
 	recordRect := Rect{}
 	if !hideTools {
 		for index := 1; index < len(toolRects); index++ {
-			toolRects[index] = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-			slotLeft += scaled(48)
+			toolRects[index] = nextButton()
 		}
-		slotLeft += scaled(6)
-		undoRect = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-		slotLeft += scaled(54)
-		scrollRect = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-		slotLeft += scaled(54)
-		cursorRect = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-		slotLeft += scaled(54)
-		pinRect = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-		slotLeft += scaled(54)
+		undoRect = nextButton()
+		if state.document == nil {
+			scrollRect = nextButton()
+		}
+		cursorRect = nextButton()
+		if backgroundAvailable {
+			backgroundRect = nextButton()
+		}
+		pinRect = nextButton()
 		if state.allowVideoRecording {
-			recordRect = Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-			slotLeft += scaled(48)
+			recordRect = nextButton()
 		}
 	}
-	cancelRect := Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-	slotLeft += scaled(48)
-	saveRect := Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
-	slotLeft += scaled(48)
-	confirmRect := Rect{X: slotLeft + scaled(4), Y: toolbarTop + scaled(10), Width: scaled(40), Height: scaled(40)}
+	extraActionRects := make([]Rect, len(state.extraActions))
+	for index := range extraActionRects {
+		extraActionRects[index] = nextButton()
+	}
+	cancelRect := nextButton()
+	saveRect := nextButton()
+	confirmRect := nextButton()
 	state.mu.Lock()
 	state.toolbarRect = toolbarRect
+	state.toolbarGripRect = gripRect
 	state.toolRects = toolRects
 	state.pinRect = pinRect
 	state.undoRect = undoRect
 	state.scrollRect = scrollRect
 	state.cursorRect = cursorRect
+	state.backgroundRect = backgroundRect
 	state.recordRect = recordRect
+	state.extraActionRects = extraActionRects
 	state.cancelRect = cancelRect
 	state.saveRect = saveRect
 	state.confirmRect = confirmRect
 	state.mu.Unlock()
 
-	displayList.FillRoundedRect(toolbarRect, scaled(18), Color{R: 30, G: 26, B: 24, A: 255})
+	drawScreenshotToolbarSurface(displayList, toolbarRect, uiScale)
+	for i, button := range toolbarButtons {
+		if i > 0 && button.Y == toolbarButtons[i-1].Y && button.X-toolbarButtons[i-1].X > button.Width+scaled(1) {
+			drawScreenshotToolbarDivider(displayList, toolbarRect.X+button.X-scaled(screenshotToolbarGroupGap/2), toolbarRect.Y+button.Y+button.Height/2, uiScale)
+		}
+	}
+	canUndo := len(annotations) > 0
+	drawScreenshotToolbarGrip(displayList, gripRect, uiScale)
+	ink := Color{R: 245, G: 245, B: 247, A: 255}
+	drawButton := func(name string, slot Rect, selected, enabled bool, foreground Color) {
+		hovered := enabled && pointerInside && screenshotEditorRectContains(slot, pointerPosition)
+		drawScreenshotToolbarButton(displayList, slot, uiScale, selected, hovered)
+		if selected {
+			foreground = green
+		} else if !enabled {
+			foreground.A = 97
+		} else if hovered && foreground == ink {
+			foreground = screenshotToolbarHoverInk
+		}
+		drawScreenshotEditorToolbarIcon(displayList, name, slot, foreground, uiScale)
+	}
 	if !hideTools {
 		highlightedTool := activeTool
 		if hasSelectedMark {
 			highlightedTool = annotations[selectedAnnotation].tool
 		}
 		for index := 1; index < len(toolRects); index++ {
-			rect := toolRects[index]
-			selected := screenshotEditorTool(index) == highlightedTool
-			foreground := Color{R: 255, G: 255, B: 255, A: 255}
-			if selected {
-				displayList.FillRoundedRect(rect, scaled(10), Color{R: 41, G: 255, B: 114, A: 51})
-				foreground = green
-			}
-			drawScreenshotEditorToolbarIcon(displayList, screenshotEditorToolIconNames[index], rect, foreground, uiScale)
+			drawButton(screenshotEditorToolIconNames[index], toolRects[index], screenshotEditorTool(index) == highlightedTool, true, ink)
 		}
-		undoColor := Color{R: 255, G: 255, B: 255, A: 97}
-		if len(annotations) > 0 {
-			undoColor.A = 255
+		drawButton(icons.ControlUndo, undoRect, false, canUndo, ink)
+		if state.document == nil {
+			drawButton(icons.ScreenshotScrollingCapture, scrollRect, scrollingStarting, !scrollingStarting, ink)
 		}
-		drawScreenshotEditorToolbarIcon(displayList, "control.undo", undoRect, undoColor, uiScale)
-		scrollColor := Color{R: 255, G: 255, B: 255, A: 255}
-		if scrollingStarting {
-			scrollColor = green
+		drawButton(icons.ScreenshotCursorToggle, cursorRect, cursorPixel != nil && showCursor, cursorPixel != nil, ink)
+		if backgroundRect.Width > 0 {
+			drawButton(icons.ScreenshotBackground, backgroundRect, backgroundEnabled && !backgroundLoading, !backgroundLoading, ink)
 		}
-		drawScreenshotEditorToolbarIcon(displayList, "screenshot.scrolling-capture", scrollRect, scrollColor, uiScale)
-		cursorColor := Color{R: 255, G: 255, B: 255, A: 255}
-		if cursorPixel == nil {
-			cursorColor.A = 97
-		} else if showCursor {
-			displayList.FillRoundedRect(cursorRect, scaled(10), Color{R: 41, G: 255, B: 114, A: 51})
-			cursorColor = green
-		}
-		drawScreenshotEditorToolbarIconSized(displayList, "screenshot.cursor", cursorRect, cursorColor, uiScale, 20)
-		drawScreenshotEditorToolbarIcon(displayList, "screenshot.pin", pinRect, Color{R: 255, G: 255, B: 255, A: 255}, uiScale)
+		drawButton(icons.ScreenshotPin, pinRect, false, true, ink)
 		if recordRect.Width > 0 {
-			drawScreenshotEditorToolbarIcon(displayList, "screenshot.video-camera", recordRect, Color{R: 255, G: 255, B: 255, A: 255}, uiScale)
+			drawButton(icons.ScreenshotVideoCamera, recordRect, false, true, ink)
 		}
 	}
-	drawScreenshotEditorToolbarIcon(displayList, "control.close", cancelRect, Color{R: 255, G: 107, B: 107, A: 255}, uiScale)
-	drawScreenshotEditorToolbarIcon(displayList, "control.download", saveRect, Color{R: 255, G: 255, B: 255, A: 255}, uiScale)
-	drawScreenshotEditorToolbarIcon(displayList, "control.check", confirmRect, Color{R: 48, G: 227, B: 122, A: 255}, uiScale)
+	for index, rect := range extraActionRects {
+		iconName := strings.TrimSpace(state.extraActions[index].Icon)
+		if iconName == "" {
+			iconName = icons.ControlSparkles
+		}
+		drawButton(iconName, rect, false, true, ink)
+	}
+	drawButton(icons.ControlClose, cancelRect, false, true, Color{R: 255, G: 107, B: 107, A: 255})
+	drawButton(icons.ControlDownload, saveRect, false, true, ink)
+	drawButton(icons.ControlCheck, confirmRect, false, true, Color{R: 48, G: 227, B: 122, A: 255})
+	var editBar Rect
 	if !hideTools {
 		var selectedMark *screenshotEditorAnnotation
 		if hasSelectedMark {
@@ -824,20 +1290,47 @@ func (state *screenshotEditorOverlayState) draw(displayList *DisplayList, frame 
 			}
 			selectedMark = &selectedCopy
 		}
-		state.drawEditBar(displayList, frame.Size, toolbarRect, selection, activeTool, selectedMark, annotationColor, mosaicRadius, textFontSize, uiScale)
+		editBar = state.drawEditBar(displayList, toolbarFrame, toolbarRect, selection, activeTool, selectedMark, creationColor, mosaicRadius, fontSize, uiScale)
 	}
-	if hasHoveredTool {
-		tooltip := screenshotEditorToolTooltip(hoveredTool, tooltips)
-		drawScreenshotEditorToolTooltip(displayList, frame.Size, toolRects[hoveredTool], selection, tooltip, uiScale)
-	} else if hasHoveredAction {
-		anchor, tooltip := screenshotEditorActionTooltip(hoveredAction, actionTooltips, undoRect, scrollRect, cursorRect, pinRect, recordRect, cancelRect, saveRect, confirmRect)
-		drawScreenshotEditorToolTooltip(displayList, frame.Size, anchor, selection, tooltip, uiScale)
+	state.publishSizeLabel(chip, label)
+	var hoverRect Rect
+	var tooltip string
+	switch {
+	case hasHoveredTool:
+		hoverRect = toolRects[hoveredTool]
+		tooltip = screenshotEditorToolTooltip(hoveredTool, tooltips)
+	case hoveredExtraIndex >= 0 && hoveredExtraIndex < len(extraActionRects):
+		hoverRect = extraActionRects[hoveredExtraIndex]
+		tooltip = strings.TrimSpace(state.extraActions[hoveredExtraIndex].Tooltip)
+		if tooltip == "" {
+			tooltip = state.extraActions[hoveredExtraIndex].ID
+		}
+	case hasHoveredAction:
+		if hoveredAction == screenshotEditorActionBackground {
+			if backgroundLoading {
+				actionTooltips.Background = actionTooltips.BackgroundLoading
+			} else if backgroundFailed {
+				actionTooltips.Background = actionTooltips.BackgroundFailed
+			}
+		}
+		hoverRect, tooltip = screenshotEditorActionTooltip(hoveredAction, actionTooltips, undoRect, scrollRect, cursorRect, pinRect, recordRect, cancelRect, saveRect, confirmRect, backgroundRect)
 	}
-	if pointerInside && !colorInspectorDismissed {
-		drawScreenshotEditorColorInspector(displayList, state.image, frame.Size, pointerPosition, desktopPixelOrigin, inspectorScale)
+	if hoverRect.Width > 0 && pointerInside && screenshotEditorRectContains(hoverRect, pointerPosition) {
+		hint := screenshotEditorToolTooltipRect(state.window, frame.Size, hoverRect, selection, tooltip, uiScale)
+		display := screenshotEditorToolbarFrame(hoverRect, toolbarFrame, state.displayCandidates)
+		hint = placeScreenshotToolbarHint(hint, toolbarRect, editBar, display, selection, uiScale)
+		drawScreenshotEditorToolTooltipAt(displayList, state.window, hint, tooltip, uiScale)
 	}
-	if pointerInside && screenshotEditorRectContains(chip, pointerPosition) && state.activeSizeDialog() == nil {
-		drawScreenshotEditorToolTooltip(displayList, frame.Size, chip, selection, state.sizeDialogOptions.SizeLabels.Title+" (S)", uiScale)
+	if pointerInside && !colorInspectorDismissed && !ratioMenuOpen {
+		drawScreenshotEditorColorInspector(displayList, previewImage, frame.Size, pointerPosition, desktopPixelOrigin, inspectorScale)
+	}
+	if !ratioMenuOpen && pointerInside && screenshotEditorRectContains(chip, pointerPosition) && state.activeSizeDialog() == nil {
+		drawScreenshotEditorToolTooltip(displayList, state.window, frame.Size, chip, selection, state.sizeDialogOptions.SizeLabels.Title+" (S)", uiScale)
+	} else if !ratioMenuOpen && pointerInside && screenshotEditorRectContains(ratioRect, pointerPosition) && state.activeSizeDialog() == nil {
+		drawScreenshotEditorToolTooltip(displayList, state.window, frame.Size, ratioRect, selection, state.sizeDialogOptions.SizeLabels.RatioPresets, uiScale)
+	}
+	if ratioMenuOpen {
+		drawScreenshotRatioMenu(displayList, state.window, ratioMenuRect, state.sizeDialogOptions.SizeLabels, ratio, ratioMenuIndex, uiScale)
 	}
 }
 
@@ -975,40 +1468,6 @@ func screenshotEditorDesktopPixelOrigin(bounds Rect, source image.Image) Point {
 	}
 }
 
-// measureTextAnnotation uses the same native font metrics as DrawText so selection frames track rendered glyph advances.
-func (state *screenshotEditorOverlayState) measureTextAnnotation(annotation *screenshotEditorAnnotation, uiScale float32) {
-	if annotation == nil || annotation.tool != screenshotEditorToolText || annotation.text == "" || state.window == nil {
-		return
-	}
-	renderedFontSize := screenshotEditorAnnotationRenderedFontSize(*annotation, uiScale)
-	if annotation.textSize.Width > 0 && annotation.textSize.Height > 0 && math.Abs(float64(annotation.measuredSize-renderedFontSize)) < 0.01 {
-		return
-	}
-	metrics, err := state.window.MeasureText(annotation.text, TextStyle{Size: renderedFontSize, Weight: FontWeightSemibold})
-	if err != nil {
-		return
-	}
-	annotation.textSize = Size{Width: max(float32(24), metrics.Size.Width), Height: max(renderedFontSize+4, metrics.Size.Height)}
-	annotation.measuredSize = renderedFontSize
-}
-
-// measureNumberAnnotation uses the platform font width and line height to center marker labels precisely.
-func (state *screenshotEditorOverlayState) measureNumberAnnotation(annotation *screenshotEditorAnnotation, uiScale float32) {
-	if annotation == nil || annotation.tool != screenshotEditorToolNumber || annotation.number < 1 || state.window == nil {
-		return
-	}
-	label, fontSize := screenshotEditorNumberLabel(*annotation, uiScale)
-	if annotation.textSize.Width > 0 && annotation.textSize.Height > 0 && math.Abs(float64(annotation.measuredSize-fontSize)) < 0.01 {
-		return
-	}
-	metrics, err := state.window.MeasureText(label, TextStyle{Size: fontSize, Weight: FontWeightSemibold})
-	if err != nil {
-		return
-	}
-	annotation.textSize = metrics.Size
-	annotation.measuredSize = fontSize
-}
-
 func screenshotEditorToolTooltip(tool int, configured [screenshotEditorToolCount]string) string {
 	if tool <= int(screenshotEditorToolSelect) || tool >= len(configured) {
 		return ""
@@ -1017,10 +1476,14 @@ func screenshotEditorToolTooltip(tool int, configured [screenshotEditorToolCount
 	if label == "" {
 		label = screenshotEditorDefaultTooltips[tool]
 	}
-	return fmt.Sprintf("%s (%s)", label, screenshotEditorToolShortcuts[tool])
+	shortcut := screenshotEditorToolShortcuts[tool]
+	if shortcut == "" {
+		return label
+	}
+	return fmt.Sprintf("%s (%s)", label, strings.ToUpper(string(shortcut)))
 }
 
-func screenshotEditorActionTooltip(action screenshotEditorAction, configured ScreenshotActionTooltips, undo, scroll, cursor, pin, record, cancel, save, confirm Rect) (Rect, string) {
+func screenshotEditorActionTooltip(action screenshotEditorAction, configured ScreenshotActionTooltips, undo, scroll, cursor, pin, record, cancel, save, confirm, background Rect) (Rect, string) {
 	switch action {
 	case screenshotEditorActionUndo:
 		return undo, screenshotEditorTooltipWithShortcut(configured.Undo, "Undo", "U")
@@ -1028,6 +1491,8 @@ func screenshotEditorActionTooltip(action screenshotEditorAction, configured Scr
 		return scroll, screenshotEditorTooltipWithShortcut(configured.ScrollingCapture, "Long screenshot", "L")
 	case screenshotEditorActionCursor:
 		return cursor, screenshotEditorTooltipWithShortcut(configured.Cursor, "Show cursor", "C")
+	case screenshotEditorActionBackground:
+		return background, screenshotEditorTooltipWithShortcut(configured.Background, "Show background", "Space")
 	case screenshotEditorActionPin:
 		return pin, screenshotEditorTooltipWithShortcut(configured.Pin, "Pin to screen", "P")
 	case screenshotEditorActionRecord:
@@ -1058,15 +1523,20 @@ func screenshotEditorTooltipWithShortcut(configured, fallback, shortcut string) 
 }
 
 // screenshotEditorToolTooltipRect keeps the hint on the selection side of its tool, matching screenshot chrome.
-func screenshotEditorToolTooltipRect(frame Size, anchor, selection Rect, text string, uiScale float32) Rect {
+func screenshotEditorToolTooltipRect(window woxwidget.HostServices, frame Size, anchor, selection Rect, text string, uiScale float32) Rect {
 	if text == "" || anchor.Width <= 0 {
 		return Rect{}
 	}
 	scaled := func(value float32) float32 { return value * uiScale }
-	width := max(scaled(72), screenshotEditorEstimatedTextWidth(text, scaled(12))+scaled(20))
-	height := scaled(28)
+	textSize := Size{Width: screenshotEditorEstimatedTextWidth(text, scaled(12)), Height: scaled(18)}
+	// Glyph advances vary by platform and font; estimates clipped tooltip suffixes.
+	if metrics, err := window.MeasureText(text, TextStyle{Size: scaled(12)}); err == nil {
+		textSize = metrics.Size
+	}
+	width := min(max(scaled(72), float32(math.Ceil(float64(textSize.Width)))+scaled(20)), max(float32(0), frame.Width-scaled(16)))
+	height := max(scaled(28), float32(math.Ceil(float64(textSize.Height)))+scaled(8))
 	left := min(max(scaled(8), anchor.X+anchor.Width/2-width/2), max(scaled(8), frame.Width-width-scaled(8)))
-	top := max(scaled(8), anchor.Y-scaled(36))
+	top := max(scaled(8), anchor.Y-height-scaled(8))
 	if selection.Height > 0 && anchor.Y+anchor.Height <= selection.Y {
 		top = min(max(scaled(8), anchor.Y+anchor.Height+scaled(8)), max(scaled(8), frame.Height-height-scaled(8)))
 	}
@@ -1074,19 +1544,35 @@ func screenshotEditorToolTooltipRect(frame Size, anchor, selection Rect, text st
 }
 
 // drawScreenshotEditorToolTooltip renders one compact label beside its annotation tool.
-func drawScreenshotEditorToolTooltip(displayList *DisplayList, frame Size, anchor, selection Rect, text string, uiScale float32) {
-	drawScreenshotEditorToolTooltipAt(displayList, screenshotEditorToolTooltipRect(frame, anchor, selection, text, uiScale), text, uiScale)
+func drawScreenshotEditorToolTooltip(displayList *DisplayList, window woxwidget.HostServices, frame Size, anchor, selection Rect, text string, uiScale float32) {
+	drawScreenshotEditorToolTooltipAt(displayList, window, screenshotEditorToolTooltipRect(window, frame, anchor, selection, text, uiScale), text, uiScale)
 }
 
 // drawScreenshotEditorToolTooltipAt paints an already-placed toolbar hint.
-func drawScreenshotEditorToolTooltipAt(displayList *DisplayList, rect Rect, text string, uiScale float32) {
+func drawScreenshotEditorToolTooltipAt(displayList *DisplayList, window woxwidget.HostServices, rect Rect, text string, uiScale float32) {
 	if text == "" || rect.Width <= 0 || rect.Height <= 0 {
 		return
 	}
 	scaled := func(value float32) float32 { return value * uiScale }
-	displayList.FillRoundedRect(rect, scaled(8), Color{R: 20, G: 18, B: 17, A: 240})
-	textWidth := min(rect.Width-scaled(20), screenshotEditorEstimatedTextWidth(text, scaled(12)))
-	displayList.DrawText(text, Rect{X: rect.X + (rect.Width-textWidth)/2, Y: rect.Y + scaled(6), Width: textWidth, Height: scaled(18)}, TextStyle{Size: scaled(12), Weight: FontWeightSemibold}, Color{R: 255, G: 255, B: 255, A: 255})
+	woxwidget.PaintStateless(window, woxwidget.Container{
+		Width: rect.Width, Height: rect.Height, Radius: scaled(8), Color: screenshotToolbarSurface,
+		Padding: woxwidget.Insets{Left: scaled(10), Right: scaled(10)},
+		Child: woxwidget.TextBlock{
+			Value: text, Height: rect.Height, LineHeight: rect.Height, MaxLines: 1, Centered: true, AlignmentY: 0.5,
+			Style: TextStyle{Size: scaled(12)}, Color: Color{R: 255, G: 255, B: 255, A: 255},
+		},
+	}, displayList, rect)
+}
+
+// screenshotEditorMeasuredTextWidth uses the active font and falls back when native metrics are unavailable.
+func screenshotEditorMeasuredTextWidth(window woxwidget.HostServices, text string, style TextStyle) float32 {
+	width := screenshotEditorEstimatedTextWidth(text, style.Size)
+	if window != nil {
+		if metrics, err := window.MeasureText(text, style); err == nil && metrics.Size.Width > 0 {
+			width = metrics.Size.Width
+		}
+	}
+	return float32(math.Ceil(float64(width)))
 }
 
 func screenshotEditorEstimatedTextWidth(text string, fontSize float32) float32 {
@@ -1118,145 +1604,180 @@ func screenshotEditorTextEditingValue(text, marked string, caret int) (string, s
 	return prefix + string(runes[caret:]), prefix
 }
 
-// screenshotEditorTextCaretIndex resolves a click to the closest boundary between rendered runes.
-func screenshotEditorTextCaretIndex(text string, offset, fontSize float32) int {
-	if offset <= 0 {
-		return 0
+// screenshotEditorTextCaretIndex resolves a logical point to a rune boundary on its hard line.
+func screenshotEditorTextCaretIndex(window woxwidget.HostServices, text string, offset Point, fontSize float32) int {
+	lines := strings.Split(text, "\n")
+	row := min(max(0, int(offset.Y/screenshotEditorTextLineHeight(fontSize))), len(lines)-1)
+	lineStart := 0
+	for _, line := range lines[:row] {
+		lineStart += utf8.RuneCountInString(line) + 1
 	}
 	position := float32(0)
-	for index, character := range []rune(text) {
-		advance := screenshotEditorEstimatedTextWidth(string(character), fontSize)
-		if offset < position+advance/2 {
-			return index
+	runes := []rune(lines[row])
+	for index := range runes {
+		// Measure whole prefixes so kerning is retained instead of summing isolated glyph widths.
+		next := screenshotEditorTextWidth(window, string(runes[:index+1]), fontSize)
+		if offset.X < (position+next)/2 {
+			return lineStart + index
 		}
-		position += advance
+		position = next
 	}
-	return utf8.RuneCountInString(text)
+	return lineStart + len(runes)
 }
 
-// drawEditBar places tool-specific creation and edit actions in a secondary row below the main toolbar.
+// drawEditBar returns the property bounds so toolbar hints can avoid the controls.
 func (state *screenshotEditorOverlayState) drawEditBar(
 	displayList *DisplayList,
-	frame Size,
+	frame Rect,
 	toolbar Rect,
 	selection Rect,
 	activeTool screenshotEditorTool,
 	selected *screenshotEditorAnnotation,
 	creationColor Color,
 	creationMosaicRadius float32,
-	creationTextSize float32,
+	creationFontSize float32,
 	uiScale float32,
-) {
+) Rect {
 	if selected == nil && activeTool == screenshotEditorToolSelect {
-		return
+		return Rect{}
 	}
 
-	isMosaic := activeTool == screenshotEditorToolMosaic
-	isText := activeTool == screenshotEditorToolText
+	editTool := activeTool
 	color := creationColor
 	mosaicRadius := creationMosaicRadius
-	textSize := creationTextSize
+	fontSize := creationFontSize
 	if selected != nil {
-		isMosaic = selected.tool == screenshotEditorToolMosaic
-		isText = selected.tool == screenshotEditorToolText
+		editTool = selected.tool
 		color = screenshotEditorAnnotationDrawColor(*selected)
 		mosaicRadius = screenshotEditorAnnotationMosaicRadius(*selected)
-		textSize = screenshotEditorAnnotationFontSize(*selected)
+		fontSize = screenshotEditorAnnotationFontSize(*selected)
 	}
-
-	scaled := func(value float32) float32 { return value * uiScale }
-	width := scaled(192)
-	if isMosaic {
-		width = scaled(120)
-	}
-	if isText {
-		width += scaled(136)
-	}
+	sizeOnly := editTool == screenshotEditorToolMosaic || editTool == screenshotEditorToolEraser
+	hasFontSize := editTool == screenshotEditorToolText || editTool == screenshotEditorToolNumber
+	state.mu.Lock()
+	strokeRadius := state.strokeRadiusLocked(editTool)
+	pointer, inside := state.pointerPosition, state.pointerInside
+	dragging, focused := state.fontSizeDragging, state.fontSizeFocused
+	state.mu.Unlock()
 	if selected != nil {
-		width += scaled(54)
+		strokeRadius = screenshotEditorStrokeRadius(*selected, 1)
 	}
-	left := min(max(scaled(24), toolbar.X), max(scaled(24), frame.Width-width-scaled(24)))
-	barHeight := scaled(56)
-	top := screenshotEditorEditBarTop(toolbar, selection, barHeight, scaled(8), scaled(24))
+	if editTool == screenshotEditorToolEraser {
+		mosaicRadius = strokeRadius
+	}
+	scaled := func(value float32) float32 { return value * uiScale }
+	width, barHeight, wrapSize := screenshotEditorEditBarSize(frame.Width, editTool, selected != nil, uiScale)
+	left := min(max(frame.X+scaled(24), toolbar.X), max(frame.X+scaled(24), frame.X+frame.Width-width-scaled(24)))
+	top := screenshotEditorEditBarTop(toolbar, selection, barHeight, scaled(8), frame.Y+scaled(24))
+	if top+barHeight > frame.Y+frame.Height-scaled(24) && toolbar.Y-scaled(8)-barHeight >= frame.Y+scaled(24) {
+		top = toolbar.Y - scaled(8) - barHeight
+	}
 	bar := Rect{X: left, Y: top, Width: width, Height: barHeight}
-	displayList.FillRoundedRect(bar, scaled(18), Color{R: 27, G: 23, B: 21, A: 255})
+	drawScreenshotToolbarSurface(displayList, bar, uiScale)
 
 	var colorRects [6]Rect
 	var sizeRects [3]Rect
-	decreaseRect, increaseRect, deleteRect := Rect{}, Rect{}, Rect{}
-	cursorX := left + scaled(12)
-	green := Color{R: 41, G: 255, B: 114, A: 255}
-	if isMosaic {
-		for index, radius := range screenshotEditorMosaicRadii {
-			rect := Rect{X: cursorX, Y: top + scaled(12), Width: scaled(32), Height: scaled(32)}
-			sizeRects[index] = rect
-			visualRadius := scaled(4 + radius/screenshotEditorMosaicRadii[len(screenshotEditorMosaicRadii)-1]*6)
-			strokeColor := Color{R: 255, G: 255, B: 255, A: 179}
-			if math.Abs(float64(radius-mosaicRadius)) < 0.1 {
-				strokeColor = green
+	fontSizeRect, deleteRect := Rect{}, Rect{}
+	cursorX := left + scaled(screenshotEditPadding)
+	centerY := top + scaled(screenshotToolbarHeight/2)
+	nextSlot := func(width float32) Rect {
+		slot := Rect{X: cursorX, Y: centerY - scaled(screenshotEditRowStep/2), Width: width, Height: scaled(screenshotEditRowStep)}
+		cursorX += slot.Width
+		return slot
+	}
+	divider := func() {
+		drawScreenshotToolbarDivider(displayList, cursorX+scaled(screenshotToolbarGroupGap/2), centerY, uiScale)
+		cursorX += scaled(screenshotToolbarGroupGap)
+	}
+	hovered := func(rect Rect) bool { return inside && !dragging && screenshotEditorRectContains(rect, pointer) }
+
+	if !sizeOnly {
+		for index, swatch := range screenshotEditorToolPalette(editTool) {
+			slot := nextSlot(scaled(screenshotColorSlot))
+			colorRects[index] = slot
+			if hovered(slot) {
+				displayList.FillRoundedRect(screenshotEditorToolbarIconRect(slot, 26, uiScale), scaled(13), Color{R: 255, G: 255, B: 255, A: 65})
 			}
-			circle := Rect{X: rect.X + rect.Width/2 - visualRadius, Y: rect.Y + rect.Height/2 - visualRadius, Width: visualRadius * 2, Height: visualRadius * 2}
-			displayList.FillRoundedRect(circle, visualRadius, Color{R: strokeColor.R, G: strokeColor.G, B: strokeColor.B, A: 42})
-			displayList.StrokeRoundedRect(circle, visualRadius, scaled(2), strokeColor)
-			cursorX += scaled(32)
-		}
-	} else {
-		for index, swatch := range screenshotEditorPalette {
-			rect := Rect{X: cursorX, Y: top + scaled(18), Width: scaled(20), Height: scaled(20)}
-			colorRects[index] = rect
-			displayList.FillRoundedRect(rect, scaled(10), swatch)
-			outline := Color{R: 255, G: 255, B: 255, A: 61}
+			displayList.FillRoundedRect(screenshotEditorToolbarIconRect(slot, 20, uiScale), scaled(10), swatch)
 			if swatch == color {
-				outline = green
+				drawScreenshotEditorToolbarIconSized(displayList, icons.ScreenshotSwatchCheck, slot, overlay.MonochromeForeground(swatch), uiScale, 16)
 			}
-			displayList.StrokeRoundedRect(rect, scaled(10), scaled(2), outline)
-			cursorX += scaled(28)
+		}
+		if wrapSize {
+			cursorX = left + scaled(screenshotEditPadding)
+			centerY += scaled(screenshotEditRowStep)
+		} else if editTool.hasStrokeWidths() || hasFontSize {
+			divider()
 		}
 	}
 
-	if isText {
-		cursorX += scaled(8)
-		displayList.FillRect(Rect{X: cursorX, Y: top + scaled(14), Width: scaled(1), Height: scaled(28)}, Color{R: 255, G: 255, B: 255, A: 34})
-		cursorX += scaled(9)
-		// Match the delete control: icon-only hit targets without a filled chip background.
-		decreaseRect = Rect{X: cursorX, Y: top + scaled(7), Width: scaled(42), Height: scaled(42)}
-		drawScreenshotEditorToolbarIcon(displayList, "control.remove", decreaseRect, Color{R: 255, G: 255, B: 255, A: 255}, uiScale)
-		cursorX += scaled(42)
-		sizeLabel := fmt.Sprintf("%.0f", textSize)
-		sizeLabelWidth := scaled(40)
-		sizeLabelHeight := scaled(18)
-		sizeTextWidth := min(sizeLabelWidth, screenshotEditorEstimatedTextWidth(sizeLabel, scaled(12)))
-		displayList.DrawText(sizeLabel, Rect{
-			X: cursorX + (sizeLabelWidth-sizeTextWidth)/2, Y: top + (bar.Height-sizeLabelHeight)/2,
-			Width: sizeTextWidth, Height: sizeLabelHeight,
-		}, TextStyle{Size: scaled(12), Weight: FontWeightSemibold}, Color{R: 255, G: 255, B: 255, A: 255})
-		cursorX += sizeLabelWidth
-		increaseRect = Rect{X: cursorX, Y: top + scaled(7), Width: scaled(42), Height: scaled(42)}
-		drawScreenshotEditorToolbarIcon(displayList, "control.add", increaseRect, Color{R: 255, G: 255, B: 255, A: 255}, uiScale)
-		cursorX += scaled(42)
+	if sizeOnly || editTool.hasStrokeWidths() {
+		radii, current := screenshotEditorMosaicRadii, mosaicRadius
+		if !sizeOnly {
+			radii, current = screenshotEditorToolStrokeRadii(editTool), strokeRadius
+		}
+		for index, radius := range radii {
+			slot := nextSlot(scaled(screenshotSizeSlot))
+			sizeRects[index] = slot
+			active := math.Abs(float64(radius-current)) < 0.1
+			over := hovered(slot)
+			drawScreenshotToolbarButton(displayList, slot, uiScale, active, over)
+			ink := Color{R: 255, G: 255, B: 255, A: 205}
+			if active {
+				ink = screenshotEditorPalette[2]
+			} else if over {
+				ink = screenshotToolbarHoverInk
+			}
+			diameter := float32(8 + index*5)
+			dot := screenshotEditorToolbarIconRect(slot, diameter, uiScale)
+			if sizeOnly {
+				displayList.StrokeRoundedRect(dot, scaled(diameter/2), scaled(2), ink)
+			} else {
+				displayList.FillRoundedRect(dot, scaled(diameter/2), ink)
+			}
+		}
+	}
+	if hasFontSize {
+		right := left + width - scaled(screenshotEditPadding+screenshotFontValueSlot)
+		if selected != nil {
+			right -= scaled(screenshotToolbarGroupGap + screenshotDeleteSlot)
+		}
+		fontSizeRect = nextSlot(right - cursorX)
+		props := screenshotEditorFontSizeSliderProps(fontSizeRect, uiScale, fontSize)
+		props.Active, props.Focused, props.Hovered = dragging, focused, hovered(fontSizeRect)
+		woxwidget.PaintStateless(state.window, woxcomponent.WoxSliderTrack(props), displayList, fontSizeRect)
+		drawScreenshotEditorFontSizeValue(displayList, state.window, nextSlot(scaled(screenshotFontValueSlot)), fontSize, uiScale)
 	}
 	if selected != nil {
-		cursorX += scaled(8)
-		displayList.FillRect(Rect{X: cursorX, Y: top + scaled(14), Width: scaled(1), Height: scaled(28)}, Color{R: 255, G: 255, B: 255, A: 34})
-		cursorX += scaled(3)
-		deleteRect = Rect{X: cursorX, Y: top + scaled(7), Width: scaled(42), Height: scaled(42)}
-		drawScreenshotEditorToolbarIconSized(displayList, "control.delete", deleteRect, Color{R: 255, G: 107, B: 107, A: 255}, uiScale, 20)
+		if !wrapSize || hasFontSize || editTool.hasStrokeWidths() {
+			divider()
+		}
+		deleteRect = nextSlot(scaled(screenshotDeleteSlot))
+		drawScreenshotToolbarButton(displayList, deleteRect, uiScale, false, hovered(deleteRect))
+		drawScreenshotEditorToolbarIconSized(displayList, icons.ControlDelete, deleteRect, Color{R: 255, G: 107, B: 107, A: 255}, uiScale, 20)
 	}
 
 	state.mu.Lock()
 	state.editBarRect = bar
 	state.editColorRects = colorRects
 	state.editSizeRects = sizeRects
-	state.editDecreaseRect = decreaseRect
-	state.editIncreaseRect = increaseRect
+	state.editFontSizeRect = fontSizeRect
+	if !hasFontSize {
+		state.fontSizeDragging, state.fontSizeFocused = false, false
+	}
 	state.editDeleteRect = deleteRect
 	state.mu.Unlock()
+	return bar
 }
 
 // screenshotEditorSizeLabelRect keeps the dimension chip on the free side of the selection edge.
-func screenshotEditorSizeLabelRect(label string, selection, toolbar Rect, frame Size, uiScale float32) Rect {
+func screenshotEditorSizeLabelRect(window woxwidget.HostServices, label string, selection, toolbar Rect, frame Size, uiScale float32, ratioLocked bool) Rect {
 	scaled := func(value float32) float32 { return value * max(float32(1), uiScale) }
-	width := max(scaled(80), float32(len(label))*scaled(8)+scaled(16))
+	style := TextStyle{Size: scaled(14), Weight: FontWeightSemibold}
+	width := screenshotEditorMeasuredTextWidth(window, label, style) + scaled(16)
+	if ratioLocked {
+		width += scaled(20)
+	}
 	height := scaled(26)
 	left := min(max(scaled(8), selection.X+scaled(12)), max(scaled(8), frame.Width-width-scaled(8))) - scaled(8)
 	top := max(scaled(8), selection.Y-scaled(32))
@@ -1267,15 +1788,26 @@ func screenshotEditorSizeLabelRect(label string, selection, toolbar Rect, frame 
 }
 
 // drawScreenshotEditorSizeLabel places a DPI-scaled dimension chip beside the selection.
-func drawScreenshotEditorSizeLabel(displayList *DisplayList, window woxwidget.HostServices, label string, selection, toolbar Rect, frame Size, uiScale float32) {
+func drawScreenshotEditorSizeLabel(displayList *DisplayList, window woxwidget.HostServices, label string, selection, toolbar Rect, frame Size, uiScale float32, ratioLocked bool) {
 	scaled := func(value float32) float32 { return value * max(float32(1), uiScale) }
-	chip := screenshotEditorSizeLabelRect(label, selection, toolbar, frame, uiScale)
+	chip := screenshotEditorSizeLabelRect(window, label, selection, toolbar, frame, uiScale, ratioLocked)
+	text := woxwidget.TextBlock{
+		Value: label, Width: chip.Width, Height: chip.Height, LineHeight: chip.Height, MaxLines: 1, Centered: true, AlignmentY: 0.5,
+		Style: TextStyle{Size: scaled(14), Weight: FontWeightSemibold}, Color: Color{R: 255, G: 255, B: 255, A: 255},
+	}
+	var content woxwidget.Widget = text
+	if ratioLocked {
+		text.ShrinkWrap = true
+		content = woxwidget.Flex{Axis: woxwidget.Horizontal, Gap: scaled(6), MainAxisAlignment: woxwidget.MainAxisCenter, CrossAxisAlignment: woxwidget.CrossAxisCenter, Children: []woxwidget.Widget{
+			woxwidget.Painter{Width: scaled(14), Height: scaled(14), Paint: func(list *DisplayList, bounds Rect) {
+				drawScreenshotEditorToolbarIconSized(list, icons.ControlLink, bounds, text.Color, uiScale, 14)
+			}},
+			text,
+		}}
+	}
 	woxwidget.PaintStateless(window, woxwidget.Container{
 		Width: chip.Width, Height: chip.Height, Radius: scaled(10), Color: Color{R: 23, G: 23, B: 23, A: 255},
-		Child: woxwidget.TextBlock{
-			Value: label, Width: chip.Width, Height: chip.Height, LineHeight: chip.Height, MaxLines: 1, Centered: true, AlignmentY: 0.5,
-			Style: TextStyle{Size: scaled(14), Weight: FontWeightSemibold}, Color: Color{R: 255, G: 255, B: 255, A: 255},
-		},
+		Child: content,
 	}, displayList, chip)
 }
 
@@ -1285,34 +1817,20 @@ func drawScreenshotEditorToolbarIcon(displayList *DisplayList, name string, rect
 }
 
 func drawScreenshotEditorToolbarIconSized(displayList *DisplayList, name string, rect Rect, color Color, uiScale, logicalSize float32) {
-	size := logicalSize * uiScale
-	inset := (rect.Width - size) / 2
-	key := screenshotEditorIconCacheKey{name: name, color: color}
-	if cached, ok := screenshotEditorIconCache.Load(key); ok {
-		displayList.DrawImage(cached.(*Image), Rect{X: rect.X + inset, Y: rect.Y + inset, Width: size, Height: size})
-		return
+	slot := screenshotEditorToolbarIconRect(rect, logicalSize, uiScale)
+	if glyph := woxcomponent.IconImage(name, slot.Width, color); glyph != nil {
+		displayList.DrawImage(glyph, slot)
 	}
-	icon := common.UIIcon(name)
-	if icon.ImageType != common.WoxImageTypeSvg || icon.ImageData == "" {
-		return
+}
+
+// screenshotEditorToolbarIconRect centers a glyph in its slot on both axes.
+// Slots are not always square; the drag handle is a full-height strip beside 40px tool buttons.
+func screenshotEditorToolbarIconRect(slot Rect, logicalSize, uiScale float32) Rect {
+	size := logicalSize * max(float32(1), uiScale)
+	return Rect{
+		X: slot.X + (slot.Width-size)/2, Y: slot.Y + (slot.Height-size)/2,
+		Width: size, Height: size,
 	}
-	rgba, err := woxsvg.Render(icon.ImageData, 48, 48)
-	if err != nil {
-		return
-	}
-	for index := 0; index < len(rgba.Pix); index += 4 {
-		alpha := uint8((uint16(rgba.Pix[index+3])*uint16(color.A) + 127) / 255)
-		rgba.Pix[index] = uint8((uint16(color.R)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+1] = uint8((uint16(color.G)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+2] = uint8((uint16(color.B)*uint16(alpha) + 127) / 255)
-		rgba.Pix[index+3] = alpha
-	}
-	image, err := NewImage(rgba)
-	if err != nil {
-		return
-	}
-	actual, _ := screenshotEditorIconCache.LoadOrStore(key, image)
-	displayList.DrawImage(actual.(*Image), Rect{X: rect.X + inset, Y: rect.Y + inset, Width: size, Height: size})
 }
 
 // drawScreenshotEditorCursor previews the captured pointer with the same marker exported to the image.
@@ -1370,7 +1888,7 @@ func screenshotEditorCursorRaster(width, height int) (*image.RGBA, error) {
 
 // renderScreenshotEditorCursorImage rasterizes the shared cursor marker at the requested export scale.
 func renderScreenshotEditorCursorImage(width, height int) (*image.RGBA, error) {
-	icon := common.UIIcon("screenshot.cursor")
+	icon := icons.Get("screenshot.cursor")
 	if icon.ImageType != common.WoxImageTypeSvg || icon.ImageData == "" {
 		return nil, errors.New("screenshot cursor icon is unavailable")
 	}
@@ -1403,7 +1921,7 @@ func screenshotEditorCursorPixelFromDesktop(cursor Point, bounds Rect, source im
 }
 
 // screenshotEditorToolbarPlacement right-aligns the bar to the selection and prefers a 16px gap below, then above.
-// stackHeight only decides whether the toolbar plus optional property bar fit below. The returned toolbar
+// stackHeight reserves room below or inside for the optional property bar. The returned toolbar
 // always uses toolbarHeight so the visible gap stays 16px on both sides instead of reserving empty stack space.
 func screenshotEditorToolbarPlacement(selection, frame Rect, toolbarWidth, toolbarHeight, stackHeight, uiScale float32) Rect {
 	if uiScale <= 0 {
@@ -1419,7 +1937,14 @@ func screenshotEditorToolbarPlacement(selection, frame Rect, toolbarWidth, toolb
 	left := min(max(frame.X+inset, selection.X+selection.Width-toolbarWidth), max(frame.X+inset, frameRight-toolbarWidth-inset))
 	top := selection.Y + selection.Height + gap
 	if top+stackHeight > frameBottom-inset {
-		top = max(frame.Y+inset, selection.Y-toolbarHeight-gap)
+		top = selection.Y - toolbarHeight - gap
+		if top < frame.Y+inset {
+			top = selection.Y + selection.Height + gap
+			if top+toolbarHeight > frameBottom-inset {
+				// Neither outside edge fits: keep the toolbar and its property bar inside the visible display.
+				top = min(max(frame.Y+inset, selection.Y+gap), max(frame.Y+inset, frameBottom-inset-stackHeight))
+			}
+		}
 	}
 	return Rect{X: left, Y: top, Width: toolbarWidth, Height: toolbarHeight}
 }
@@ -1463,10 +1988,30 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 		}
 		return
 	}
-	if event.Button != PointerButtonPrimary && event.Kind != PointerMove && event.Kind != PointerLeave {
+	if event.Button != PointerButtonPrimary && event.Kind != PointerMove && event.Kind != PointerLeave && event.Kind != PointerScroll {
+		return
+	}
+	if state.handleScreenshotRatioPointer(event) {
 		return
 	}
 	switch event.Kind {
+	case PointerScroll:
+		state.mu.Lock()
+		if !state.hasSelection && !state.dragging && event.Scroll.Y != 0 {
+			state.pointerPosition, state.pointerInside = event.Position, true
+			state.updateObjectSelectionLocked(event.Position)
+			selection := &state.objectSelection
+			step := 1
+			if event.Scroll.Y < 0 {
+				step = -1
+			}
+			selection.index = min(max(selection.index+step, 0), max(0, len(selection.path)-1))
+			selection.explicit = true
+			selection.transition.present(state.objectAtPointLocked(event.Position), time.Now())
+		}
+		state.mu.Unlock()
+		state.invalidate()
+		return
 	case PointerDown:
 		state.mu.Lock()
 		if state.hasSelection && screenshotEditorRectContains(state.sizeLabelRect, event.Position) {
@@ -1477,12 +2022,37 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 		}
 		state.pointerPosition = event.Position
 		state.pointerInside = true
+		if state.hasSelection && screenshotEditorRectContains(state.toolbarGripRect, event.Position) {
+			state.toolbarDragging = true
+			state.toolbarMoved = true
+			state.toolbarDragGrab = Point{X: event.Position.X - state.toolbarRect.X, Y: event.Position.Y - state.toolbarRect.Y}
+			state.toolbarOrigin = Point{X: state.toolbarRect.X, Y: state.toolbarRect.Y}
+			state.pointerCursor = PointerCursorMove
+			state.mu.Unlock()
+			state.setPointerCursor(PointerCursorMove)
+			state.invalidate()
+			return
+		}
+		if state.activeTool == screenshotEditorToolMosaic || state.activeTool.isFreehand() || state.pointerCursor == PointerCursorHidden {
+			state.updateHoverLocked(event.Position)
+		}
 		confirm := state.hasSelection && screenshotEditorRectContains(state.confirmRect, event.Position)
 		save := state.hasSelection && screenshotEditorRectContains(state.saveRect, event.Position)
 		cancel := state.hasSelection && screenshotEditorRectContains(state.cancelRect, event.Position)
 		pin := state.hasSelection && screenshotEditorRectContains(state.pinRect, event.Position)
 		record := state.hasSelection && screenshotEditorRectContains(state.recordRect, event.Position)
-		scroll := state.hasSelection && !state.scrolling && !state.scrollingStarting && screenshotEditorRectContains(state.scrollRect, event.Position)
+		extraActionID := ""
+		if state.hasSelection {
+			for index, rect := range state.extraActionRects {
+				if index >= len(state.extraActions) || !screenshotEditorRectContains(rect, event.Position) {
+					continue
+				}
+				extraActionID = strings.TrimSpace(state.extraActions[index].ID)
+				break
+			}
+		}
+		scroll := state.document == nil && state.hasSelection && !state.scrolling && !state.scrollingStarting && screenshotEditorRectContains(state.scrollRect, event.Position)
+		background := state.hasSelection && screenshotEditorRectContains(state.backgroundRect, event.Position)
 		cursor := state.hasSelection && state.cursorPixel != nil && screenshotEditorRectContains(state.cursorRect, event.Position)
 		if cursor {
 			state.showCursor = !state.showCursor
@@ -1499,13 +2069,22 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 			if !screenshotEditorRectContains(rect, event.Position) {
 				continue
 			}
-			color := screenshotEditorPalette[index]
-			if state.textEditing && state.hasEditingText {
-				state.annotationColor = color
-			} else if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
+			hasSelectedMark := state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations)
+			tool := state.activeTool
+			if hasSelectedMark {
+				tool = state.annotations[state.selectedAnnotation].tool
+			}
+			color := screenshotEditorToolPalette(tool)[index]
+			// Creation tools stay active after placing a mark; the next mark must use the newly chosen color too.
+			if state.activeTool != screenshotEditorToolSelect || !hasSelectedMark || state.textEditing {
+				if tool == screenshotEditorToolHighlighter {
+					state.highlighterColor = color
+				} else {
+					state.annotationColor = color
+				}
+			}
+			if hasSelectedMark && !(state.textEditing && state.hasEditingText) {
 				state.annotations[state.selectedAnnotation].color = color
-			} else {
-				state.annotationColor = color
 			}
 			editChanged = true
 			break
@@ -1515,34 +2094,39 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 				continue
 			}
 			radius := screenshotEditorMosaicRadii[index]
-			if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
-				state.annotations[state.selectedAnnotation].mosaicRadius = radius
-			} else {
+			hasSelectedMark := state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations)
+			tool := state.activeTool
+			if hasSelectedMark {
+				tool = state.annotations[state.selectedAnnotation].tool
+			}
+			if tool.hasStrokeWidths() {
+				radius = screenshotEditorToolStrokeRadii(tool)[index]
+				if tool == screenshotEditorToolHighlighter {
+					state.highlighterRadius = radius
+				} else {
+					state.brushRadius = radius
+				}
+			} else if tool == screenshotEditorToolEraser {
+				state.eraserRadius = radius
+			} else if state.activeTool == screenshotEditorToolMosaic || !hasSelectedMark {
 				state.mosaicRadius = radius
+			}
+			if hasSelectedMark {
+				if tool.hasStrokeWidths() {
+					state.annotations[state.selectedAnnotation].strokeRadius = radius
+				} else {
+					state.annotations[state.selectedAnnotation].mosaicRadius = radius
+				}
 			}
 			editChanged = true
 			break
 		}
-		if screenshotEditorRectContains(state.editDecreaseRect, event.Position) {
-			if state.textEditing && state.hasEditingText {
-				state.textFontSize = max(float32(12), state.textFontSize-2)
-			} else if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) && state.annotations[state.selectedAnnotation].tool == screenshotEditorToolText {
-				annotation := &state.annotations[state.selectedAnnotation]
-				annotation.fontSize = max(float32(12), screenshotEditorAnnotationFontSize(*annotation)-2)
-			} else if state.activeTool == screenshotEditorToolText {
-				state.textFontSize = max(float32(12), state.textFontSize-2)
-			}
-			editChanged = true
-		}
-		if screenshotEditorRectContains(state.editIncreaseRect, event.Position) {
-			if state.textEditing && state.hasEditingText {
-				state.textFontSize = min(float32(48), state.textFontSize+2)
-			} else if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) && state.annotations[state.selectedAnnotation].tool == screenshotEditorToolText {
-				annotation := &state.annotations[state.selectedAnnotation]
-				annotation.fontSize = min(float32(48), screenshotEditorAnnotationFontSize(*annotation)+2)
-			} else if state.activeTool == screenshotEditorToolText {
-				state.textFontSize = min(float32(48), state.textFontSize+2)
-			}
+		state.fontSizeFocused = screenshotEditorRectContains(state.editFontSizeRect, event.Position)
+		if state.fontSizeFocused {
+			state.fontSizeDragging = true
+			props := screenshotEditorFontSizeSliderProps(state.editFontSizeRect, state.uiScale, state.fontSizeLocked())
+			state.setFontSizeLocked(props.ValueAt(event.Position.X - state.editFontSizeRect.X))
+			state.pointerCursor = PointerCursorHand
 			editChanged = true
 		}
 		if screenshotEditorRectContains(state.editDeleteRect, event.Position) && state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
@@ -1554,7 +2138,11 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 		for index, rect := range state.toolRects {
 			if screenshotEditorRectContains(rect, event.Position) {
 				state.commitTextLocked()
-				state.activeTool = screenshotEditorTool(index)
+				tool := screenshotEditorTool(index)
+				if tool == state.activeTool && tool.isFreehand() {
+					tool = screenshotEditorToolSelect
+				}
+				state.activeTool = tool
 				state.hasSelectedMark = false
 				toolChanged = true
 				break
@@ -1565,64 +2153,42 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 				state.annotations = state.annotations[:len(state.annotations)-1]
 				state.hasSelectedMark = false
 			} else if !toolbar && !editBar {
-				if state.textEditing {
-					state.commitTextLocked()
-				}
-				if state.activeTool == screenshotEditorToolText && screenshotEditorRectContains(state.selection, event.Position) {
-					if !state.beginTextAnnotationEditAtLocked(event.Position) {
-						state.hasSelectedMark = false
-						state.hasHoveredMark = false
-						state.hasEditingText = false
-						state.textDraft = ""
-						state.textMarked = ""
-						state.textCaret = 0
-						state.textPosition = event.Position
-						state.textEditing = true
-						state.showCaretLocked()
-						state.pointerCursor = PointerCursorText
-					}
-				} else if state.beginAnnotationEditLocked(event.Position) {
-					state.activeTool = screenshotEditorToolSelect
+				if state.textEditing && state.editingTextContainsLocked(event.Position) {
+					state.beginTextSelectionAtLocked(event.Position)
 				} else {
-					switch state.activeTool {
-					case screenshotEditorToolSelect:
+					if state.textEditing {
 						state.commitTextLocked()
-						if !state.beginSelectionEditLocked(event.Position) {
-							state.start = event.Position
-							state.selection = Rect{X: event.Position.X, Y: event.Position.Y}
-							state.dragging = true
-							state.colorInspectorDismissed = true
-							state.hasSelection = false
-							state.annotations = nil
-							state.hasSelectedMark = false
+					}
+					if state.activeTool.isFreehand() {
+						// Freehand tools must paint through existing marks instead of selecting them.
+						state.beginPointerToolActionLocked(event)
+					} else if state.beginTextAnnotationMoveAtLocked(event.Position) {
+						state.activeTool = screenshotEditorToolSelect
+					} else if state.activeTool == screenshotEditorToolText && screenshotEditorRectContains(state.selection, event.Position) {
+						if !state.beginTextAnnotationEditAtLocked(event.Position) {
+							state.beginNewTextAnnotationLocked(event.Position)
 						}
-					case screenshotEditorToolNumber:
-						if screenshotEditorRectContains(state.selection, event.Position) {
-							state.addNumberAnnotationLocked(event.Position)
-						}
-					default:
-						if screenshotEditorRectContains(state.selection, event.Position) {
-							state.commitTextLocked()
-							state.start = event.Position
-							state.annotationDragging = true
-							state.draft = &screenshotEditorAnnotation{
-								tool:         state.activeTool,
-								rect:         Rect{X: event.Position.X, Y: event.Position.Y},
-								start:        event.Position,
-								end:          event.Position,
-								points:       []Point{event.Position},
-								color:        state.annotationColor,
-								mosaicRadius: state.mosaicRadius,
-							}
-						}
+					} else if state.beginAnnotationEditLocked(event.Position) {
+						state.activeTool = screenshotEditorToolSelect
+					} else {
+						state.beginPointerToolActionLocked(event)
 					}
 				}
 			}
+		}
+		if state.annotationDragging && state.draft != nil && (state.draft.tool == screenshotEditorToolMosaic || state.draft.tool.isFreehand()) {
+			state.pointerCursor = state.mosaicPointerCursorLocked(event.Position)
+		} else if toolChanged || editChanged {
+			state.updateHoverLocked(event.Position)
 		}
 		textEditing := state.textEditing
 		pointerCursor := state.pointerCursor
 		state.mu.Unlock()
 		state.setPointerCursor(pointerCursor)
+		if background {
+			state.toggleWindowBackground()
+			return
+		}
 		if scroll {
 			state.invalidate()
 			go state.startScrolling()
@@ -1640,19 +2206,56 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 		} else if record {
 			state.commitText()
 			state.completeRecord()
+		} else if extraActionID != "" {
+			state.commitText()
+			state.completeExtra(extraActionID)
 		} else if cursor || editChanged || toolChanged || undo || (!toolbar && !editBar) {
 			state.setTextInputEnabled(textEditing)
 			state.invalidate()
 		}
 	case PointerMove:
 		state.mu.Lock()
+		previousPointer := state.pointerPosition
+		previousCursor := state.pointerCursor
 		pointerChanged := !state.pointerInside || state.pointerPosition != event.Position
 		state.pointerPosition = event.Position
 		state.pointerInside = true
-		if state.dragging {
+		if state.toolbarDragging {
+			origin := clampScreenshotEditorToolbarOrigin(
+				Point{X: event.Position.X - state.toolbarDragGrab.X, Y: event.Position.Y - state.toolbarDragGrab.Y},
+				state.toolbarRect.Width, state.toolbarRect.Height, state.frameSize, state.uiScale,
+			)
+			moved := state.toolbarOrigin != origin
+			state.toolbarOrigin = origin
+			state.toolbarMoved = true
+			state.pointerCursor = PointerCursorMove
+			state.mu.Unlock()
+			state.setPointerCursor(PointerCursorMove)
+			if moved {
+				state.invalidate()
+			}
+			return
+		}
+		if state.fontSizeDragging {
+			props := screenshotEditorFontSizeSliderProps(state.editFontSizeRect, state.uiScale, state.fontSizeLocked())
+			state.setFontSizeLocked(props.ValueAt(event.Position.X - state.editFontSizeRect.X))
+			editing := state.textEditing
+			state.mu.Unlock()
+			state.setTextInputEnabled(editing)
+			state.invalidate()
+			return
+		} else if state.dragging {
+			state.selectionDragged = state.selectionDragged || math.Hypot(float64(event.Position.X-state.start.X), float64(event.Position.Y-state.start.Y)) >= float64(4*max(float32(1), state.uiScale))
 			state.selection = Rect{X: state.start.X, Y: state.start.Y, Width: event.Position.X - state.start.X, Height: event.Position.Y - state.start.Y}
+		} else if state.textSelecting && state.textEditing {
+			state.extendTextSelectionLocked(event.Position)
 		} else if state.editMode != screenshotEditorEditNone {
-			state.updateSelectEditLocked(event.Position, event.Modifiers)
+			movedAnnotation := state.updateSelectEditLocked(event.Position, event.Modifiers)
+			if movedAnnotation.Width > 0 {
+				state.mu.Unlock()
+				state.invalidateRect(movedAnnotation)
+				return
+			}
 		} else if state.annotationDragging && state.draft != nil {
 			position := clampScreenshotEditorPoint(event.Position, state.selection)
 			switch state.draft.tool {
@@ -1664,7 +2267,29 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 				}
 			case screenshotEditorToolArrow:
 				state.draft.end = position
+			case screenshotEditorToolHighlighter:
+				scale := state.annotationScale()
+				dirty := screenshotEditorHighlighterTailBounds(*state.draft, scale)
+				state.appendStrokePointLocked(position, event.Modifiers&KeyModifierShift != 0)
+				dirty = unionScreenshotEditorRects(dirty, screenshotEditorHighlighterTailBounds(*state.draft, scale))
+				state.pointerCursor = state.mosaicPointerCursorLocked(event.Position)
+				cursor := state.pointerCursor
+				cursorRadius := screenshotEditorStrokeRadius(*state.draft, scale) + 3*max(float32(1), state.uiScale)
+				if previousCursor == PointerCursorHidden {
+					dirty = unionScreenshotEditorRects(dirty, Rect{X: previousPointer.X - cursorRadius, Y: previousPointer.Y - cursorRadius, Width: 2 * cursorRadius, Height: 2 * cursorRadius})
+				}
+				if cursor == PointerCursorHidden {
+					dirty = unionScreenshotEditorRects(dirty, Rect{X: event.Position.X - cursorRadius, Y: event.Position.Y - cursorRadius, Width: 2 * cursorRadius, Height: 2 * cursorRadius})
+				}
+				state.mu.Unlock()
+				state.setPointerCursor(cursor)
+				state.invalidateRect(dirty)
+				return
+			case screenshotEditorToolBrush, screenshotEditorToolEraser:
+				state.pointerCursor = state.mosaicPointerCursorLocked(event.Position)
+				state.appendStrokePointLocked(position, event.Modifiers&KeyModifierShift != 0)
 			case screenshotEditorToolMosaic:
+				state.pointerCursor = state.mosaicPointerCursorLocked(event.Position)
 				points := state.draft.points
 				last := points[len(points)-1]
 				if math.Hypot(float64(position.X-last.X), float64(position.Y-last.Y)) >= 7 {
@@ -1681,15 +2306,22 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 			}
 			return
 		}
+		cursor := state.pointerCursor
 		state.mu.Unlock()
+		state.setPointerCursor(cursor)
 		state.invalidate()
 	case PointerLeave:
 		state.mu.Lock()
-		hoverChanged := state.pointerInside || state.hasHoveredMark || state.hasHoveredTool || state.hasHoveredAction || state.pointerCursor != PointerCursorDefault
+		if state.toolbarDragging {
+			state.mu.Unlock()
+			return
+		}
+		hoverChanged := state.pointerInside || state.hasHoveredMark || state.hasHoveredTool || state.hasHoveredAction || state.hoveredExtraIndex >= 0 || state.pointerCursor != PointerCursorDefault
 		state.pointerInside = false
 		state.hasHoveredMark = false
 		state.hasHoveredTool = false
 		state.hasHoveredAction = false
+		state.hoveredExtraIndex = -1
 		state.pointerCursor = PointerCursorDefault
 		state.mu.Unlock()
 		state.setPointerCursor(PointerCursorDefault)
@@ -1698,40 +2330,85 @@ func (state *screenshotEditorOverlayState) pointer(event PointerEvent) {
 		}
 	case PointerUp:
 		state.mu.Lock()
+		if state.toolbarDragging {
+			state.toolbarDragging = false
+			state.updateHoverLocked(event.Position)
+			cursor := state.pointerCursor
+			state.mu.Unlock()
+			state.setPointerCursor(cursor)
+			state.invalidate()
+			return
+		}
+		state.fontSizeDragging = false
+		state.textSelecting = false
 		if state.dragging {
 			state.selection = normalizeScreenshotEditorRect(Rect{X: state.start.X, Y: state.start.Y, Width: event.Position.X - state.start.X, Height: event.Position.Y - state.start.Y}, state.frameSize)
+			// Small pointer jitter still counts as a click; a deliberate drag always keeps its freeform region.
+			windowClick := !state.selectionDragged && math.Hypot(float64(event.Position.X-state.start.X), float64(event.Position.Y-state.start.Y)) < float64(4*max(float32(1), state.uiScale)) && state.pressedWindow.Width >= 2
+			if windowClick {
+				state.selection = state.pressedWindow
+			}
 			state.dragging = false
 			state.hasSelection = state.selection.Width >= 2 && state.selection.Height >= 2
+			if state.hasSelection && !state.autoConfirm {
+				state.selectionReleasedAt = time.Now()
+				util.GetLogger().Debug(context.Background(), "screenshot_toolbar stage=selection_released")
+			}
 			autoConfirm := state.autoConfirm && state.hasSelection
+			selection, generation := state.selection, state.windowCaptureGeneration
+			var captureDone chan struct{}
+			if windowClick && state.captureWindow != nil && selection == state.windowAtPoint(state.start) {
+				captureDone = make(chan struct{})
+				state.windowCaptureDone = captureDone
+				state.windowSelection = &selection
+			}
 			state.mu.Unlock()
 			state.invalidate()
-			if autoConfirm {
+			if captureDone != nil {
+				go state.captureSelectedWindow(selection, generation, captureDone, autoConfirm)
+			} else if autoConfirm {
 				state.complete(false)
 			}
 			return
 		}
 		if !state.annotationDragging || state.draft == nil {
 			state.editMode = screenshotEditorEditNone
+			if state.activeTool == screenshotEditorToolMosaic {
+				state.updateHoverLocked(state.pointerPosition)
+			}
+			cursor := state.pointerCursor
 			state.mu.Unlock()
+			state.setPointerCursor(cursor)
 			state.invalidate()
 			return
 		}
+		state.pointerPosition = event.Position
+		state.appendStrokePointLocked(clampScreenshotEditorPoint(event.Position, state.selection), event.Modifiers&KeyModifierShift != 0)
 		draft := *state.draft
 		state.annotationDragging = false
 		state.draft = nil
 		if screenshotEditorAnnotationIsVisible(draft) {
 			state.annotations = append(state.annotations, draft)
 			state.selectedAnnotation = len(state.annotations) - 1
-			state.hasSelectedMark = true
+			state.hasSelectedMark = !draft.tool.isFreehand()
 			state.hasHoveredMark = false
 			// Keep the creation tool so the next drag draws another mark instead of moving the capture.
 		}
+		if state.activeTool == screenshotEditorToolMosaic || state.activeTool.isFreehand() {
+			state.updateHoverLocked(state.pointerPosition)
+		}
+		cursor := state.pointerCursor
 		state.mu.Unlock()
+		state.setPointerCursor(cursor)
 		state.invalidate()
 	}
 }
 
 func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
+	// Candidate navigation, confirmation, and cancellation belong to the native IME until composition ends.
+	if event.Composing {
+		return false
+	}
 	if dialog := state.activeSizeDialog(); dialog != nil {
 		dialog.key(event)
 		return true
@@ -1739,17 +2416,28 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 	if !event.Down {
 		return false
 	}
-	if !event.Composing && event.Key == Key("s") && event.Modifiers == 0 {
-		return state.openSizeDialog()
+	if state.handleScreenshotRatioKey(event) {
+		return true
+	}
+	if state.fontSizeKey(event) {
+		return true
+	}
+	if event.Key == Key("s") && event.Modifiers == 0 {
+		state.mu.Lock()
+		editing := state.textEditing
+		state.mu.Unlock()
+		if !editing {
+			return state.openSizeDialog()
+		}
 	}
 	if event.Key == KeyEscape {
 		state.mu.Lock()
 		if state.textEditing {
 			state.textEditing = false
-			state.textDraft = ""
-			state.textMarked = ""
-			state.textCaret = 0
 			state.hasEditingText = false
+			state.textSelecting = false
+			state.resetTextEditorLocked("")
+			state.textEditor = nil
 			state.mu.Unlock()
 			state.setTextInputEnabled(false)
 			state.invalidate()
@@ -1758,6 +2446,28 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		state.mu.Unlock()
 		state.complete(true)
 		return true
+	}
+	state.mu.Lock()
+	if state.textEditing && (event.Key != KeyEnter || event.Modifiers == KeyModifierShift) {
+		handled, clipWrite, clipRead := state.handleTextEditingKeyLocked(event)
+		state.mu.Unlock()
+		if clipRead {
+			if state.pasteTextEditing(state.readTextEditingClipboard()) {
+				state.setTextInputEnabled(true)
+				state.invalidate()
+			}
+			return true
+		}
+		if clipWrite != "" {
+			state.writeTextEditingClipboard(clipWrite)
+		}
+		if handled {
+			state.setTextInputEnabled(true)
+			state.invalidate()
+			return true
+		}
+	} else {
+		state.mu.Unlock()
 	}
 	if event.Key == KeyBackspace || event.Key == KeyDelete {
 		state.mu.Lock()
@@ -1832,7 +2542,7 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 			}
 			if setPointerPosition != nil {
 				if err := setPointerPosition(point); err != nil {
-					util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to nudge screenshot color pointer: %s", err.Error()))
+					util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to nudge screenshot color pointer: %s", diagnostic.ErrorKind(err)))
 				}
 			}
 			state.invalidate()
@@ -1840,7 +2550,7 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		}
 		state.mu.Unlock()
 	}
-	if !event.Composing && event.Modifiers&(KeyModifierControl|KeyModifierAlt|KeyModifierMeta) == 0 {
+	if event.Modifiers&(KeyModifierControl|KeyModifierAlt|KeyModifierMeta) == 0 {
 		format, colorShortcut := screenshotEditorColorFormatRGB, true
 		switch event.Key {
 		case Key("g"):
@@ -1853,7 +2563,7 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 			return true
 		}
 	}
-	if !event.Composing && event.Key == Key("s") && event.Modifiers.HasPrimary() {
+	if event.Key == Key("s") && event.Modifiers.HasPrimary() {
 		state.mu.Lock()
 		hasSelection := state.hasSelection
 		textEditing := state.textEditing
@@ -1883,7 +2593,7 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		}
 		return true
 	}
-	if event.Composing || event.Modifiers&(KeyModifierControl|KeyModifierAlt|KeyModifierMeta) != 0 {
+	if event.Modifiers&(KeyModifierControl|KeyModifierAlt|KeyModifierMeta) != 0 {
 		return false
 	}
 	state.mu.Lock()
@@ -1891,27 +2601,22 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		state.mu.Unlock()
 		return false
 	}
-	tool, toolShortcut := screenshotEditorToolSelect, true
-	switch event.Key {
-	case Key("r"):
-		tool = screenshotEditorToolRect
-	case Key("e"):
-		tool = screenshotEditorToolEllipse
-	case Key("t"):
-		tool = screenshotEditorToolText
-	case Key("a"):
-		tool = screenshotEditorToolArrow
-	case Key("n"):
-		tool = screenshotEditorToolNumber
-	case Key("m"):
-		tool = screenshotEditorToolMosaic
-	default:
-		toolShortcut = false
-	}
-	if toolShortcut {
+	for index, shortcut := range screenshotEditorToolShortcuts {
+		if shortcut == "" || shortcut != event.Key {
+			continue
+		}
+		tool := screenshotEditorTool(index)
+		if tool == state.activeTool && tool.isFreehand() {
+			tool = screenshotEditorToolSelect
+		}
 		state.activeTool = tool
 		state.hasSelectedMark = false
+		if state.pointerInside {
+			state.updateHoverLocked(state.pointerPosition)
+		}
+		cursor := state.pointerCursor
 		state.mu.Unlock()
+		state.setPointerCursor(cursor)
 		state.invalidate()
 		return true
 	}
@@ -1924,6 +2629,10 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		state.mu.Unlock()
 		state.invalidate()
 		return true
+	case KeySpace:
+		state.mu.Unlock()
+		state.toggleWindowBackground()
+		return true
 	case Key("c"):
 		if state.cursorPixel != nil {
 			state.showCursor = !state.showCursor
@@ -1932,13 +2641,15 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		state.invalidate()
 		return true
 	case Key("l"):
-		if state.scrolling || state.scrollingStarting {
+		if state.document != nil || state.scrolling || state.scrollingStarting {
 			state.mu.Unlock()
 			return true
 		}
 		state.scrollingStarting = true
 		state.scrollingDone = make(chan struct{})
+		state.pointerCursor = PointerCursorDefault
 		state.mu.Unlock()
+		state.setPointerCursor(PointerCursorDefault)
 		state.invalidate()
 		go state.startScrolling()
 		return true
@@ -1946,6 +2657,14 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 		state.mu.Unlock()
 		state.commitText()
 		state.completePin()
+		return true
+	case Key("v"):
+		if !state.allowVideoRecording || state.scrolling || state.scrollingStarting {
+			state.mu.Unlock()
+			return false
+		}
+		state.mu.Unlock()
+		state.completeRecord()
 		return true
 	default:
 		state.mu.Unlock()
@@ -1956,7 +2675,7 @@ func (state *screenshotEditorOverlayState) key(event KeyEvent) bool {
 // copyInspectedColor writes the currently sampled color without changing the screenshot selection.
 func (state *screenshotEditorOverlayState) copyInspectedColor(format screenshotEditorColorFormat) bool {
 	state.mu.Lock()
-	if state.textEditing || state.colorInspectorDismissed || !state.pointerInside || state.writeClipboardText == nil {
+	if state.textEditing || state.hasSelection || state.colorInspectorDismissed || !state.pointerInside || state.writeClipboardText == nil {
 		state.mu.Unlock()
 		return false
 	}
@@ -1968,7 +2687,7 @@ func (state *screenshotEditorOverlayState) copyInspectedColor(format screenshotE
 	}
 	value := screenshotEditorColorText(pixel, format)
 	if err := writeClipboardText(value); err != nil {
-		util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to copy screenshot color: %s", err.Error()))
+		util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to copy screenshot color: %s", diagnostic.ErrorKind(err)))
 		return true
 	}
 	state.completeColorCopy(value)
@@ -2007,6 +2726,7 @@ func (state *screenshotEditorOverlayState) addNumberAnnotationLocked(point Point
 	}
 	state.annotations = append(state.annotations, screenshotEditorAnnotation{
 		tool: screenshotEditorToolNumber, start: point, number: number, color: state.annotationColor,
+		fontSize: state.numberFontSize, paintOrder: state.nextAnnotationPaintOrderLocked(),
 	})
 	state.nextNumber = number + 1
 	state.selectedAnnotation = len(state.annotations) - 1
@@ -2026,20 +2746,13 @@ func (state *screenshotEditorOverlayState) textInput(event TextInputEvent) {
 		state.mu.Unlock()
 		return
 	}
-	if event.Kind == TextInputCompose {
-		state.textMarked = event.Text
-	} else {
-		runes := []rune(state.textDraft)
-		state.textCaret = min(max(0, state.textCaret), len(runes))
-		inserted := []rune(event.Text)
-		updated := make([]rune, 0, len(runes)+len(inserted))
-		updated = append(updated, runes[:state.textCaret]...)
-		updated = append(updated, inserted...)
-		updated = append(updated, runes[state.textCaret:]...)
-		state.textDraft = string(updated)
-		state.textCaret += len(inserted)
-		state.textMarked = ""
+	input := event
+	state.fontSizeFocused = false
+	if event.Kind != TextInputCompose {
+		input.Text = screenshotEditorNormalizeTextNewlines(event.Text)
 	}
+	state.ensureTextEditorLocked().HandleTextInput(input)
+	state.syncTextEditorLocked()
 	state.showCaretLocked()
 	state.mu.Unlock()
 	state.setTextInputEnabled(true)
@@ -2070,7 +2783,7 @@ func (state *screenshotEditorOverlayState) commitTextLocked() {
 		} else {
 			state.annotations = append(state.annotations, screenshotEditorAnnotation{
 				tool: screenshotEditorToolText, start: state.textPosition, text: state.textDraft,
-				color: state.annotationColor, fontSize: state.textFontSize,
+				color: state.annotationColor, fontSize: state.textFontSize, paintOrder: state.nextAnnotationPaintOrderLocked(),
 			})
 			state.selectedAnnotation = len(state.annotations) - 1
 		}
@@ -2079,10 +2792,10 @@ func (state *screenshotEditorOverlayState) commitTextLocked() {
 	}
 	state.textEditing = false
 	state.hasEditingText = false
+	state.textSelecting = false
 	state.showCaretLocked()
-	state.textDraft = ""
-	state.textMarked = ""
-	state.textCaret = 0
+	state.resetTextEditorLocked("")
+	state.textEditor = nil
 }
 
 func (state *screenshotEditorOverlayState) setTextInputEnabled(enabled bool) {
@@ -2090,14 +2803,19 @@ func (state *screenshotEditorOverlayState) setTextInputEnabled(enabled bool) {
 	window := state.window
 	textPosition := state.textPosition
 	textFontSize := state.textFontSize
-	uiScale := state.uiScale
+	uiScale := state.annotationScale()
 	_, caretPrefix := screenshotEditorTextEditingValue(state.textDraft, state.textMarked, state.textCaret)
+	if state.textEditor != nil {
+		_, caretPrefix = screenshotEditorTextEditingPreview(state.textEditor.State())
+	}
 	state.mu.Unlock()
 	if window == nil {
 		return
 	}
-	renderedFontSize := textFontSize * max(float32(1), uiScale)
-	cursor := Rect{X: textPosition.X + screenshotEditorEstimatedTextWidth(caretPrefix, renderedFontSize), Y: textPosition.Y, Width: 1, Height: max(float32(24), renderedFontSize+4)}
+	cursor := screenshotEditorTextCaretRect(window, textPosition, caretPrefix, textFontSize, uiScale)
+	state.mu.Lock()
+	cursor = state.surfaceRect(cursor)
+	state.mu.Unlock()
 	_ = window.SetTextInputState(TextInputState{Enabled: enabled, CursorRect: cursor})
 }
 
@@ -2110,6 +2828,84 @@ func (state *screenshotEditorOverlayState) setPointerCursor(cursor PointerCursor
 func (state *screenshotEditorOverlayState) invalidate() {
 	if state.window != nil {
 		_ = state.window.Invalidate()
+	}
+}
+
+func (state *screenshotEditorOverlayState) invalidateRect(rect Rect) {
+	if state.window == nil || rect.Width <= 0 || rect.Height <= 0 {
+		state.invalidate()
+		return
+	}
+	state.mu.Lock()
+	rect = state.surfaceRect(rect)
+	state.mu.Unlock()
+	_ = state.window.InvalidateRect(rect)
+}
+
+// beginNewTextAnnotationLocked starts a fresh label at the pointer instead of editing an existing one.
+func (state *screenshotEditorOverlayState) beginNewTextAnnotationLocked(point Point) {
+	state.hasSelectedMark = false
+	state.hasHoveredMark = false
+	state.hasEditingText = false
+	state.textPosition = point
+	state.textEditing = true
+	state.pointerCursor = PointerCursorText
+	state.resetTextEditorLocked("")
+	state.showCaretLocked()
+}
+
+// beginPointerToolActionLocked creates a new selection or annotation when no existing mark was hit.
+func (state *screenshotEditorOverlayState) beginPointerToolActionLocked(event PointerEvent) {
+	switch state.activeTool {
+	case screenshotEditorToolSelect:
+		state.commitTextLocked()
+		if !state.beginSelectionEditLocked(event.Position) {
+			state.cancelWindowBackgroundPreparationLocked()
+			state.windowCaptureGeneration++
+			state.windowSource, state.windowSelection = nil, nil
+			state.backgroundSource, state.backgroundPreview = nil, nil
+			state.showBackground, state.backgroundLoading, state.backgroundFailed = false, false, false
+			state.start = event.Position
+			state.updateObjectSelectionLocked(event.Position)
+			state.pressedWindow = state.objectAtPointLocked(event.Position)
+			if state.objectCancel != nil {
+				state.objectCancel()
+			}
+			state.selectionDragged = false
+			state.selectionAspectRatio = 0
+			state.selection = Rect{X: event.Position.X, Y: event.Position.Y}
+			state.dragging = true
+			state.colorInspectorDismissed = true
+			state.hasSelection = false
+			state.annotations = nil
+			state.hasSelectedMark = false
+		}
+	case screenshotEditorToolNumber:
+		if screenshotEditorRectContains(state.selection, event.Position) {
+			state.addNumberAnnotationLocked(event.Position)
+		}
+	default:
+		if screenshotEditorRectContains(state.selection, event.Position) {
+			state.commitTextLocked()
+			state.start = event.Position
+			state.annotationDragging = true
+			state.hasSelectedMark, state.hasHoveredMark = false, false
+			state.highlighterSnapping = false
+			state.draft = &screenshotEditorAnnotation{
+				tool:         state.activeTool,
+				rect:         Rect{X: event.Position.X, Y: event.Position.Y},
+				start:        event.Position,
+				end:          event.Position,
+				points:       []Point{event.Position},
+				color:        state.creationColorLocked(),
+				mosaicRadius: state.mosaicRadius,
+				strokeRadius: state.strokeRadiusLocked(state.activeTool),
+				paintOrder:   state.nextAnnotationPaintOrderLocked(),
+			}
+			if state.activeTool == screenshotEditorToolEraser {
+				state.draft.eraserPreview = &screenshotEditorEraserPreview{}
+			}
+		}
 	}
 }
 
@@ -2171,7 +2967,7 @@ func (state *screenshotEditorOverlayState) stopCaretBlink() {
 
 func (state *screenshotEditorOverlayState) complete(cancelled bool) {
 	state.once.Do(func() {
-		state.result <- screenshotEditorOverlayOutcome{cancelled: cancelled}
+		state.result <- screenshotEditorOverlayOutcome{cancelled: cancelled, confirmedAt: time.Now()}
 	})
 }
 
@@ -2196,7 +2992,7 @@ func (state *screenshotEditorOverlayState) requestSave() {
 	state.saving = false
 	state.mu.Unlock()
 	if err != nil {
-		util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to choose screenshot save path: %s", err.Error()))
+		util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to choose screenshot save path: %s", diagnostic.ErrorKind(err)))
 		return
 	}
 	if path == "" {
@@ -2219,25 +3015,35 @@ func (state *screenshotEditorOverlayState) chooseScreenshotSavePath() (string, e
 	if title == "" {
 		title = "Save screenshot"
 	}
-	defaultName := time.Now().Format("20060102_150405") + "_wox_snapshots.jpg"
-	path, err := window.SaveFile(SaveFileOptions{Title: title, DefaultFileName: defaultName, Extension: "jpg"})
+	defaultName := time.Now().Format("20060102_150405") + "_wox_snapshots.png"
+	path, err := window.SaveFile(SaveFileOptions{Title: title, DefaultFileName: defaultName, Extension: "png"})
+	if err == nil && path != "" {
+		pngPath := screenshotSaveAsExportPath(path)
+		// Native overwrite confirmation covers the chosen name, not a different name after normalization.
+		if !screenshotExportPathsEqual(path, pngPath) && util.IsFileExists(pngPath) {
+			err = fmt.Errorf("PNG screenshot destination already exists: %s", pngPath)
+		} else {
+			path = pngPath
+		}
+	}
 	if path == "" || err != nil {
 		if _, showErr := window.Show(); showErr != nil {
-			util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to restore screenshot overlay after save dialog: %s", showErr.Error()))
+			util.GetLogger().Warn(context.Background(), fmt.Sprintf("failed to restore screenshot overlay after save dialog: %s", diagnostic.ErrorKind(showErr)))
 		}
 		_ = window.Invalidate()
 	}
 	return path, err
 }
 
-// screenshotSaveAsExportPath keeps a user-chosen destination and adds JPEG only when no extension was given.
+// screenshotSaveAsExportPath keeps every destination aligned with the PNG-only encoder.
 func screenshotSaveAsExportPath(path string) string {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return ""
 	}
-	if filepath.Ext(path) == "" {
-		return path + ".jpg"
+	extension := filepath.Ext(path)
+	if !strings.EqualFold(extension, ".png") {
+		return strings.TrimSuffix(path, extension) + ".png"
 	}
 	return path
 }
@@ -2261,14 +3067,80 @@ func (state *screenshotEditorOverlayState) activeRecordingUI() *recordingToolbar
 	return state.recordingUI
 }
 
+// completeExtra finishes the overlay after a caller-owned toolbar button is pressed.
+func (state *screenshotEditorOverlayState) completeExtra(id string) {
+	state.once.Do(func() {
+		state.result <- screenshotEditorOverlayOutcome{extraActionID: id}
+	})
+}
+
 func (state *screenshotEditorOverlayState) completePin() {
+	state.hideEditorWindow()
 	state.once.Do(func() {
 		state.result <- screenshotEditorOverlayOutcome{pinned: true}
 	})
 }
 
+// hideEditorWindow drops the fullscreen capture as soon as pin is chosen so the
+// user is not left staring at the editor while the crop is prepared.
+func (state *screenshotEditorOverlayState) hideEditorWindow() {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	window := state.window
+	state.mu.Unlock()
+	if window == nil {
+		return
+	}
+	_ = window.Hide()
+}
+
+// exportScreenshotSelection crops the capture, paints annotations and the optional
+// cursor, and keeps the result in source-pixel coordinates.
+func exportScreenshotSelection(source image.Image, annotations []screenshotEditorAnnotation, selection Rect, frame Size, uiScale float32, cursorPixel *Point, showCursor bool, captured *screenshotEditorCapturedCursor) (*image.RGBA, error) {
+	composited, err := renderScreenshotEditorAnnotations(source, annotations, selection, frame, uiScale)
+	if err != nil {
+		return nil, err
+	}
+	if showCursor && cursorPixel != nil && frame.Width > 0 && frame.Height > 0 {
+		scaleX := float32(source.Bounds().Dx()) / frame.Width
+		scaleY := float32(source.Bounds().Dy()) / frame.Height
+		if err := paintScreenshotEditorCursor(composited, composited.Bounds(), *cursorPixel, scaleX, scaleY, captured); err != nil {
+			return nil, err
+		}
+	}
+	return composited, nil
+}
+
+// pinScreenshotOverlay shows the composited selection before the PNG history file is written.
+func pinScreenshotOverlay(img image.Image, exportPath string, logical Rect) error {
+	width := float64(logical.Width)
+	height := float64(logical.Height)
+	if width < 1 || height < 1 {
+		bounds := img.Bounds()
+		width = float64(bounds.Dx())
+		height = float64(bounds.Dy())
+	}
+	return imageoverlay.ShowPin(context.Background(), imageoverlay.PinOptions{
+		Path:    exportPath,
+		Image:   img,
+		Width:   width,
+		Height:  height,
+		OffsetX: float64(logical.X),
+		OffsetY: float64(logical.Y),
+	})
+}
+
+// completeRecord restores the system cursor before handing the screenshot window to the recording toolbar.
 func (state *screenshotEditorOverlayState) completeRecord() {
 	state.once.Do(func() {
+		state.mu.Lock()
+		// Stop brush hover from hiding the cursor again while the recording UI is being prepared.
+		state.activeTool = screenshotEditorToolSelect
+		state.pointerCursor = PointerCursorDefault
+		state.mu.Unlock()
+		state.setPointerCursor(PointerCursorDefault)
 		state.result <- screenshotEditorOverlayOutcome{record: true}
 	})
 }
@@ -2328,10 +3200,14 @@ func (state *screenshotEditorOverlayState) startTextAnnotationEditLocked(index i
 	state.hasHoveredMark = false
 	state.editMode = screenshotEditorEditNone
 	state.textPosition = annotation.start
-	state.textDraft = annotation.text
-	state.textMarked = ""
-	state.textCaret = screenshotEditorTextCaretIndex(annotation.text, point.X-annotation.start.X, screenshotEditorAnnotationRenderedFontSize(annotation, state.uiScale))
 	state.textFontSize = screenshotEditorAnnotationFontSize(annotation)
+	state.resetTextEditorLocked(annotation.text)
+	state.textCaret = screenshotEditorTextCaretIndex(state.window, annotation.text, Point{X: point.X - annotation.start.X, Y: point.Y - annotation.start.Y}, screenshotEditorAnnotationRenderedFontSize(annotation, state.annotationScale()))
+	if state.textEditor != nil {
+		state.textEditor.SetCaret(state.textCaret)
+	}
+	state.noteTextTapLocked(point)
+	state.textSelecting = true
 	state.annotationColor = screenshotEditorAnnotationDrawColor(annotation)
 	state.textEditing = true
 	state.editingTextIndex = index
@@ -2342,12 +3218,27 @@ func (state *screenshotEditorOverlayState) startTextAnnotationEditLocked(index i
 
 // beginTextAnnotationEditAtLocked preserves direct editing of labels while the text tool owns other shape interiors.
 func (state *screenshotEditorOverlayState) beginTextAnnotationEditAtLocked(point Point) bool {
-	if index, found := screenshotEditorTextAnnotationAt(state.annotations, point, state.uiScale); found &&
-		screenshotEditorAnnotationContains(state.annotations[index], point, state.uiScale) {
+	if index, found := screenshotEditorTextAnnotationAt(state.annotations, point, state.annotationScale()); found &&
+		screenshotEditorAnnotationContains(state.annotations[index], point, state.annotationScale()) {
 		state.startTextAnnotationEditLocked(index, point)
 		return true
 	}
 	return false
+}
+
+// beginTextAnnotationMoveAtLocked starts a drag from the dashed frame, including while the text tool is still active.
+func (state *screenshotEditorOverlayState) beginTextAnnotationMoveAtLocked(point Point) bool {
+	index, found := screenshotEditorTextAnnotationAt(state.annotations, point, state.annotationScale())
+	if !found || !screenshotEditorTextFrameBorderContains(state.annotations[index], point, state.annotationScale()) {
+		return false
+	}
+	state.start = point
+	state.selectedAnnotation = index
+	state.hasSelectedMark = true
+	state.editMode = screenshotEditorEditMoveAnnotation
+	state.editOriginalMark = state.annotations[index]
+	state.pointerCursor = PointerCursorMove
+	return true
 }
 
 // beginAnnotationEditLocked gives existing marks priority over the active creation tool.
@@ -2355,7 +3246,7 @@ func (state *screenshotEditorOverlayState) beginAnnotationEditLocked(point Point
 	state.start = point
 	if state.hasHoveredMark && state.hoveredAnnotation >= 0 && state.hoveredAnnotation < len(state.annotations) {
 		annotation := state.annotations[state.hoveredAnnotation]
-		if handle, mode, found := screenshotEditorAnnotationHandleAt(annotation, point, state.uiScale); found {
+		if handle, mode, found := screenshotEditorAnnotationHandleAt(annotation, point, state.annotationScale()); found {
 			state.selectedAnnotation = state.hoveredAnnotation
 			state.hasSelectedMark = true
 			state.editMode = mode
@@ -2367,7 +3258,7 @@ func (state *screenshotEditorOverlayState) beginAnnotationEditLocked(point Point
 	}
 	if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
 		annotation := state.annotations[state.selectedAnnotation]
-		if handle, mode, found := screenshotEditorAnnotationHandleAt(annotation, point, state.uiScale); found {
+		if handle, mode, found := screenshotEditorAnnotationHandleAt(annotation, point, state.annotationScale()); found {
 			state.editMode = mode
 			state.editHandle = handle
 			state.editOriginalMark = annotation
@@ -2375,9 +3266,9 @@ func (state *screenshotEditorOverlayState) beginAnnotationEditLocked(point Point
 			return true
 		}
 	}
-	if index, found := screenshotEditorAnnotationAt(state.annotations, point, state.uiScale); found {
+	if index, found := screenshotEditorAnnotationAt(state.annotations, point, state.annotationScale()); found {
 		annotation := state.annotations[index]
-		if annotation.tool == screenshotEditorToolText && screenshotEditorAnnotationContains(annotation, point, state.uiScale) {
+		if annotation.tool == screenshotEditorToolText && screenshotEditorAnnotationContains(annotation, point, state.annotationScale()) {
 			state.startTextAnnotationEditLocked(index, point)
 			return true
 		}
@@ -2394,36 +3285,55 @@ func (state *screenshotEditorOverlayState) beginAnnotationEditLocked(point Point
 
 // beginSelectionEditLocked starts moving or resizing the capture selection.
 func (state *screenshotEditorOverlayState) beginSelectionEditLocked(point Point) bool {
+	if !state.hasSelection {
+		return false
+	}
+	selection := state.selectionBoundsLocked()
 	state.start = point
-	if handle, found := screenshotEditorHandleAt(state.selection, point, state.uiScale); found {
+	if handle, found := screenshotEditorHandleAt(selection, point, state.uiScale); found {
 		state.editMode = screenshotEditorEditResizeSelection
 		state.editHandle = handle
-		state.editOriginalRect = state.selection
+		state.editOriginalRect = selection
 		state.pointerCursor = screenshotEditorCursorForHandle(handle)
 		return true
 	}
-	if screenshotEditorRectContains(state.selection, point) {
+	if screenshotEditorRectContains(selection, point) {
 		state.editMode = screenshotEditorEditMoveSelection
-		state.editOriginalRect = state.selection
+		state.editOriginalRect = selection
 		state.pointerCursor = PointerCursorMove
 		return true
 	}
 	return false
 }
 
-// screenshotEditorAnnotationHandleAt resolves shape handles and arrow endpoints to their edit modes.
+// screenshotEditorAnnotationHandleAt resolves shape handles and the nearest control to their edit modes.
 func screenshotEditorAnnotationHandleAt(annotation screenshotEditorAnnotation, point Point, uiScale float32) (screenshotEditorHandle, screenshotEditorEditMode, bool) {
 	switch annotation.tool {
 	case screenshotEditorToolRect, screenshotEditorToolEllipse:
+		if annotation.tool == screenshotEditorToolRect {
+			return screenshotEditorRectControlAt(annotation, point, uiScale)
+		}
 		if handle, found := screenshotEditorHandleAt(annotation.rect, point, uiScale); found {
 			return handle, screenshotEditorEditResizeAnnotation, true
 		}
 	case screenshotEditorToolArrow:
-		if screenshotEditorPointsNear(annotation.start, point, 12*max(float32(1), uiScale)) {
-			return 0, screenshotEditorEditArrowStart, true
+		closest := float64(12 * max(float32(1), uiScale))
+		mode := screenshotEditorEditNone
+		for _, control := range []struct {
+			point Point
+			mode  screenshotEditorEditMode
+		}{
+			{annotation.start, screenshotEditorEditArrowStart},
+			{screenshotEditorArrowMiddle(annotation), screenshotEditorEditArrowMiddle},
+			{annotation.end, screenshotEditorEditArrowEnd},
+		} {
+			distance := math.Hypot(float64(control.point.X-point.X), float64(control.point.Y-point.Y))
+			if distance <= closest {
+				closest, mode = distance, control.mode
+			}
 		}
-		if screenshotEditorPointsNear(annotation.end, point, 12*max(float32(1), uiScale)) {
-			return 0, screenshotEditorEditArrowEnd, true
+		if mode != screenshotEditorEditNone {
+			return 0, mode, true
 		}
 	}
 	return 0, screenshotEditorEditNone, false
@@ -2437,20 +3347,40 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 	previousHasHoveredTool := state.hasHoveredTool
 	previousHoveredAction := state.hoveredAction
 	previousHasHoveredAction := state.hasHoveredAction
+	previousHoveredExtra := state.hoveredExtraIndex
 	previousCursor := state.pointerCursor
 	state.hasHoveredMark = false
 	state.hasHoveredTool = false
 	state.hasHoveredAction = false
+	state.hoveredExtraIndex = -1
 	state.pointerCursor = PointerCursorDefault
+	if screenshotEditorRectContains(state.editBarRect, point) {
+		for _, group := range [][]Rect{state.editColorRects[:], state.editSizeRects[:], {state.editFontSizeRect, state.editDeleteRect}} {
+			for _, target := range group {
+				if screenshotEditorRectContains(target, point) {
+					state.pointerCursor = PointerCursorHand
+				}
+			}
+		}
+		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra >= 0 || previousCursor != state.pointerCursor
+	}
 	if screenshotEditorRectContains(state.sizeLabelRect, point) {
 		state.pointerCursor = PointerCursorHand
-		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousCursor != PointerCursorHand
+		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra >= 0 || previousCursor != PointerCursorHand
+	}
+	if screenshotEditorRectContains(state.sizeRatioRect, point) {
+		state.pointerCursor = PointerCursorHand
+		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra >= 0 || previousCursor != PointerCursorHand
+	}
+	if screenshotEditorRectContains(state.toolbarGripRect, point) {
+		state.pointerCursor = PointerCursorMove
+		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra >= 0 || previousCursor != PointerCursorMove
 	}
 	for index := 1; index < len(state.toolRects); index++ {
 		if screenshotEditorRectContains(state.toolRects[index], point) {
 			state.hoveredTool = index
 			state.hasHoveredTool = true
-			return previousHasHoveredMark || previousHasHoveredAction || !previousHasHoveredTool || previousHoveredTool != index || previousCursor != PointerCursorDefault
+			return previousHasHoveredMark || previousHasHoveredAction || previousHoveredExtra >= 0 || !previousHasHoveredTool || previousHoveredTool != index || previousCursor != PointerCursorDefault
 		}
 	}
 	for _, target := range []struct {
@@ -2460,6 +3390,7 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 		{screenshotEditorActionUndo, state.undoRect},
 		{screenshotEditorActionScrollingCapture, state.scrollRect},
 		{screenshotEditorActionCursor, state.cursorRect},
+		{screenshotEditorActionBackground, state.backgroundRect},
 		{screenshotEditorActionPin, state.pinRect},
 		{screenshotEditorActionRecord, state.recordRect},
 		{screenshotEditorActionCancel, state.cancelRect},
@@ -2469,15 +3400,26 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 		if screenshotEditorRectContains(target.rect, point) {
 			state.hoveredAction = target.action
 			state.hasHoveredAction = true
-			return previousHasHoveredMark || previousHasHoveredTool || !previousHasHoveredAction || previousHoveredAction != target.action || previousCursor != PointerCursorDefault
+			return previousHasHoveredMark || previousHasHoveredTool || !previousHasHoveredAction || previousHoveredAction != target.action || previousHoveredExtra >= 0 || previousCursor != PointerCursorDefault
 		}
 	}
-	toolHoverChanged := previousHasHoveredTool || previousHasHoveredAction
+	for index, rect := range state.extraActionRects {
+		if !screenshotEditorRectContains(rect, point) {
+			continue
+		}
+		state.hoveredExtraIndex = index
+		return previousHasHoveredMark || previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra != index || previousCursor != PointerCursorDefault
+	}
+	toolHoverChanged := previousHasHoveredTool || previousHasHoveredAction || previousHoveredExtra >= 0
+	if state.activeTool.isFreehand() {
+		state.pointerCursor = state.mosaicPointerCursorLocked(point)
+		return toolHoverChanged || previousHasHoveredMark || previousCursor != state.pointerCursor
+	}
 	if state.activeTool == screenshotEditorToolText && screenshotEditorRectContains(state.selection, point) {
-		if index, found := screenshotEditorTextAnnotationAt(state.annotations, point, state.uiScale); found {
+		if index, found := screenshotEditorTextAnnotationAt(state.annotations, point, state.annotationScale()); found {
 			state.hoveredAnnotation = index
 			state.hasHoveredMark = true
-			if screenshotEditorTextFrameBorderContains(state.annotations[index], point, state.uiScale) {
+			if screenshotEditorTextFrameBorderContains(state.annotations[index], point, state.annotationScale()) {
 				state.pointerCursor = PointerCursorMove
 			} else {
 				state.pointerCursor = PointerCursorText
@@ -2490,7 +3432,7 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 
 	if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
 		index := state.selectedAnnotation
-		if handle, mode, found := screenshotEditorAnnotationHandleAt(state.annotations[index], point, state.uiScale); found {
+		if handle, mode, found := screenshotEditorAnnotationHandleAt(state.annotations[index], point, state.annotationScale()); found {
 			state.hoveredAnnotation = index
 			state.hasHoveredMark = true
 			state.pointerCursor = screenshotEditorCursorForAnnotationHandle(handle, mode)
@@ -2500,30 +3442,35 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 	if previousHasHoveredMark && state.hoveredAnnotation >= 0 && state.hoveredAnnotation < len(state.annotations) &&
 		(!state.hasSelectedMark || state.hoveredAnnotation != state.selectedAnnotation) {
 		index := state.hoveredAnnotation
-		if handle, mode, found := screenshotEditorAnnotationHandleAt(state.annotations[index], point, state.uiScale); found {
+		if handle, mode, found := screenshotEditorAnnotationHandleAt(state.annotations[index], point, state.annotationScale()); found {
 			state.hoveredAnnotation = index
 			state.hasHoveredMark = true
 			state.pointerCursor = screenshotEditorCursorForAnnotationHandle(handle, mode)
 			return toolHoverChanged || previousCursor != state.pointerCursor
 		}
 	}
-	if index, found := screenshotEditorAnnotationAt(state.annotations, point, state.uiScale); found {
+	if index, found := screenshotEditorAnnotationAt(state.annotations, point, state.annotationScale()); found {
 		annotation := state.annotations[index]
 		state.hoveredAnnotation = index
 		state.hasHoveredMark = true
-		if annotation.tool == screenshotEditorToolText && !screenshotEditorTextFrameBorderContains(annotation, point, state.uiScale) {
+		// Handles become visible on the first hover, so their cursor must resolve in the same event.
+		if handle, mode, found := screenshotEditorAnnotationHandleAt(annotation, point, state.annotationScale()); found {
+			state.pointerCursor = screenshotEditorCursorForAnnotationHandle(handle, mode)
+		} else if annotation.tool == screenshotEditorToolText && !screenshotEditorTextFrameBorderContains(annotation, point, state.annotationScale()) {
 			state.pointerCursor = PointerCursorText
 		} else {
 			state.pointerCursor = PointerCursorMove
 		}
 		return toolHoverChanged || previousAnnotation != index || !previousHasHoveredMark || previousCursor != state.pointerCursor
 	}
-	if (state.activeTool == screenshotEditorToolMosaic || state.activeTool == screenshotEditorToolNumber) && screenshotEditorRectContains(state.selection, point) {
+	if state.activeTool == screenshotEditorToolMosaic {
+		state.pointerCursor = state.mosaicPointerCursorLocked(point)
+	} else if state.activeTool == screenshotEditorToolNumber && screenshotEditorRectContains(state.selection, point) {
 		state.pointerCursor = PointerCursorCrosshair
 	} else if state.activeTool == screenshotEditorToolText && screenshotEditorRectContains(state.selection, point) {
 		state.pointerCursor = PointerCursorText
 	} else if state.activeTool == screenshotEditorToolSelect {
-		if handle, found := screenshotEditorHandleAt(state.selection, point, state.uiScale); found {
+		if handle, found := screenshotEditorHandleAt(state.selectionBoundsLocked(), point, state.uiScale); found {
 			state.pointerCursor = screenshotEditorCursorForHandle(handle)
 		}
 	}
@@ -2532,8 +3479,8 @@ func (state *screenshotEditorOverlayState) updateHoverLocked(point Point) bool {
 
 // screenshotEditorCursorForAnnotationHandle maps annotation edit affordances to native cursors.
 func screenshotEditorCursorForAnnotationHandle(handle screenshotEditorHandle, mode screenshotEditorEditMode) PointerCursor {
-	if mode == screenshotEditorEditArrowStart || mode == screenshotEditorEditArrowEnd {
-		return PointerCursorCrosshair
+	if mode == screenshotEditorEditArrowStart || mode == screenshotEditorEditArrowEnd || mode == screenshotEditorEditArrowMiddle {
+		return PointerCursorMove
 	}
 	return screenshotEditorCursorForHandle(handle)
 }
@@ -2554,42 +3501,145 @@ func screenshotEditorCursorForHandle(handle screenshotEditorHandle) PointerCurso
 	}
 }
 
-func (state *screenshotEditorOverlayState) updateSelectEditLocked(point Point, modifiers KeyModifiers) {
+// updateSelectEditLocked applies the current move/resize and returns the annotation dirty rect so a drag can repaint only that region.
+func (state *screenshotEditorOverlayState) updateSelectEditLocked(point Point, modifiers KeyModifiers) Rect {
 	delta := Point{X: point.X - state.start.X, Y: point.Y - state.start.Y}
 	frameBounds := Rect{Width: state.frameSize.Width, Height: state.frameSize.Height}
+	if state.showBackground && state.backgroundSource != nil && delta == (Point{}) &&
+		(state.editMode == screenshotEditorEditMoveSelection || state.editMode == screenshotEditorEditResizeSelection) {
+		// Do not clamp off-screen padding into the desktop merely because an outer handle was clicked.
+		return Rect{}
+	}
 	switch state.editMode {
 	case screenshotEditorEditMoveSelection:
-		state.selection = shiftScreenshotEditorRectWithinBounds(state.editOriginalRect, delta, frameBounds)
+		state.setSelectionLocked(shiftScreenshotEditorRectWithinBounds(state.editOriginalRect, delta, frameBounds))
 	case screenshotEditorEditResizeSelection:
-		state.selection = resizeScreenshotEditorRect(state.editOriginalRect, state.editHandle, screenshotEditorDraggedHandlePoint(state.editOriginalRect, state.editHandle, delta), frameBounds)
-	case screenshotEditorEditMoveAnnotation:
-		if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
-			state.annotations[state.selectedAnnotation] = shiftScreenshotEditorAnnotationWithinBounds(state.editOriginalMark, delta, state.selection, state.uiScale)
+		handlePoint := screenshotEditorDraggedHandlePoint(state.editOriginalRect, state.editHandle, delta)
+		selection := resizeScreenshotEditorRect(state.editOriginalRect, state.editHandle, handlePoint, frameBounds)
+		if state.selectionAspectRatio > 0 && state.image != nil && delta != (Point{}) {
+			// The selection is in editor coordinates, while the locked ratio describes exported pixels.
+			ratio := float32(state.selectionAspectRatio) * (state.frameSize.Width / float32(state.image.Width)) / (state.frameSize.Height / float32(state.image.Height))
+			selection = resizeScreenshotEditorRectWithRatio(state.editOriginalRect, state.editHandle, handlePoint, frameBounds, ratio)
 		}
-	case screenshotEditorEditResizeAnnotation:
-		if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
-			annotation := state.editOriginalMark
-			point := screenshotEditorDraggedHandlePoint(annotation.rect, state.editHandle, delta)
-			if modifiers&KeyModifierShift != 0 && (annotation.tool == screenshotEditorToolRect || annotation.tool == screenshotEditorToolEllipse) {
-				annotation.rect = resizeSquareScreenshotEditorRect(annotation.rect, state.editHandle, point, state.selection)
-			} else {
-				annotation.rect = resizeScreenshotEditorRect(annotation.rect, state.editHandle, point, state.selection)
+		state.setSelectionLocked(selection)
+	case screenshotEditorEditMoveAnnotation, screenshotEditorEditResizeAnnotation, screenshotEditorEditArrowStart, screenshotEditorEditArrowEnd, screenshotEditorEditArrowMiddle, screenshotEditorEditRectRadius:
+		if !state.hasSelectedMark || state.selectedAnnotation < 0 || state.selectedAnnotation >= len(state.annotations) {
+			return Rect{}
+		}
+		previous := screenshotEditorAnnotationDirtyRect(state.annotations[state.selectedAnnotation], state.annotationScale())
+		switch state.editMode {
+		case screenshotEditorEditMoveAnnotation:
+			annotation := shiftScreenshotEditorAnnotationWithinBounds(state.editOriginalMark, delta, state.selection, state.annotationScale())
+			annotation.paintOrder = state.annotations[state.selectedAnnotation].paintOrder
+			if annotation.start != state.editOriginalMark.start && annotation.paintOrder == state.editOriginalMark.paintOrder {
+				// Raising the intact mark above eraser strokes restores it without changing its geometry or undo order.
+				for _, mark := range state.annotations {
+					if mark.tool == screenshotEditorToolEraser && mark.paintOrder > annotation.paintOrder {
+						annotation.paintOrder = state.nextAnnotationPaintOrderLocked()
+						break
+					}
+				}
 			}
 			state.annotations[state.selectedAnnotation] = annotation
-		}
-	case screenshotEditorEditArrowStart:
-		if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
+		case screenshotEditorEditRectRadius:
 			annotation := state.editOriginalMark
-			annotation.start = clampScreenshotEditorPoint(point, state.selection)
+			annotation.cornerRadius = screenshotEditorDraggedRectRadius(annotation, state.editHandle, delta)
+			state.annotations[state.selectedAnnotation] = annotation
+		case screenshotEditorEditResizeAnnotation:
+			annotation := state.editOriginalMark
+			handlePoint := screenshotEditorDraggedHandlePoint(annotation.rect, state.editHandle, delta)
+			if modifiers&KeyModifierShift != 0 && (annotation.tool == screenshotEditorToolRect || annotation.tool == screenshotEditorToolEllipse) {
+				annotation.rect = resizeSquareScreenshotEditorRect(annotation.rect, state.editHandle, handlePoint, state.selection)
+			} else {
+				annotation.rect = resizeScreenshotEditorRect(annotation.rect, state.editHandle, handlePoint, state.selection)
+			}
+			if annotation.tool == screenshotEditorToolRect {
+				annotation.cornerRadius = screenshotEditorRectCornerRadius(annotation)
+			}
+			state.annotations[state.selectedAnnotation] = annotation
+		case screenshotEditorEditArrowStart, screenshotEditorEditArrowEnd, screenshotEditorEditArrowMiddle:
+			annotation := state.editOriginalMark
+			middle := screenshotEditorArrowMiddle(annotation)
+			switch state.editMode {
+			case screenshotEditorEditArrowStart:
+				annotation.start = clampScreenshotEditorPoint(Point{X: annotation.start.X + delta.X, Y: annotation.start.Y + delta.Y}, state.selection)
+			case screenshotEditorEditArrowEnd:
+				annotation.end = clampScreenshotEditorPoint(Point{X: annotation.end.X + delta.X, Y: annotation.end.Y + delta.Y}, state.selection)
+			case screenshotEditorEditArrowMiddle:
+				middle = clampScreenshotEditorPoint(Point{X: middle.X + delta.X, Y: middle.Y + delta.Y}, state.selection)
+			}
+			// Rebase the relative bend after endpoint edits so the on-curve middle stays at its original position.
+			annotation.arrowBend = Point{X: middle.X - (annotation.start.X+annotation.end.X)/2, Y: middle.Y - (annotation.start.Y+annotation.end.Y)/2}
 			state.annotations[state.selectedAnnotation] = annotation
 		}
-	case screenshotEditorEditArrowEnd:
-		if state.hasSelectedMark && state.selectedAnnotation >= 0 && state.selectedAnnotation < len(state.annotations) {
-			annotation := state.editOriginalMark
-			annotation.end = clampScreenshotEditorPoint(point, state.selection)
-			state.annotations[state.selectedAnnotation] = annotation
-		}
+		return unionScreenshotEditorRects(previous, screenshotEditorAnnotationDirtyRect(state.annotations[state.selectedAnnotation], state.annotationScale()))
 	}
+	return Rect{}
+}
+
+// resizeScreenshotEditorRectWithRatio keeps the opposite corner or edge fixed and fits both dimensions inside the frame.
+func resizeScreenshotEditorRectWithRatio(original Rect, handle screenshotEditorHandle, point Point, bounds Rect, ratio float32) Rect {
+	point = clampScreenshotEditorPoint(point, bounds)
+	left, top := original.X, original.Y
+	right, bottom := left+original.Width, top+original.Height
+	switch handle {
+	case screenshotEditorHandleTop, screenshotEditorHandleBottom:
+		anchor := top
+		if handle == screenshotEditorHandleTop {
+			anchor = bottom
+		}
+		center := left + original.Width/2
+		height := min(float32(math.Abs(float64(point.Y-anchor))), max(0, 2*min(center-bounds.X, bounds.X+bounds.Width-center)/ratio))
+		y := anchor
+		if point.Y < anchor {
+			y -= height
+		}
+		return Rect{X: center - height*ratio/2, Y: y, Width: height * ratio, Height: height}
+	case screenshotEditorHandleLeft, screenshotEditorHandleRight:
+		anchor := left
+		if handle == screenshotEditorHandleLeft {
+			anchor = right
+		}
+		center := top + original.Height/2
+		width := min(float32(math.Abs(float64(point.X-anchor))), max(0, 2*min(center-bounds.Y, bounds.Y+bounds.Height-center)*ratio))
+		x := anchor
+		if point.X < anchor {
+			x -= width
+		}
+		return Rect{X: x, Y: center - width/ratio/2, Width: width, Height: width / ratio}
+	}
+	anchor := Point{X: left, Y: top}
+	switch handle {
+	case screenshotEditorHandleTopLeft:
+		anchor = Point{X: right, Y: bottom}
+	case screenshotEditorHandleTopRight:
+		anchor = Point{X: left, Y: bottom}
+	case screenshotEditorHandleBottomLeft:
+		anchor = Point{X: right, Y: top}
+	case screenshotEditorHandleBottomRight:
+	default:
+		return original
+	}
+	dx, dy := point.X-anchor.X, point.Y-anchor.Y
+	widthAvailable, heightAvailable := bounds.X+bounds.Width-anchor.X, bounds.Y+bounds.Height-anchor.Y
+	if dx < 0 {
+		widthAvailable = anchor.X - bounds.X
+	}
+	if dy < 0 {
+		heightAvailable = anchor.Y - bounds.Y
+	}
+	// Project the pointer onto the ratio-constrained diagonal for smooth two-axis corner drags.
+	height := (float32(math.Abs(float64(dx)))*ratio + float32(math.Abs(float64(dy)))) / (ratio*ratio + 1)
+	height = min(height, max(0, min(widthAvailable/ratio, heightAvailable)))
+	width := height * ratio
+	x, y := anchor.X, anchor.Y
+	if dx < 0 {
+		x -= width
+	}
+	if dy < 0 {
+		y -= height
+	}
+	return Rect{X: x, Y: y, Width: width, Height: height}
 }
 
 // screenshotEditorDraggedHandlePoint preserves where inside a resize handle the pointer was pressed.
@@ -2698,6 +3748,7 @@ func shiftScreenshotEditorAnnotationWithinBounds(annotation screenshotEditorAnno
 	annotation.start.Y += clampedDelta.Y
 	annotation.end.X += clampedDelta.X
 	annotation.end.Y += clampedDelta.Y
+	// arrowBend is relative to the chord, so translating both endpoints already moves the curve and its handle.
 	for index := range annotation.points {
 		annotation.points[index].X += clampedDelta.X
 		annotation.points[index].Y += clampedDelta.Y
@@ -2717,8 +3768,8 @@ func screenshotEditorAnnotationIsVisible(annotation screenshotEditorAnnotation) 
 	case screenshotEditorToolRect, screenshotEditorToolEllipse:
 		return annotation.rect.Width >= 2 && annotation.rect.Height >= 2
 	case screenshotEditorToolArrow:
-		return math.Hypot(float64(annotation.end.X-annotation.start.X), float64(annotation.end.Y-annotation.start.Y)) >= 2
-	case screenshotEditorToolMosaic:
+		return math.Hypot(float64(annotation.end.X-annotation.start.X), float64(annotation.end.Y-annotation.start.Y)) >= 2 || math.Hypot(float64(annotation.arrowBend.X), float64(annotation.arrowBend.Y)) >= 2
+	case screenshotEditorToolMosaic, screenshotEditorToolBrush, screenshotEditorToolHighlighter, screenshotEditorToolEraser:
 		return len(annotation.points) > 0
 	case screenshotEditorToolNumber:
 		return annotation.number > 0

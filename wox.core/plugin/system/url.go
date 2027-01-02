@@ -4,17 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"wox/common"
+	"wox/common/icons"
+	"wox/network"
 	"wox/plugin"
 	"wox/util"
+	"wox/util/diagnostic"
 	"wox/util/shell"
+	"wox/util/websiteicon"
 
 	"github.com/samber/lo"
 )
 
-var urlIcon = common.PluginUrlIcon
+var urlIcon = icons.Get(icons.PluginUrl)
 
 func init() {
 	plugin.AllSystemPlugin = append(plugin.AllSystemPlugin, &UrlPlugin{})
@@ -22,7 +25,7 @@ func init() {
 
 type UrlHistory struct {
 	Url   string
-	Icon  common.WoxImage
+	Icon  common.WoxImage `json:",omitzero"`
 	Title string
 }
 
@@ -33,10 +36,10 @@ type UrlPlugin struct {
 
 func (r *UrlPlugin) GetMetadata() plugin.Metadata {
 	return plugin.Metadata{
-		Id:            "1af58721-6c97-4901-b291-620daf08d9c9",
+		Id:            common.URLPluginID,
 		Name:          "i18n:plugin_url_plugin_name",
 		Author:        "Wox Launcher",
-		Website:       "https://github.com/Wox-launcher/Wox",
+		Website:       plugin.SystemPluginGuideBaseURL + "/guide/plugins/system/url.html",
 		Version:       "1.0.0",
 		MinWoxVersion: "2.0.0",
 		Runtime:       "Go",
@@ -52,11 +55,6 @@ func (r *UrlPlugin) GetMetadata() plugin.Metadata {
 			"Macos",
 			"Linux",
 		},
-		Features: []plugin.MetadataFeature{
-			{
-				Name: plugin.MetadataFeatureMRU,
-			},
-		},
 	}
 }
 
@@ -64,20 +62,21 @@ func (r *UrlPlugin) Init(ctx context.Context, initParams plugin.InitParams) {
 	r.api = initParams.API
 	r.recentUrls = r.loadRecentUrls(ctx)
 
-	r.api.OnMRURestore(ctx, r.handleMRURestore)
-
-	urls := lo.FilterMap(r.recentUrls, func(item UrlHistory, _ int) (string, bool) {
-		return item.Url, !item.Icon.IsValid()
-	})
-	if len(urls) > 0 {
+	if len(r.recentUrls) > 0 && !network.IsOffline() {
+		history := r.recentUrls
 		util.Go(ctx, "prefetch recent URL favicons", func() {
-			PrefetchWebsiteIcons(ctx, urls)
+			urls := lo.FilterMap(history, func(item UrlHistory, _ int) (string, bool) {
+				if !item.Icon.IsEmpty() {
+					return "", false
+				}
+				_, cached := websiteicon.Cached(ctx, item.Url)
+				return item.Url, !cached
+			})
+			if len(urls) > 0 {
+				PrefetchWebsiteIcons(ctx, urls)
+			}
 		})
 	}
-}
-
-func (r *UrlPlugin) getReg() *regexp.Regexp {
-	return util.UrlPattern()
 }
 
 func (r *UrlPlugin) loadRecentUrls(ctx context.Context) []UrlHistory {
@@ -89,11 +88,23 @@ func (r *UrlPlugin) loadRecentUrls(ctx context.Context) []UrlHistory {
 	var urls []UrlHistory
 	err := json.Unmarshal([]byte(urlsJson), &urls)
 	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("load recent urls error: %s", err.Error()))
+		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("load recent urls error: %s", diagnostic.ErrorKind(err)))
 		return []UrlHistory{}
 	}
 
+	// Older devices can sync path-backed icons even after the local migration.
+	for i := range urls {
+		urls[i].Icon = portableURLIcon(urls[i].Icon)
+	}
 	return urls
+}
+
+// Never stat a path from synced history. Even a missing path may trigger an automount.
+func portableURLIcon(icon common.WoxImage) common.WoxImage {
+	if icon.IsDeviceLocal() {
+		return common.WoxImage{}
+	}
+	return icon
 }
 
 func (r *UrlPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryResponse {
@@ -104,12 +115,7 @@ func (r *UrlPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 		})
 
 		for _, history := range existingUrlHistory {
-			icon := r.getRecentUrlIcon(ctx, history)
-			displayIcon := urlIcon
-			if icon.IsValid() && icon != urlIcon {
-				displayIcon = icon.Overlay(urlIcon, 0.4, 0.6, 0.6)
-			}
-
+			normalizedURL := util.NormalizeUrl(history.Url)
 			contextData := common.ContextData{
 				"url":   history.Url,
 				"title": history.Title,
@@ -117,26 +123,27 @@ func (r *UrlPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 			}
 
 			results = append(results, plugin.QueryResult{
-				Title:    history.Url,
-				SubTitle: history.Title,
-				Score:    100,
-				Icon:     displayIcon,
+				Title:       history.Url,
+				SubTitle:    history.Title,
+				IdentityKey: normalizedURL,
+				Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadURL, URL: normalizedURL, Title: history.Title}},
+				Score:       100,
+				Icon:        r.getRecentUrlIcon(ctx, history),
+				Restore:     &plugin.QueryResultRestore{Data: contextData},
 				Actions: []plugin.QueryResultAction{
 					{
-						Name:        "i18n:plugin_url_open",
-						Icon:        common.PluginBrowserIcon,
-						ContextData: contextData,
+						Name: "i18n:plugin_url_open",
+						Icon: icons.Get(icons.ActionOpen),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							openErr := shell.Open(history.Url)
 							if openErr != nil {
-								r.api.Log(ctx, "Error opening URL", openErr.Error())
+								r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("error opening URL: %s", diagnostic.ErrorKind(openErr)))
 							}
 						},
 					},
 					{
-						Name:        "i18n:plugin_url_remove",
-						Icon:        common.TrashIcon,
-						ContextData: contextData,
+						Name: "i18n:plugin_url_remove",
+						Icon: icons.Get(icons.ActionDelete),
 						Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 							r.removeRecentUrl(ctx, history.Url)
 						},
@@ -157,19 +164,21 @@ func (r *UrlPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 		}
 
 		results = append(results, plugin.QueryResult{
-			Title:    query.Search,
-			SubTitle: "i18n:plugin_url_open_in_browser",
-			Score:    100,
-			Icon:     urlIcon,
+			Title:       query.Search,
+			SubTitle:    "i18n:plugin_url_open_in_browser",
+			IdentityKey: normalizedURL,
+			Payloads:    []plugin.QueryResultPayload{{Type: plugin.ResultPayloadURL, URL: normalizedURL}},
+			Score:       100,
+			Icon:        urlIcon,
+			Restore:     &plugin.QueryResultRestore{Data: contextData},
 			Actions: []plugin.QueryResultAction{
 				{
-					Name:        "i18n:plugin_url_open",
-					Icon:        urlIcon,
-					ContextData: contextData,
+					Name: "i18n:plugin_url_open",
+					Icon: icons.Get(icons.ActionOpen),
 					Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 						openErr := shell.Open(normalizedURL)
 						if openErr != nil {
-							r.api.Log(ctx, "Error opening URL", openErr.Error())
+							r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("error opening URL: %s", diagnostic.ErrorKind(openErr)))
 						} else {
 							util.Go(ctx, "saveRecentUrl", func() {
 								r.saveRecentUrl(ctx, normalizedURL)
@@ -184,27 +193,31 @@ func (r *UrlPlugin) Query(ctx context.Context, query plugin.Query) plugin.QueryR
 }
 
 func (r *UrlPlugin) saveRecentUrl(ctx context.Context, url string) {
-	icon, err := getWebsiteIconWithCache(ctx, url)
-	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("get url icon error: %s", err.Error()))
-		icon = urlIcon
-	}
-
+	var icon common.WoxImage
 	title := ""
-	body, err := util.HttpGet(ctx, url)
-	if err == nil {
-		titleStart := strings.Index(string(body), "<title>")
-		titleEnd := strings.Index(string(body), "</title>")
-		if titleStart != -1 && titleEnd != -1 {
-			title = string(body[titleStart+7 : titleEnd])
+	if network.Check(url) == nil {
+		var err error
+		icon, err = GetWebsiteIconWithCache(ctx, url)
+		if err != nil {
+			r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("get url icon error: %s", diagnostic.ErrorKind(err)))
+			icon = common.WoxImage{}
 		}
-	} else {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("get url title error: %s", err.Error()))
+
+		body, err := util.HttpGet(ctx, url)
+		if err == nil {
+			titleStart := strings.Index(string(body), "<title>")
+			titleEnd := strings.Index(string(body), "</title>")
+			if titleStart != -1 && titleEnd != -1 {
+				title = string(body[titleStart+7 : titleEnd])
+			}
+		} else {
+			r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("get url title error: %s", diagnostic.ErrorKind(err)))
+		}
 	}
 
 	newHistory := UrlHistory{
 		Url:   url,
-		Icon:  icon,
+		Icon:  portableURLIcon(icon),
 		Title: title,
 	}
 
@@ -214,26 +227,16 @@ func (r *UrlPlugin) saveRecentUrl(ctx context.Context, url string) {
 	})
 	r.recentUrls = append([]UrlHistory{newHistory}, r.recentUrls...)
 
-	urlsJson, err := json.Marshal(r.recentUrls)
-	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("save url setting error: %s", err.Error()))
-		return
-	}
-
-	r.api.SaveSetting(ctx, "recentUrls", string(urlsJson), false)
+	r.persistRecentUrls(ctx)
 }
 
 func (r *UrlPlugin) getRecentUrlIcon(ctx context.Context, history UrlHistory) common.WoxImage {
-	if history.Icon.IsValid() {
-		return history.Icon
-	}
-
-	// Queries must remain local-only. Missing favicons are repaired by the
-	// background prefetch started during initialization.
-	if icon, ok := GetWebsiteIconFromCacheOnly(ctx, history.Url); ok {
+	if icon, ok := websiteicon.Cached(ctx, history.Url); ok {
 		return icon
 	}
-
+	if icon := portableURLIcon(history.Icon); !icon.IsEmpty() {
+		return icon
+	}
 	return urlIcon
 }
 
@@ -241,39 +244,38 @@ func (r *UrlPlugin) removeRecentUrl(ctx context.Context, url string) {
 	r.recentUrls = lo.Filter(r.recentUrls, func(item UrlHistory, index int) bool {
 		return item.Url != url
 	})
+	r.persistRecentUrls(ctx)
+}
 
+// Keep additions and removals on the same cross-device history setting.
+func (r *UrlPlugin) persistRecentUrls(ctx context.Context) {
 	urlsJson, err := json.Marshal(r.recentUrls)
 	if err != nil {
-		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("save url setting error: %s", err.Error()))
+		r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("save url setting error: %s", diagnostic.ErrorKind(err)))
 		return
 	}
 
 	r.api.SaveSetting(ctx, "recentUrls", string(urlsJson), false)
 }
 
-func (r *UrlPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData) (*plugin.QueryResult, error) {
-	url := mruData.ContextData["url"]
-	title := mruData.ContextData["title"]
-	typeStr := mruData.ContextData["type"]
+// RestoreQueryResult rebuilds a saved URL history item or direct URL launcher result.
+func (r *UrlPlugin) RestoreQueryResult(ctx context.Context, request plugin.RestoreQueryResultRequest) (*plugin.QueryResult, error) {
+	url := request.Data["url"]
 	if url == "" {
-		return nil, fmt.Errorf("empty url in context data")
+		url = request.IdentityKey
+	}
+	title := request.Data["title"]
+	typeStr := request.Data["type"]
+	if url == "" {
+		return nil, fmt.Errorf("empty url in restore data")
 	}
 	url = util.NormalizeUrl(url)
 
-	// user may have cleared icon cache, so we need to get icon again
-	if !mruData.Icon.IsValid() {
-		icon, err := getWebsiteIconWithCache(ctx, url)
-		if err != nil {
-			r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("get url icon error: %s", err.Error()))
-			icon = urlIcon
-		}
-		mruData.Icon = icon
-	}
-
 	result := &plugin.QueryResult{
-		Title:    url,
-		SubTitle: title,
-		Icon:     mruData.Icon,
+		Title:       url,
+		SubTitle:    title,
+		IdentityKey: url,
+		Restore:     &plugin.QueryResultRestore{Data: common.ContextData{"url": url, "title": title, "type": typeStr}},
 	}
 
 	if typeStr == "history" {
@@ -281,7 +283,12 @@ func (r *UrlPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData
 		for _, history := range r.recentUrls {
 			if history.Url == url {
 				found = true
-				result.SubTitle = history.Title
+				title = history.Title
+				result.SubTitle = title
+				if history.Icon.IsEmpty() {
+					history.Icon = request.Icon
+				}
+				result.Icon = r.getRecentUrlIcon(ctx, history)
 				break
 			}
 		}
@@ -292,37 +299,34 @@ func (r *UrlPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData
 
 		result.Actions = []plugin.QueryResultAction{
 			{
-				Name:        "i18n:plugin_url_open",
-				Icon:        common.OpenIcon,
-				ContextData: mruData.ContextData,
+				Name: "i18n:plugin_url_open",
+				Icon: icons.Get(icons.ActionOpen),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					openErr := shell.Open(url)
 					if openErr != nil {
-						r.api.Log(ctx, "Error opening URL", openErr.Error())
+						r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("error opening URL: %s", diagnostic.ErrorKind(openErr)))
 					}
 				},
 			},
 			{
-				Name:        "i18n:plugin_url_remove",
-				Icon:        common.TrashIcon,
-				ContextData: mruData.ContextData,
+				Name: "i18n:plugin_url_remove",
+				Icon: icons.Get(icons.ActionDelete),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					r.removeRecentUrl(ctx, url)
 				},
 			},
 		}
 	} else {
-		result.Icon = common.OpenIcon
+		result.Icon = icons.Get(icons.ActionOpen)
 		result.SubTitle = "i18n:plugin_url_open_in_browser"
 		result.Actions = []plugin.QueryResultAction{
 			{
-				Name:        "i18n:plugin_url_open",
-				Icon:        urlIcon,
-				ContextData: mruData.ContextData,
+				Name: "i18n:plugin_url_open",
+				Icon: icons.Get(icons.ActionOpen),
 				Action: func(ctx context.Context, actionContext plugin.ActionContext) {
 					openErr := shell.Open(url)
 					if openErr != nil {
-						r.api.Log(ctx, "Error opening URL", openErr.Error())
+						r.api.Log(ctx, plugin.LogLevelError, fmt.Sprintf("error opening URL: %s", diagnostic.ErrorKind(openErr)))
 					} else {
 						util.Go(ctx, "saveRecentUrl", func() {
 							r.saveRecentUrl(ctx, url)
@@ -333,5 +337,6 @@ func (r *UrlPlugin) handleMRURestore(ctx context.Context, mruData plugin.MRUData
 		}
 	}
 
+	result.Payloads = []plugin.QueryResultPayload{{Type: plugin.ResultPayloadURL, URL: url, Title: title}}
 	return result, nil
 }

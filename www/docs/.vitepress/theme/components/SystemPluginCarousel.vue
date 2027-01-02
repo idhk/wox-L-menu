@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed } from "vue";
 import { useData, withBase } from "vitepress";
 
-type SystemPluginSlide = {
+type SystemPlugin = {
   key: string;
-  image: string;
   href: string;
   title: {
     en: string;
@@ -14,403 +13,330 @@ type SystemPluginSlide = {
     en: string;
     zh: string;
   };
-  alt: {
-    en: string;
-    zh: string;
-  };
 };
 
-const slides: SystemPluginSlide[] = [
+const plugins: SystemPlugin[] = [
   {
     key: "app",
-    image: "/images/system-plugin-app.png",
     href: "/guide/plugins/system/application.html",
     title: { en: "Application", zh: "应用" },
-    description: { en: "Launch apps, open folders, and activate running windows from one result list.", zh: "启动应用、打开所在目录，并从结果列表直接激活已运行窗口。" },
-    alt: { en: "Wox Application plugin showing app results", zh: "Wox 应用插件展示应用搜索结果" },
+    description: { en: "Launch apps and switch windows.", zh: "启动应用并切换窗口。" },
   },
   {
     key: "file",
-    image: "/images/system-plugin-filesearch.png",
     href: "/guide/plugins/system/file.html",
-    title: { en: "File", zh: "文件" },
-    description: { en: "Search indexed files and folders with focused roots and fast result actions.", zh: "搜索已索引的文件和文件夹，并用操作面板继续处理结果。" },
-    alt: { en: "Wox File plugin showing file search results", zh: "Wox 文件插件展示文件搜索结果" },
+    title: { en: "File Search", zh: "文件搜索" },
+    description: { en: "Find local files and folders.", zh: "搜索本地文件和文件夹。" },
   },
   {
     key: "clipboard",
-    image: "/images/system-plugin-clipboard.png",
     href: "/guide/plugins/system/clipboard.html",
     title: { en: "Clipboard", zh: "剪贴板" },
-    description: { en: "Bring back recent text and image clipboard items without leaving the keyboard.", zh: "不用离开键盘就能找回最近的文本和图片剪贴板记录。" },
-    alt: { en: "Wox Clipboard plugin showing clipboard history", zh: "Wox 剪贴板插件展示剪贴板历史" },
+    description: { en: "Recall copied text and images.", zh: "找回复制过的文本和图片。" },
   },
   {
     key: "calculator",
-    image: "/images/system-plugin-calculator.png",
     href: "/guide/plugins/system/calculator.html",
     title: { en: "Calculator", zh: "计算器" },
-    description: { en: "Evaluate expressions directly in the launcher and copy formatted results.", zh: "直接在启动器里计算表达式，并复制原始值或格式化结果。" },
-    alt: { en: "Wox Calculator plugin showing calculation results", zh: "Wox 计算器插件展示计算结果" },
+    description: { en: "Evaluate expressions in the launcher.", zh: "在启动器里计算表达式。" },
   },
   {
     key: "converter",
-    image: "/images/system-plugin-converter.png",
     href: "/guide/plugins/system/converter.html",
     title: { en: "Converter", zh: "转换器" },
-    description: { en: "Convert units, currencies, crypto, number bases, dates, and time zones.", zh: "转换单位、货币、加密货币、进制、日期和时区。" },
-    alt: { en: "Wox Converter plugin showing conversion results", zh: "Wox 转换器插件展示转换结果" },
-  },
-  {
-    key: "bookmark",
-    image: "/images/system-plugin-bookmark.png",
-    href: "/guide/plugins/system/browser-bookmark.html",
-    title: { en: "Browser Bookmark", zh: "浏览器书签" },
-    description: { en: "Open bookmarks from supported browser profiles with icons and MRU ordering.", zh: "从受支持的浏览器 profile 中搜索书签，带图标和常用排序。" },
-    alt: { en: "Wox Browser Bookmark plugin showing bookmark results", zh: "Wox 浏览器书签插件展示书签结果" },
+    description: { en: "Units, currencies, dates, and time zones.", zh: "单位、货币、日期和时区转换。" },
   },
   {
     key: "websearch",
-    image: "/images/system-plugin-websearch.png",
     href: "/guide/plugins/system/websearch.html",
-    title: { en: "WebSearch", zh: "网页搜索" },
-    description: { en: "Send fallback searches or explicit engine keywords to your configured search URLs.", zh: "用 fallback 搜索或搜索引擎关键字打开已配置的搜索 URL。" },
-    alt: { en: "Wox WebSearch plugin showing search engine results", zh: "Wox 网页搜索插件展示搜索结果" },
+    title: { en: "Web Search", zh: "网页搜索" },
+    description: { en: "Search the web and open sites inside Wox.", zh: "搜索网页并在 Wox 内打开网站。" },
   },
   {
-    key: "emoji",
-    image: "/images/system-plugin-emoji.png",
-    href: "/guide/plugins/system/emoji.html",
-    title: { en: "Emoji", zh: "Emoji" },
-    description: { en: "Search emoji in a grid layout, with optional AI matching for natural descriptions.", zh: "用网格结果搜索 Emoji，也可以开启 AI 匹配自然语言描述。" },
-    alt: { en: "Wox Emoji plugin showing emoji grid results", zh: "Wox Emoji 插件展示网格结果" },
+    key: "screenshot",
+    href: "/features/screenshot.html",
+    title: { en: "Screenshot", zh: "截图" },
+    description: { en: "Capture a screen area.", zh: "截取屏幕区域。" },
   },
   {
     key: "chat",
-    image: "/images/system-plugin-ai-chat.png",
     href: "/guide/plugins/system/chat.html",
     title: { en: "AI Chat", zh: "AI 对话" },
-    description: { en: "Talk to configured models and agents with tools from inside Wox.", zh: "在 Wox 内与已配置的模型和 Agent 对话，并使用工具。" },
-    alt: { en: "Wox AI Chat plugin showing a conversation", zh: "Wox AI 对话插件展示会话" },
+    description: { en: "Talk to models and agents.", zh: "与模型和 Agent 对话。" },
+  },
+];
+
+const morePlugins: SystemPlugin[] = [
+  {
+    key: "folder",
+    href: "/guide/plugins/system/folder.html",
+    title: { en: "Folder", zh: "文件夹" },
+    description: { en: "Browse folders by path.", zh: "按路径浏览文件夹。" },
+  },
+  {
+    key: "url",
+    href: "/guide/plugins/system/url.html",
+    title: { en: "URL", zh: "网址" },
+    description: { en: "Open typed URLs immediately.", zh: "直接打开输入的网址。" },
+  },
+  {
+    key: "window-layouts",
+    href: "/features/window-layouts.html",
+    title: { en: "Window layouts", zh: "窗口布局" },
+    description: { en: "Arrange windows and restore layouts.", zh: "排列窗口并恢复布局。" },
+  },
+  {
+    key: "bookmark",
+    href: "/guide/plugins/system/browser-bookmark.html",
+    title: { en: "Browser Bookmark", zh: "浏览器书签" },
+    description: { en: "Find and open bookmarks.", zh: "搜索并打开书签。" },
+  },
+  {
+    key: "browser",
+    href: "/guide/plugins/system/browser.html",
+    title: { en: "Browser", zh: "浏览器" },
+    description: { en: "Jump to open browser tabs.", zh: "跳转到已打开的标签页。" },
+  },
+  {
+    key: "quickjump",
+    href: "/guide/plugins/system/explorer.html",
+    title: { en: "Quick Jump", zh: "快速跳转" },
+    description: { en: "Jump to folders in file dialogs.", zh: "在文件对话框中快速跳转。" },
+  },
+  {
+    key: "emoji",
+    href: "/guide/plugins/system/emoji.html",
+    title: { en: "Emoji", zh: "Emoji" },
+    description: { en: "Search and copy emoji.", zh: "搜索并复制 Emoji。" },
+  },
+  {
+    key: "color",
+    href: "/guide/plugins/system/color.html",
+    title: { en: "Color", zh: "颜色" },
+    description: { en: "Preview, copy, and save colors.", zh: "预览、复制并保存颜色。" },
+  },
+  {
+    key: "mediaplayer",
+    href: "/guide/plugins/system/mediaplayer.html",
+    title: { en: "Media Player", zh: "媒体播放器" },
+    description: { en: "Control what's playing now.", zh: "控制当前播放的媒体。" },
+  },
+  {
+    key: "ai-commands",
+    href: "/guide/ai/commands.html",
+    title: { en: "AI Commands", zh: "AI 命令" },
+    description: { en: "Run reusable AI commands.", zh: "运行可复用的 AI 命令。" },
+  },
+  {
+    key: "shell",
+    href: "/guide/plugins/system/shell.html",
+    title: { en: "Shell", zh: "Shell" },
+    description: { en: "Run shell commands from Wox.", zh: "在 Wox 中执行命令。" },
+  },
+  {
+    key: "sys",
+    href: "/guide/plugins/system/sys.html",
+    title: { en: "System Commands", zh: "系统命令" },
+    description: { en: "Shutdown, lock, and system settings.", zh: "关机、锁定和系统设置。" },
+  },
+  {
+    key: "theme",
+    href: "/guide/plugins/system/theme.html",
+    title: { en: "Theme", zh: "主题" },
+    description: { en: "Switch themes or generate new ones.", zh: "切换主题或用 AI 生成。" },
+  },
+  {
+    key: "wpm",
+    href: "/guide/plugins/system/wpm.html",
+    title: { en: "Plugin Manager", zh: "插件管理器" },
+    description: { en: "Install and create plugins.", zh: "安装和创建插件。" },
+  },
+  {
+    key: "query-history",
+    href: "/guide/plugins/system/query-history.html",
+    title: { en: "Query History", zh: "查询历史" },
+    description: { en: "Revisit recent searches.", zh: "回顾最近的查询。" },
+  },
+  {
+    key: "hotkeys",
+    href: "/guide/plugins/system/hotkey-overview.html",
+    title: { en: "Hotkeys", zh: "快捷键" },
+    description: { en: "See every Wox shortcut.", zh: "查看所有 Wox 快捷键。" },
+  },
+  {
+    key: "doctor",
+    href: "/guide/plugins/system/doctor.html",
+    title: { en: "Doctor", zh: "诊断" },
+    description: { en: "Check system and Wox settings.", zh: "检查系统和 Wox 设置。" },
+  },
+  {
+    key: "feedback",
+    href: "/guide/plugins/system/feedback.html",
+    title: { en: "Feedback", zh: "反馈" },
+    description: { en: "Send diagnostics and feedback.", zh: "发送诊断信息和反馈。" },
+  },
+  {
+    key: "update",
+    href: "/guide/plugins/system/update.html",
+    title: { en: "Update", zh: "更新" },
+    description: { en: "Check and install updates.", zh: "检查并安装更新。" },
+  },
+  {
+    key: "backup",
+    href: "/guide/plugins/system/backup.html",
+    title: { en: "Backup", zh: "备份" },
+    description: { en: "Backup and restore settings.", zh: "备份和恢复设置。" },
+  },
+  {
+    key: "cloudsync",
+    href: "/guide/plugins/system/cloudsync.html",
+    title: { en: "Cloud Sync", zh: "云同步" },
+    description: { en: "Sync settings across devices.", zh: "跨设备同步设置。" },
   },
 ];
 
 const { lang } = useData();
-const activeIndex = ref(0);
-const isPaused = ref(false);
-let timer: ReturnType<typeof setInterval> | undefined;
-
 const isZh = computed(() => (lang.value || "").toLowerCase().startsWith("zh"));
 
-const text = computed(() => {
-  if (isZh.value) {
-    return {
-      label: "系统插件",
-      heading: "内置插件覆盖从启动到 AI 的日常工作",
-      body: "Wox 自带的系统插件不只是示例。它们负责应用、文件、书签、网页搜索、剪贴板、计算、转换、Emoji 和 AI 对话等高频入口。",
-      previous: "上一张",
-      next: "下一张",
-      openGuide: "查看指南",
-    };
-  }
-
-  return {
-    label: "System plugins",
-    heading: "Built-in plugins cover everyday work from launch to AI",
-    body: "Wox ships with system plugins for apps, files, bookmarks, web search, clipboard history, calculation, conversion, emoji, and AI chat.",
-    previous: "Previous",
-    next: "Next",
-    openGuide: "Open guide",
-  };
-});
-
-const activeSlide = computed(() => slides[activeIndex.value]);
-
-const localizedHref = computed(() => {
-  const href = activeSlide.value.href;
-  return withBase(isZh.value ? `/zh${href}` : href);
-});
-
-function localize<T extends { en: string; zh: string }>(value: T) {
+function localize(value: { en: string; zh: string }) {
   return isZh.value ? value.zh : value.en;
 }
-
-function setActive(index: number) {
-  activeIndex.value = (index + slides.length) % slides.length;
-}
-
-function go(delta: number) {
-  setActive(activeIndex.value + delta);
-}
-
-function startAutoRotate() {
-  // The carousel is informational, not a task-critical control. Rotate slowly
-  // and pause on interaction so users can inspect screenshots without fighting
-  // automatic movement.
-  timer = setInterval(() => {
-    if (!isPaused.value) {
-      go(1);
-    }
-  }, 5500);
-}
-
-onMounted(startAutoRotate);
-
-onBeforeUnmount(() => {
-  if (timer) {
-    clearInterval(timer);
-  }
-});
 </script>
 
 <template>
-  <section class="system-plugin-carousel" @mouseenter="isPaused = true" @mouseleave="isPaused = false" @focusin="isPaused = true" @focusout="isPaused = false">
-    <div class="system-plugin-copy">
-      <p class="wox-home-label">{{ text.label }}</p>
-      <h2>{{ text.heading }}</h2>
-      <p>{{ text.body }}</p>
+  <section class="wox-section system-plugins">
+    <div class="system-plugin-heading">
+      <h2>{{ isZh ? "常用工具，开箱即用。" : "The essentials, built in." }}</h2>
+      <p>{{ isZh ? "从打开应用到截图、剪贴板和 AI，都在 Wox 里完成。" : "Apps, files, screenshots, AI, and more. All inside Wox." }}</p>
     </div>
-
-    <div class="system-plugin-stage">
-      <div class="system-plugin-info">
-        <span class="system-plugin-count">{{ activeIndex + 1 }}/{{ slides.length }}</span>
-        <h3>{{ localize(activeSlide.title) }}</h3>
-        <p>{{ localize(activeSlide.description) }}</p>
-        <a class="system-plugin-link" :href="localizedHref">{{ text.openGuide }}</a>
-      </div>
-
-      <figure class="system-plugin-shot">
-        <img :src="withBase(activeSlide.image)" :alt="localize(activeSlide.alt)" />
-      </figure>
-
-      <div class="system-plugin-controls" aria-label="System plugin screenshots">
-        <button type="button" class="system-plugin-arrow" :aria-label="text.previous" @click="go(-1)">‹</button>
-        <div class="system-plugin-dots">
-          <button
-            v-for="(slide, index) in slides"
-            :key="slide.key"
-            type="button"
-            :class="{ active: index === activeIndex }"
-            :aria-label="localize(slide.title)"
-            :aria-current="index === activeIndex ? 'true' : undefined"
-            @click="setActive(index)"
-          >
-            <span>{{ localize(slide.title) }}</span>
-          </button>
+    <div class="system-plugin-list">
+      <a v-for="plugin in plugins" :key="plugin.key" :href="withBase(isZh ? `/zh${plugin.href}` : plugin.href)" class="system-plugin-item">
+        <img :src="withBase(`/images/home/${plugin.key}.svg`)" width="32" height="32" alt="" loading="lazy" />
+        <div>
+          <h3>{{ localize(plugin.title) }}</h3>
+          <p>{{ localize(plugin.description) }}</p>
         </div>
-        <button type="button" class="system-plugin-arrow" :aria-label="text.next" @click="go(1)">›</button>
-      </div>
+      </a>
     </div>
+    <details>
+      <summary>
+        <span class="show">{{
+          isZh ? `查看全部 ${plugins.length + morePlugins.length} 个工具` : `Show all ${plugins.length + morePlugins.length} tools`
+        }}</span>
+        <span class="hide">{{ isZh ? "收起其他工具" : "Show fewer tools" }}</span>
+      </summary>
+      <div class="system-plugin-list">
+        <a
+          v-for="plugin in morePlugins"
+          :key="plugin.key"
+          :href="withBase(isZh ? `/zh${plugin.href}` : plugin.href)"
+          class="system-plugin-item"
+        >
+          <img
+            :src="withBase(`/images/home/${plugin.key}.svg`)"
+            :class="{ monochrome: plugin.key === 'update' }"
+            width="32"
+            height="32"
+            alt=""
+            loading="lazy"
+          />
+          <div>
+            <h3>{{ localize(plugin.title) }}</h3>
+            <p>{{ localize(plugin.description) }}</p>
+          </div>
+        </a>
+      </div>
+    </details>
   </section>
 </template>
 
 <style scoped>
-.system-plugin-carousel {
+.system-plugins {
+  border-top: 1px solid var(--wox-home-border);
+  padding-top: 48px;
+}
+
+.system-plugin-heading p {
+  margin: 12px 0 0;
+}
+
+.system-plugin-list {
   display: grid;
-  grid-template-columns: minmax(0, 0.72fr) minmax(560px, 1.28fr);
-  gap: clamp(28px, 5vw, 64px);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 24px;
+  margin-top: 20px;
+}
+
+.system-plugin-item {
+  display: flex;
+  gap: 14px;
   align-items: center;
-  margin-top: clamp(76px, 10vw, 128px);
+  padding: 18px 0;
+  border-bottom: 1px solid var(--wox-home-border);
+  text-decoration: none;
 }
 
-.system-plugin-copy h2 {
-  margin: 0;
-  font-size: clamp(32px, 4.6vw, 58px);
-  line-height: 1.05;
-  letter-spacing: 0;
-}
-
-.system-plugin-copy p:not(.wox-home-label) {
-  color: var(--wox-home-text-soft);
-  font-size: 18px;
-  line-height: 1.7;
-}
-
-.system-plugin-stage {
-  display: grid;
-  grid-template-rows: auto auto 50px;
-  min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--wox-home-border);
-  border-radius: 8px;
-  background: var(--wox-home-panel-soft);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.22);
-}
-
-.system-plugin-info {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 10px 16px;
-  align-items: center;
-  min-height: 98px;
-  padding: 10px 10px 14px;
-}
-
-.system-plugin-count {
-  color: var(--wox-home-accent-strong);
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.dark .system-plugin-count {
-  color: var(--wox-home-accent);
-}
-
-.system-plugin-info h3 {
+.system-plugin-item h3 {
   margin: 0;
   color: var(--vp-c-text-1);
-  font-size: 24px;
-  line-height: 1.2;
-  letter-spacing: 0;
-}
-
-.system-plugin-info p {
-  grid-column: 2 / 3;
-  margin: 0;
-  color: var(--wox-home-text-soft);
   font-size: 15px;
-  line-height: 1.55;
+  font-weight: 600;
+  line-height: 1.3;
 }
 
-.system-plugin-link {
-  grid-column: 3;
-  grid-row: 1 / span 2;
-  align-self: center;
-  padding: 10px 14px;
-  border: 1px solid var(--wox-home-border);
-  border-radius: 8px;
-  color: var(--vp-c-text-1);
-  font-size: 14px;
-  font-weight: 800;
-  line-height: 1;
-  text-decoration: none;
+.system-plugin-item p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
 }
 
-.system-plugin-link:hover {
-  border-color: color-mix(in srgb, var(--wox-home-accent) 62%, var(--wox-home-border));
-  color: var(--vp-c-text-1);
-  text-decoration: none;
+.system-plugin-item:hover h3 {
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
-.system-plugin-shot {
-  /* Keep every slide in the same viewport so screenshots with different source
-  dimensions do not resize the carousel while users browse the system plugins. */
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  aspect-ratio: 16 / 9;
-  margin: 0;
-  overflow: hidden;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--wox-home-panel) 86%, var(--vp-c-bg));
+.system-plugin-item img {
+  flex: none;
 }
 
-.system-plugin-shot img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  object-position: center;
+:global(.dark .system-plugin-item img.monochrome) {
+  filter: invert(1);
 }
 
-.system-plugin-controls {
-  display: grid;
-  grid-template-columns: 40px minmax(0, 1fr) 40px;
-  gap: 10px;
-  align-items: center;
-  padding: 12px 4px 2px;
-}
-
-.system-plugin-arrow,
-.system-plugin-dots button {
-  border: 1px solid var(--wox-home-border);
-  background: var(--wox-home-panel);
-  color: var(--vp-c-text-1);
+summary {
+  margin: 18px auto 0;
+  padding: 10px;
+  width: fit-content;
   cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
 }
 
-.system-plugin-arrow {
-  width: 40px;
-  height: 36px;
-  border-radius: 8px;
-  font-size: 24px;
-  line-height: 1;
-}
-
-.system-plugin-arrow:hover,
-.system-plugin-dots button:hover,
-.system-plugin-dots button.active {
-  border-color: color-mix(in srgb, var(--wox-home-accent) 70%, var(--wox-home-border));
-  background: color-mix(in srgb, var(--wox-home-accent) 14%, var(--wox-home-panel));
-}
-
-.system-plugin-dots {
-  display: flex;
-  gap: 8px;
-  overflow-x: auto;
-  padding-bottom: 2px;
-  scrollbar-width: none;
-}
-
-.system-plugin-dots::-webkit-scrollbar {
+details[open] .show,
+details:not([open]) .hide {
   display: none;
 }
 
-.system-plugin-dots button {
-  flex: 0 0 auto;
-  min-width: 112px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.system-plugin-dots button span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-@media (max-width: 1180px) {
-  .system-plugin-carousel {
-    grid-template-columns: 1fr;
+@media (max-width: 960px) {
+  .system-plugin-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
   }
 }
 
-@media (max-width: 720px) {
-  .system-plugin-copy p:not(.wox-home-label) {
-    font-size: 16px;
+@media (max-width: 600px) {
+  .system-plugin-item {
+    gap: 8px;
+    padding: 14px 0;
   }
 
-  .system-plugin-info {
-    grid-template-columns: 1fr;
-    min-height: 128px;
+  .system-plugin-item img {
+    width: 24px;
+    height: 24px;
   }
 
-  .system-plugin-count,
-  .system-plugin-info p,
-  .system-plugin-link {
-    grid-column: auto;
-    grid-row: auto;
-  }
-
-  .system-plugin-link {
-    justify-self: start;
-  }
-
-  .system-plugin-controls {
-    grid-template-columns: 36px minmax(0, 1fr) 36px;
-  }
-
-  .system-plugin-arrow {
-    width: 36px;
-  }
-
-  .system-plugin-dots button {
-    min-width: 92px;
+  .system-plugin-heading + .system-plugin-list p {
+    display: none;
   }
 }
 </style>

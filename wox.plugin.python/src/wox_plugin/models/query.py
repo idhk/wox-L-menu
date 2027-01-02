@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from .query_hint import QueryHint
+
 
 class SelectionType(str, Enum):
     """
@@ -107,6 +109,11 @@ class MetadataCommand:
     command does. Should be concise and informative.
     """
 
+    aliases: list[str] = field(default_factory=list)
+    query_hint: Optional[QueryHint] = None
+    # None inherits the trigger/plugin default; zero runs immediately.
+    debounce_ms: Optional[int] = None
+
     def to_json(self) -> str:
         """
         Convert to JSON string with camelCase naming.
@@ -118,6 +125,9 @@ class MetadataCommand:
             {
                 "Command": self.command,
                 "Description": self.description,
+                "Aliases": self.aliases,
+                "QueryHint": self.query_hint.to_dict() if self.query_hint else None,
+                "DebounceMs": self.debounce_ms,
             }
         )
 
@@ -136,6 +146,9 @@ class MetadataCommand:
         return cls(
             command=data.get("Command", ""),
             description=data.get("Description", ""),
+            aliases=data.get("Aliases", []),
+            query_hint=QueryHint.from_value(data.get("QueryHint")),
+            debounce_ms=data.get("DebounceMs"),
         )
 
 
@@ -216,7 +229,7 @@ class Selection:
         Returns:
             A new Selection instance
         """
-        data = json.loads(json_str)
+        data = json_str if isinstance(json_str, dict) else json.loads(json_str)
 
         if not data.get("Type"):
             data["Type"] = SelectionType.TEXT
@@ -334,7 +347,7 @@ class QueryEnv:
         Returns:
             A new QueryEnv instance
         """
-        data = json.loads(json_str)
+        data = json_str if isinstance(json_str, dict) else json.loads(json_str)
         return cls(
             active_window_title=data.get("ActiveWindowTitle", ""),
             active_window_pid=data.get("ActiveWindowPid", 0),
@@ -476,6 +489,8 @@ class Query:
     to a plugin-driven ChangeQuery flow, such as a shell working directory.
     """
 
+    query_hint: Optional[QueryHint] = None
+
     def to_json(self) -> str:
         """
         Convert to JSON string with camelCase naming.
@@ -496,6 +511,7 @@ class Query:
                 "Search": self.search,
                 "Refinements": self.refinements,
                 "ContextData": self.context_data,
+                "QueryHint": self.query_hint.to_dict() if self.query_hint else None,
             }
         )
 
@@ -559,6 +575,7 @@ class Query:
             search=data.get("Search", ""),
             refinements=refinements,
             context_data=context_data,
+            query_hint=QueryHint.from_value(data.get("QueryHint")),
         )
 
     def is_global_query(self) -> bool:
@@ -631,14 +648,14 @@ class ChangeQueryParam:
     Either INPUT (for text-based queries) or SELECTION (for selection-based).
     """
 
-    query_text: str = field(default="")
+    query_text: Optional[str] = None
     """
     The new query text for INPUT type queries.
 
     The text that will appear in the Wox search box.
     """
 
-    query_selection: Selection = field(default_factory=Selection)
+    query_selection: Optional[Selection] = None
     """
     The new selection for SELECTION type queries.
 
@@ -649,6 +666,19 @@ class ChangeQueryParam:
     """
     Hidden query-scoped data to attach to the changed query.
     """
+
+    query_hint: Optional[QueryHint] = None
+
+    def __post_init__(self) -> None:
+        """Require real query content independently of optional visual hints."""
+        if self.query_type == QueryType.INPUT:
+            if not isinstance(self.query_text, str):
+                raise ValueError("ChangeQuery input requires complete query_text")
+        elif self.query_type == QueryType.SELECTION:
+            if self.query_selection is None:
+                raise ValueError("ChangeQuery selection requires query_selection")
+        else:
+            raise ValueError("ChangeQuery requires query_type input or selection")
 
     def to_json(self) -> str:
         """
@@ -661,6 +691,7 @@ class ChangeQueryParam:
             "QueryType": self.query_type,
             "QueryText": self.query_text,
             "ContextData": self.context_data,
+            "QueryHint": self.query_hint.to_dict() if self.query_hint else None,
         }
         if self.query_selection:
             data["QuerySelection"] = json.loads(self.query_selection.to_json())
@@ -679,9 +710,6 @@ class ChangeQueryParam:
         """
         data = json.loads(json_str)
 
-        if not data.get("QueryType"):
-            data["QueryType"] = QueryType.INPUT
-
         context_data_raw: Any = data.get("ContextData", {})
         if isinstance(context_data_raw, str):
             try:
@@ -696,9 +724,10 @@ class ChangeQueryParam:
 
         return cls(
             query_type=QueryType(data.get("QueryType")),
-            query_text=data.get("QueryText", ""),
-            query_selection=Selection.from_json(data.get("QuerySelection", Selection().to_json())),
+            query_text=data.get("QueryText"),
+            query_selection=Selection.from_json(data["QuerySelection"]) if data.get("QuerySelection") is not None else None,
             context_data=context_data,
+            query_hint=QueryHint.from_value(data.get("QueryHint")),
         )
 
 
@@ -715,6 +744,7 @@ class RefreshQueryParam:
 
     Attributes:
         preserve_selected_index: Whether to keep the current selection position
+        selected_result_id: Result id to reselect after refresh. Requires the same Result.id
 
     Example usage:
         # After deleting an item, refresh and reset selection
@@ -726,6 +756,11 @@ class RefreshQueryParam:
         await api.refresh_query(ctx, RefreshQueryParam(
             preserve_selected_index=True  # Keep current position
         ))
+
+        # After moving an item, follow that result instead of the old row
+        await api.refresh_query(ctx, RefreshQueryParam(
+            selected_result_id=item_id
+        ))
     """
 
     preserve_selected_index: bool = field(default=False)
@@ -736,13 +771,24 @@ class RefreshQueryParam:
     This is useful when updating results without disrupting the user's position.
 
     When False, the selection resets to the first item (index 0).
-    Use this when the selected item may have been removed or repositioned.
+    Use this when the selected item may have been removed. A moved item should
+    pass selected_result_id instead, so the highlight follows that result.
 
     Examples:
         - preserve_selected_index=True: After marking an item as favorite,
           the results list updates but the user stays on the same item
         - preserve_selected_index=False: After deleting the selected item,
           the selection moves to the first item
+    """
+
+    selected_result_id: str = field(default="")
+    """
+    Reselects the result with this id after refresh.
+
+    The plugin must set the same Result.id on the rebuilt result. When this is
+    non-empty it takes precedence over preserve_selected_index, so the highlight
+    follows the item even if its row moves. An empty value keeps the index
+    behavior.
     """
 
 
